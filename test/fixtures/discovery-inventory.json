@@ -1,0 +1,65 @@
+{
+  "machine": "test-new-pc",
+  "candidates": [
+    {
+      "id": "cand_codex_new",
+      "product": "Codex",
+      "kind": "agent",
+      "sources": ["C:/New/Codex/codex.exe"],
+      "launcher": "C:/New/Codex/codex.exe",
+      "entrypoint": "C:/New/Codex/codex.exe",
+      "entryState": "present",
+      "version": "0.172.0",
+      "probeState": "handshake",
+      "approvalState": "unreviewed"
+    },
+    {
+      "id": "cand_opencode_new",
+      "product": "OpenCode",
+      "kind": "agent",
+      "sources": ["D:/New/OpenCode/OpenCode.exe"],
+      "launcher": "D:/New/OpenCode/OpenCode.exe",
+      "entrypoint": "D:/New/OpenCode/resources/opencode-cli.exe",
+      "entryState": "present",
+      "version": "2.3.0",
+      "probeState": "handshake",
+      "approvalState": "unreviewed"
+    },
+    {
+      "id": "cand_claude_new",
+      "product": "Claude Code",
+      "kind": "agent",
+      "sources": ["C:/New/npm/claude.cmd"],
+      "launcher": "C:/New/npm/claude.cmd",
+      "entrypoint": "C:/New/npm/node_modules/@anthropic-ai/claude-code/cli.js",
+      "entryState": "present",
+      "version": "2.1.325",
+      "probeState": "metadata",
+      "approvalState": "unreviewed"
+    },
+    {
+      "id": "cand_node_runtime",
+      "product": "Node Runtime",
+      "kind": "unknown",
+      "sources": ["C:/New/node.exe"],
+      "launcher": "C:/New/node.exe",
+      "entrypoint": "C:/New/node.exe",
+      "entryState": "present",
+      "version": "22.0.0",
+      "probeState": "unprobed",
+      "approvalState": "unreviewed"
+    },
+    {
+      "id": "cand_aider",
+      "product": "Aider",
+      "kind": "agent",
+      "sources": ["C:/New/aider.exe"],
+      "launcher": "C:/New/aider.exe",
+      "entrypoint": "C:/New/aider.exe",
+      "entryState": "present",
+      "version": "0.80.0",
+      "probeState": "handshake",
+      "approvalState": "unreviewed"
+    }
+  ]
+}

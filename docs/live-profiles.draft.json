@@ -1,0 +1,56 @@
+{
+  "note": "开发用草案：OpenCode callLimit=20（consumed 7，余 13）；DSH callLimit=10（consumed 8，余 2）。目录 .live-tests，timeout=180000。已修 .live-tests ACL 使 DSH workspace-write 可运行；OpenCode 项目级 permissions 让 shell 逐次询问。",
+  "profiles": [
+    {
+      "id": "opencode-local-draft",
+      "configId": "cfg_opencode_local_draft",
+      "product": "OpenCode",
+      "executable": "C:/Users/HUAWEI/AppData/Local/Programs/ai.opencode.desktop/resources/opencode-cli.exe",
+      "argv": [
+        "acp"
+      ],
+      "profile": "default",
+      "roles": [
+        "lead",
+        "implement",
+        "test-author",
+        "verification"
+      ],
+      "allowedRoots": [
+        "D:/DSH WorkSpace/B-O-S-S/.live-tests"
+      ],
+      "callLimit": 20,
+      "timeoutMs": 180000,
+      "requestedModel": "magpie/group/deepseek-v4-1-flash",
+      "defaultModel": "opencode/gemini-4-hydrogen",
+      "version": "2.3.0",
+      "credentialSource": "OpenCode 自己的登录",
+      "consumed": 7
+    },
+    {
+      "id": "dsh-local-draft",
+      "configId": "cfg_dsh_local_draft",
+      "product": "DeepSeek Harness",
+      "executable": "D:/deepseek harness/DeepSeek Harness/resources/runtime/cli/bin/dsh.cmd",
+      "argv": [
+        "--profile",
+        "acp"
+      ],
+      "profile": "acp",
+      "roles": [
+        "implement",
+        "test-author"
+      ],
+      "allowedRoots": [
+        "D:/DSH WorkSpace/B-O-S-S/.live-tests"
+      ],
+      "callLimit": 10,
+      "timeoutMs": 180000,
+      "requestedModel": "[\"magpie\",\"auto/glm-5.3-flash\"]",
+      "defaultModel": "deepseek-official/deepseek-v4-flash",
+      "version": "0.2.1-rc.5",
+      "credentialSource": "DeepSeek Harness 自己的登录",
+      "consumed": 8
+    }
+  ]
+}

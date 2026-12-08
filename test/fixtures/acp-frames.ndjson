@@ -1,0 +1,2 @@
+{"direction":"server","method":"session/update","params":{"sessionId":"native_A","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"第一段"}}}}
+{"direction":"server","method":"session/request_permission","id":7,"params":{"sessionId":"native_A","toolCall":{"toolCallId":"tc_1","title":"运行语法检查","kind":"execute"},"options":[{"optionId":"allow","name":"允许一次","kind":"allow_once"},{"optionId":"deny","name":"拒绝","kind":"reject_once"}]}}

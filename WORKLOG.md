@@ -1,0 +1,2011 @@
+# B-O-S-S 工作记录
+
+> 本文件记录每次工作实际完成的内容、验证结果和遗留项。
+> **规则：新记录写在“工作记录”一节的最上方，保留全部历史条目。**
+> 证据默认位于测试根的 `evidence/<任务号>/<运行号>/report.json`；本机测试根默认在 `%TEMP%\boss-test-*`。
+
+## 当前进度
+
+> T01–T25 已完成；T26 待实机。写范围与越界拒绝、独立测试验收、运行中同屏、启动失败、未写回 CSV 上追加 TSV（前置门）均已实测；安装包含 VC 运行库、INSTALL.md、T26 手册/自检/证据工具。
+
+| 任务 | 状态 | 说明 |
+| --- | --- | --- |
+| T01 公共契约与首条开发用例 | ✅ 基础验收通过 | 合成用例和现场模式标签检查已实现；真实回合仍待 live 证据。 |
+| T02 Windows 入口发现 | ✅ 合成、现场与包内通过 | 现场 40 个候选；DSH 已落到实际 `dsh.cmd`；包内 `agent list` 可用（`providers.ps1` 随包）。Microsoft Copilot 与 GitHub Copilot CLI 已分开。 |
+| T03 能力评估与换机重绑 | ✅ 合成通过 | 未固定版本/profile/身份时不授予 verified；`preferences export/import` 按本机候选重绑、旧授权不迁移；异机现场验收并入 T26。 |
+| T08 SQLite 与 outbox | ✅ 完成（v2 迁移） | 回修前 v1、已带新列 v1 与全新库均可升级；已有决定/投递状态回填；请求状态与恢复用例通过。 |
+| T18 工作区识别与文件模式 | ✅ 合成与现场通过 | 已有仓库 small-change 隔离、普通目录文件偏好、commonDir、随包 Git、未出生分支；新增仓库过滤器/签名/钩子/扩展兼容性检查，无法处理时给出“改选经核实客户端”提案并转待确认。 |
+| T04 Codex app-server | ✅ 握手与模型选择通过 | 已验证真实 `initialize`、`thread/start` 和 `model` 参数，原生 thread ID 已记录。模型回合待实跑；选型回执与回合报告已分开，缺回报显示“模型未报告”。 |
+| T05 OpenCode ACP | ✅ live 与续答通过 | 首回合 `OK`，同会话续答 `好的。7`。选型回执存 `selectedModel`，不再用它补填 `reportedModel`；宿主 MCP `mcpServers` 已实测传入。 |
+| T09 任务图 | ✅ 节点范围合成通过 | 三种模板、环/产物/权限/验收校验、确认冻结；新增 readScopes/writeScopes/approvalOperations/tempDir，校验越界/未授权写/缺失审批/重复临时目录，范围进入确认哈希。 |
+| T10 调度 | ⚠️ 范围下发通过 | Lead 选择、单节点单尝试、空交付拒绝；Assignment 现携带读写范围、逐次审批命令与独立临时目录。SQLite 事务与真实容量未接。 |
+| T06 DSH | ✅ live 与续答通过 | 首回合 `OK`，同会话续答 `OK。7`。现场指定路由 `["magpie","auto/glm-5.3-flash"]`，回合报告按共享 ACP 适配器规则复验。 |
+| T07 普通 CLI / 结构化 | ✅ 合成完成 | 结果型命令不产生待答请求；stream-json 分片中文只产生一条公开事件；Claude/WorkBuddy/ZCode 配方已登记。 |
+| T11 后台与 IPC | ✅ 合成完成 | 单实例、角色通道、afterSeq 补齐与 eventId 去重通过；停止待核实语义通过。原生命名管道 DACL 与 Job Object 未接。 |
+| T12 请求路由 | ✅ 范围守卫与拒绝归属通过 | A ask/B permit 倒序回原调用；`ScopeGuard` 越界写各自拒绝、重传不增计数、Lead 只收一项阻塞；新增 `denialEvents()` 可归属到成员/尝试/原生调用，团队运行写入 `audit.denials`。 |
+| T13 终端界面 | ✅ 合成完成 | 双窗格布局、滚动/搜索/展开不产生成员输入、许可绑定原请求、心跳不推进进展、窄窗切回原会话通过；新增 `denial` 条目区分宿主拒绝与成员失败。 |
+| T14 CLI 整合 | ✅ 首条任务闭环 | `agent list/select` 选定本机 Agent；`task run` 走真实会话并渲染窗格；未选 Agent 时给出可执行下一步而非伪造提问；`run deliver` 只在批准后写回，冲突不覆盖。包内从空目录实测通过。 |
+| T15 运行修正与交接 | ✅ 合成完成 | 修订后旧许可失效、未受影响的 B 继续、固定 Lead 离线不换人、自动接任后只有当前 Lead 提案通过。 |
+| T16 续办依赖 | ✅ 合成完成 | 已验收未应用的 CSV 成为 TSV 前置；仅选 B 无写授权；A+B 各一次、无重复；默认文件名修改 Lead 独做。 |
+| T17 Windows 写入边界 | ✅ OpenCode 与 DSH 写围栏均已实测 | OpenCode 真实成员：自己文件可写、同伴与用户原目录被拒（`external_directory: deny` + `shell: deny` + `execute: deny`）；DSH 只读：升级请求被拒后工作区内外写全部失败。宿主 AppContainer 子进程越界写已有磁盘证据。 |
+| T19 普通文件交付 | ✅ 机器验收（含暂停联动） | 用 T17 verified ScopeProof 重跑；外部编辑保护、同名不覆盖、已应用不重复、未知内容不回滚通过；暂停的尝试交付 0 次写入。 |
+| T20 Git 工作树 | ✅ 机器验收 | 用 T17 verified ScopeProof 跑真实 Git；HEAD/index 不变、B 只含自身增量、文本/二进制重建一致。 |
+| T21 Git 组合与交付 | ✅ 机器验收 | 暂存第 2 行、未暂存第 11 行、成员改第 20 行后 index 字节不变；外改/错分支/仅选 B 拒绝。 |
+| T22 建仓与首提交 | ✅ 机器验收 | 暂存/磁盘版本二选一建首树；未选 y 仍暂存；init-only 无提交。 |
+| T23 真实团队往返 | ✅ 按当前严格策略 live 复跑通过 | 新报告 `evidence/T23/20261204T151542Z-41280/report.json`：B 改为申请写入 `tests/b-check.txt`（shell 已禁用），A/B 两项仍各自回原调用，Lead 原样转问，批准后 B 写入成功。 |
+| T24 CSV/交付工作流 | ✅ 合成四类 + 真实多成员 CSV/TSV | 合成 CSV/TSV/回退/文献通过；真实多成员（DSH Lead + 2 OpenCode）CSV 组合/宿主测试/批准交付通过，TSV 续办通过；失败退回有零模型回归。 |
+| T25–T26 | ⚠️ T25 通过；T26 工具就位、待 VM | T25：未签名 ZIP（576 文件、哈希全对、私有 Node + MinGit 2.56.1、随包手册/自检/证据工具）。T26：16 项出口门 + `release audit`，回放/testOnly/异构建拒收；两个快照的实跑待独立 VM。 |
+
+## 工作记录
+
+### 2026-12-08 — 重新明确前后端边界与终端接入路线
+
+已写入两份架构资料：
+
+- 设计基线：[docs/superpowers/specs/2026-12-08-frontend-backend-architecture-design.md](docs/superpowers/specs/2026-12-08-frontend-backend-architecture-design.md)
+- 实施计划：[docs/superpowers/plans/2026-12-08-frontend-backend-architecture.md](docs/superpowers/plans/2026-12-08-frontend-backend-architecture.md)
+
+本次明确的边界：
+
+- 后端是任务、会话、权限、工作区、交付和审计状态的唯一写入方。
+- 前端是调用后端命令和订阅后端快照/事件的客户端。当前 PowerShell/终端界面属于第一种前端，后续桌面或 Web 界面复用同一契约。
+- ACP、app-server、JSON-RPC 和结构化 CLI 继续作为结构化运行入口。无 TUI 的入口用结构化或结果型窗格显示。
+- 原生 TUI 由后端的 PlatformTerminalHost 托管。Windows 使用 ConPTY，前端显示 screen buffer，用户接管必须有明确租约。无法解析的终端提示只显示人工接管状态，不伪造结构化许可。
+- 每次尝试继续使用独立副本、readScopes、writeScopes、approvalOperations、tempDir 和 ScopeProof。重复越界请求按节点退避并暂停，不扩大授权。
+
+当前代码没有因本条目改变。T01–T26 的结构化协作和 Windows 发行验证仍按原记录，T28 才开始实现原生 TUI 观察与接管。下一步先完成 T26 VM 证据，再按实施计划的 Tasks 1–6 收口后端服务与前端客户端边界。
+
+### 2026-12-07 — 配置向导可读性、模型/强度选择与多窗格重绘
+
+**问题**：向导只列产品名，用户不知道编号对应哪个入口；模型只能手输，且看不到工具实际可用的模型与思考强度。多窗格渲染把每行补齐到总宽，后一个窗格会覆盖前一个，实际看不到并排内容。
+
+**修复**：
+- 向导列表改为“编号 · 产品/版本 · 入口路径 · 候选 ID”；选定后再次显示产品、入口和候选 ID。
+- 新增 `src/cli/model-catalog.ts`：用 OpenCode `models` 与 `debug config` 读取实际可用模型、显示名、变体与 `reasoning.effort`。向导按供应商分组列出模型，支持选思考强度、用工具默认或手动输入完整 ID。
+- 新增 `src/cli/watch-tui.ts` 与 `run watch <run-id> --tui`：全屏交替缓冲区、每 250ms 重读 `view.json` 重绘多窗格，q 退出。
+- 修复 `renderView` 的多窗格合成：按 pane 矩形宽度叠加，不再整行覆盖。
+- 单会话运行也实时写 `view.json`，`run watch --tui` 可在运行中看到窗格。
+
+**边界**：这里的窗格是 ACP/结构化事件绘制的会话，不是各 Agent 自己的原生 TUI 镜像。原生 TUI 同屏需要 ConPTY 观察/接管，属于计划中的 T28（P3），当前未实现。
+
+**验证**：三窗格 120 列渲染已确认各列保留自己的 header 和消息；`npm test` 96 项，83 通过、0 失败、13 跳过。新包 601 文件、91,002,974 字节，sha256 `60b4a6cd32ab504c…`。
+
+
+### 2026-12-07 — 桌面快捷方式改为进入主界面，不再每次重跑向导
+
+**原因**：`main.ts` 把“无参数启动”与 `setup` 混在一起，快捷方式每次点击都会进入首次运行向导；且向导把项目状态存到用户选定的工作区，快捷方式的工作目录是安装目录，无法靠 `cwd` 找回来。
+
+**修复**：
+- 新增 `src/cli/home.ts`：读取上次工作区，显示工作目录、成员/Lead、任务数和最近运行；菜单提供新建任务、查看/交付上次运行、重新配置、命令行帮助和退出。
+- `runSetup` 成功后写 `%LOCALAPPDATA%\B-O-S-S\last-workspace.json`；没有该文件时扫描 `projects/*/project.json`，取最近更新的项目，兼容升级前已配置的用户。
+- `main.ts` 拆分：无参数且非 `--json` 进入主界面；显式 `boss setup` 仍进入首次运行向导。
+- `runSetup` 的任务执行抽成 `runGoalWizard`，主界面与向导共用创建/确认/运行/审批/交付流程。
+
+**验证**：用临时工作区与项目状态启动无参数 `boss.cmd`，直接显示主界面菜单，不再出现“首次运行向导”；无 `last-workspace.json` 时能从已有项目状态恢复工作区。`npm test` 96 项，83 通过、0 失败、13 跳过。新包 595 文件、90,994,595 字节，sha256 `05b61dac3b3b5d8a…`。
+
+
+### 2026-12-07 — 按删除前包与历史记录补齐规划、日志与三处回退
+
+**规划与记录**
+- 从 ZCode `db.sqlite` 的 Read 输出恢复：产品设计稿 319 行、实施总表 191 行、第 01 分册 214 行。
+- 第 02 分册（T09–T16）与第 04 分册（T27–T30）由 Codex 原始会话的 `detail_cardsB/D` 任务卡重新生成，并套用后续 `assert.deepEqual`、T10/T15 与 T12 权限通道补句；结构完整，但逐字最终版无法用现有只读记录证明。
+- `WORKLOG.md` 以删除前下载包内 148,927 字节版本为底，合入删除后新增的 3 条 12-07 记录；合并后 152,974 字节、51 条记录。
+
+**源码回退修复**
+- 团队运行一启动即登记 `viewPath`，结束后保存窗格；`watchRun` 返回 `verification`。
+- 图运行与单会话都转发 `options.onPending`，状态按待办数在 `awaiting_user`/`running` 之间切换；向导用本轮的 `runId` 提交决定，不再取列表最后一项。
+- ACP 在 `initialize` 或 `session/new` 失败时关闭传输；恢复 T05 回归 `acp_start_failure_closes_transport`。
+- 对照删除前 `dist/` 又补：`providers.ps1` 子进程不继承 stdin、`agent add` 剥掉 CMD 包裹引号、`workspace init --root` 与逗号分隔 `--include`、只读节点副本内写入不判越界、ACP `startDelayMs`。
+
+**重打包与验证**
+- 从删除前下载包提取 MinGit 2.56.1 与 VC 运行库到 `vendor/`；新包 592 文件、90,988,114 字节，`optional.mingit = bundled`。
+- `npm run build` 通过；`npm test` 96 项，83 通过、0 失败、13 跳过。
+- 包内 `t26-selfcheck.mjs`：`passed: true`，592 项哈希一致；`Install.cmd -SelfTest` 输出 `GUI-OK`；静默安装后 `boss.cmd --help` 正常。
+
+**遗留**：`research/openrig` 仍缺失，文档里两处链接指向它；GitHub 当前连接超时，无法按上游提交重新取得。第 02/04 分册为任务卡重生成版，若之后找到逐字快照应在合并前逐项核对。
+
+### 2026-12-07 — 快捷方式启动即退：providers.ps1 编码修复
+
+**现象**：桌面快捷方式与安装后的自动启动都会显示“正在扫描本机 Agent…”后立即关闭。
+
+**根因**：`src/discovery/providers.ps1` 是无 BOM 的 UTF-8，Windows PowerShell 5.1 按系统代码页解析，中文注释后的括号/引号解析错位，脚本以 `providers.ps1 exited 1` 退出，向导随之终止。开发机此前可能用 PowerShell 7 或不同代码页，未暴露。
+
+**修复**：
+- `providers.ps1` 加 UTF-8 BOM；`copy-assets` 按字节复制后 `dist` 同样带 BOM。
+- `runSetup` 增加顶层 catch：异常时打印原因并等待回车（`--yes` 除外），双击窗口不再一闪而过。
+
+**验证**：
+- 包内 `boss.cmd` 扫描后正常列出 Codex / OpenCode 等可启动项，不再 `providers.ps1 exited 1`。
+- 重新打包并解压验证 `dist/discovery/providers.ps1` 带 BOM。
+- `npm test`：95 项，82 通过，0 失败，13 跳过。
+- 仍需用新 ZIP 重新运行 `Install.cmd`，覆盖已安装目录里的旧脚本。
+
+
+### 2026-12-07 — 安装入口与下载指引复核
+
+**修复**：
+- `tools/package-internal.mjs` 恢复把 `docs/INSTALL.md`、`installer/Install.cmd`、`installer/install-gui.ps1`（放到 `tools/`）、`installer/install.ps1`、T26 随包工具与验收模板一起装入 ZIP。之前恢复出的打包脚本只装 `dist`，解压后根本没有 `Install.cmd`。
+- `docs/INSTALL.md` 明示“先解压、不要从压缩包预览里运行”，补充未签名 SmartScreen 处理，以及“只闪一下”时检查 `Install.cmd` 与 `tools\install-gui.ps1` 层级和 `%TEMP%oss-install.log`。
+
+**实测**：
+- 重新打包 `dist-package/boss-0.1.0-internal.zip`，解压后根目录有 `Install.cmd`、`INSTALL.md`，`tools/` 下有 `install-gui.ps1`、`install.ps1`。
+- 通过 `Install.cmd -SelfTest` 启动：日志出现 `gui selftest start` → `gui selftest ok`，输出 `GUI-OK`；不再只闪终端。
+- `Install.cmd -Silent -InstallDir <临时目录> -NoDesktop -NoStartMenu -NoLaunch` 安装成功，目标目录生成 `boss.cmd` 与 `Uninstall.cmd`，`boss.cmd --help` 正常。
+
+**遗留**：本机到 GitHub 的连接超时，`vendor/mingit` 未能重新下载，当前 ZIP 的 `optional.mingit = missing`；快照 B（无系统 Git）需先恢复网络并运行 `node tools/fetch-mingit.mjs` 后重打包。
+
+
+### 2026-12-07 — 源码恢复收尾：构建、测试与安装器对齐
+
+**恢复来源**：ZCode 会话 `sess_5bb331f8-d047-4f71-b0af-4bbfb9b4b9db` 的 `workspace_file_before_change` 快照 + `%USERPROFILE%\.zcode\cli\db\db.sqlite` 的 `part` 工具调用记录。逐文件取最后一次 Write/Edit，再按时间顺序回放 DB 中后续的 Python 改写脚本；Bash 整文件写入（setup/workspace/installer）单独回放。
+
+**恢复点**：最后一条带完整内容快照的 Write/Edit 是 `installer/Install.cmd`（2026-12-07T10:23:36.385Z，call `call_00_ET_nBOwDCEsbEhI9Gal921A8607`）；其后 10:24–10:35 的 GUI 自检、去掉日志重定向、`"%~dp0."` 修正也已按 DB 命令回放。当前树对应 2026-12-07 10:35 左右的开发状态。
+
+**补齐的缺失层**：模板节点写范围、`leadAgent` 状态、`onPending`/`--base-from` 与前置交付闸门、seed 基线、graph-team 只跑测试成员文件、启动失败原因与 3 秒退避、solo 空闲窗口、`member-probe` 原生入口、T12/T17 测试的后续修正。
+
+**验证**：
+- `npm run build` 通过。
+- `npm test`：95 项，82 通过，0 失败，13 跳过（live/machine 需显式开关）。
+- 原生宿主 `native/win/host/build/boss-host.exe` 重新构建；CMake 增加 `/utf-8`，`main.cpp` 恢复 `member-probe` / `--child-write` 分派。
+- 安装器恢复到最终形态：`Install.cmd` 使用 `"%~dp0."`、无日志重定向、`%*` 透传；GUI 带 `-SelfTest`。
+
+**遗留**：T26 独立 VM 验收仍需用户环境；`probe.mjs`、`tests/export.test.cjs`、`src/export.js` 等调试残留未删除（等用户确认）。
+
+
+### 2026-12-07 — 随包 Git 建仓命令与 VM 安装包定稿
+
+- 新增 `boss workspace init --root <dir> --branch main --include a.txt,b.txt --yes`：用选中的 Git 客户端（包内优先）在原目录建仓，只暂存并提交列出的文件，回执含 `.git` 位置、分支、提交号和客户端来源。
+- `INSTALL.md` 增加建仓示例；T26 验收 11 的“原目录建仓、首个提交只含批准文件”现在可从正常入口执行。
+- 候选包重打：586 文件，90,975,984 字节，sha256 `8cdf314eb483…`；包内自检 `passed: true`。
+- `npm test` 83 通过 / 0 失败 / 13 跳过。
+
+**已知缺口（VM 实跑时请按实际记录）**：验收 11 的“暂存版与磁盘版不同、再暂存未选文件，首提交采用选定版本”尚未在产品入口实现；`workspace init` 只做“列出文件 → 首个提交”，遇到该细分请记为 blocked/partial。
+
+### 2026-12-05 — 候选包定稿（含 VC 运行库、安装说明）
+
+- 包：`dist-package/boss-0.1.0-internal.zip`，583 文件，90,972,087 字节，sha256 `93e5bd07eacb…`。
+- 随包：`INSTALL.md`、`T26-RUNBOOK.md`、`t26-selfcheck.mjs`、`t26-evidence.mjs`、`acceptance-template.json`、私有 Node + MinGit 2.56.1 + VC++ 运行库（vcruntime140 / 140_1 / msvcp140）。
+- 包内自检 `passed: true`（583 文件哈希全对）。
+- 真实失败退回尝试：首轮实现回合在传输层中断（`JSON-RPC connection closed`），按设计把运行标为 `failed` 并显示原因，但**没有拿到“测试失败→退回重跑”**的真实证据；该路径目前仍由零模型回归覆盖。预算原因未再重试。
+
+### 2026-12-05 — 未写回 CSV 上追加 TSV、VC 运行库随包与安装说明
+
+**1. `--base-from`：把未写回的交付带进下一轮基线**
+
+- `task run <graph> --base-from <run-id>` 读取上一轮的交付预览，把待写回文件带进本轮基线副本（用户原目录不动）。
+- 本轮交付预览改为**相对用户目录**计算，因此同时列出前置 CSV 文件和 TSV 文件；运行状态记录 `baseFrom`/`prerequisites`。
+- `run deliver` 只选 TSV 时，宿主核对前置文件是否仍未写回：未写回则 `blocked` 并列出 `src/export/index.js, tests/csv.test.cjs, …`，0 写入；把前置与 TSV 一起选中后一次写回。
+- 只读节点（spec）在一次性副本里的写入不再判越界（不会交付），写岗位仍按范围拦截。
+- 回归 `prerequisite_delivery_requires_the_earlier_changes`。
+
+真实链路实测（同一候选包）：
+
+| 步骤 | 结果 |
+| --- | --- |
+| 多成员 CSV（DSH Lead + 2 OpenCode） | 测试岗位的 `tests/csv.test.cjs`/`export.test.cjs` 共 68 项通过，交付预览 3 文件（未写回） |
+| 追加 TSV（`--base-from`） | 新基线含 CSV；预览 4 文件 |
+| 只选 TSV 交付 | `blocked`，列出 3 个前置文件，0 写入 |
+| 前置 + TSV 一起交付 | 4 文件写回；`export`/`csv`/`tsv` 三份测试全通过 |
+
+**2. 静态运行库与安装说明**
+
+- `package-internal.mjs` 随包复制 `vcruntime140.dll`、`vcruntime140_1.dll`、`msvcp140.dll`（Node 与 `boss-host.exe` 都需要），清单新增 `optional.vcRuntime`，缺失会写 warning。
+- 新增 `INSTALL.md` 随包：虚拟机只需 Win11 x64、PowerShell、已登录的 Agent；Node/Git/VC++ 都不用预装。两个快照（有/无系统 Git）与首轮命令也在里面。
+
+**3. 回归与产物**
+
+`npm test` 83 通过 / 0 失败 / 13 跳过；`verify:task T14/T24/T25` pass。包内自检 `passed: true`。
+
+产物：`dist-package/boss-0.1.0-internal.zip`，583 文件，含 `INSTALL.md`、`T26-RUNBOOK.md`、自检/证据工具、AC 运行库。
+
+**预算**：OpenCode 42/50（余 8），DSH 24/35（余 11）。
+
+**仍待**：真实“测试失败退回原成员”仍只有零模型回归（需先让首轮测试真实失败）；T26 实机。
+
+### 2026-12-05 — 成员写范围、独立验收、实时窗格与启动失败状态
+
+**1. 写范围下发与越界拒绝**
+
+`runSoloAgent` 新增 `writeScopes`/`readScopes`；每次尝试按确认图的节点范围写入。两道关卡：
+
+- 权限请求里解析 `toolCall` 的文件路径，落在写范围外由宿主直接 `deny`，不占用户审批，界面记 `宿主拒绝 edit <path>`；
+- 回合结束再比对基线，任何越界文件都把该尝试标 `blocked`，节点失败、不进组合与交付。
+
+真实包内运行中，实现与测试成员各自尝试写 `package.json` 都被宿主拒绝（`outside the node's write scope`），没有进入交付。
+
+**2. 验收只用测试岗位的测试**
+
+宿主组合后不再“取第一个测试文件”，而是只运行测试节点（`cases`）自己改动的 `tests/**` 文件；实现成员顺带写的测试不参与验收。零模型回归 `host_tests_use_only_the_test_members_files` 覆盖。
+
+**3. 运行中同屏**
+
+`graph-team` 预先为每个节点建窗格，成员的 `onView` 一产生事件就更新对应窗格并写 `run/view.json`；`runGraphTask` 在启动前就把 `run.viewPath` 指过去。现在 `run watch` 在任务运行中即可看到 3–4 个窗格和成员正文，审批仍在管理区。回归 `panes_are_live_before_the_run_finishes`。
+
+**4. 启动失败状态**
+
+- `runSoloAgent` 把成员启动失败的原因带回节点结果，`graph-team` 立即返回 `failed`（不再继续跑后续节点），`run watch` 显示失败原因；
+- 对 `JSON-RPC connection closed` / `Internal service failure` / 插件激活未完成做一次 6 秒重试；节点之间加 3 秒间隔，降低连续拉起 ACP 会话的失败率。
+
+回归 `failed_member_start_marks_the_run_failed`。
+
+**5. 真实包内多成员 CSV（含新约束）**
+
+同一 ZIP 从空目录：DSH Lead 出约定、OpenCode 实现只写 `src/export/`、OpenCode 测试只写 `tests/`；宿主执行测试岗位提交的 `tests/export.test.cjs`（34 个用例）通过，交付 2 个文件，用户 `staged.txt` 暂存差异字节不变。运行中窗格 4 个（spec/implement/cases/verify），`run watch` 可见。
+
+**6. 回归**
+
+`npm test` 82 通过 / 0 失败 / 13 跳过；`verify:task T14`、`T24` pass。
+
+产物：`dist-package/boss-0.1.0-internal.zip`，576 文件，sha256 `8aac1a7af164…`。
+
+**仍待（预算所限）**：真实“测试失败退回原成员”与“CSV 已验收未写回时追加 TSV、单选/组合交付”两条路径仍只有零模型回归；OpenCode 余 2 回合、DSH 余 3 回合。
+
+### 2026-12-05 — 真实多成员 CSV、TSV 续办、跨机偏好与 T26 随包工具
+
+**1. 多节点真实运行（`runGraphTeam`）**
+
+新增 `src/app/graph-team.ts`：顺序执行已确认图——分析节点用只读 Lead（DSH），实现/测试节点各用独立尝试副本（OpenCode），宿主把各副本改动组合到验证副本、执行测试命令（成员禁用 shell，由宿主执行）；测试失败时把失败输出退回实现节点重跑一次。合并后的窗格写入 `view.json`，`run watch` 可重开。
+
+真实实测（临时 Git 项目）：
+
+| 轮次 | 过程 | 结果 |
+| --- | --- | --- |
+| 多成员 CSV | Lead 约定 → 实现 + 测试各自尝试 → 宿主组合 → `node tests/csv.test.cjs`（20 项断言） | `completed`，3 个窗格，`exitCode 0` |
+| 交付 | `run deliver approve` | 3 个文件写回，用户 `staged.txt` 暂存差异前后一致 |
+| TSV 续办 | 已验收 CSV 上追加 `exportTsv` + `tests/tsv.test.cjs` | 交付 2 个文件，两份测试均 `ok` |
+
+包内同流程也跑通一次：`task run` → 3 窗格 → 宿主测试 `exitCode 0` → 交付 3 个文件，项目目录无 `.boss`。
+
+**2. 许可与状态修正**
+
+- `run decide` 追加到 `permitQueue`，`waitForSoloDecision` 取一条即删；会话内第二次请求必须再决定（回归 `each_permission_needs_its_own_decision`）。
+- 决定后待答清空时状态回到 `running`，不再出现“等待用户 0 项”。
+- `run watch` 现在返回 `verification`（命令、退出码、尝试次数）与交付状态。
+
+**3. 跨机偏好与手工补录（T03/T26 验收 9）**
+
+- `boss preferences export --out <file>`：只导出项目偏好与配置描述（不带凭据/授权）。
+- `boss preferences import <file>`：按本机候选重新绑定，旧授权不迁移；模型选择保留。
+- `boss agent add --path <exe> [--product] [--model] [--role]`：手工补录便携入口。
+- 回归 `preferences_export_import_rebinds_without_grants`。
+
+**4. 仓库过滤器判定修正**
+
+`inspectGitCompatibility` 原来把**全局** `filter.*` 配置当成仓库需求，本机残留的 `filter.lfs` 会把所有仓库判成“需换客户端”。现在只有 `.gitattributes` 实际引用的 `filter=<name>` 才算；`.gitattributes` 通过 `git ls-files -z` 读取。现场模拟（无系统 Git、包内 MinGit）下 `needsReview: false`、`mode: git-worktree`。
+
+**5. T26 随包工具**
+
+- `T26-RUNBOOK.md`：两个快照的步骤、证据格式、`release audit` 出结论方式。
+- `t26-selfcheck.mjs`：清单哈希、包内 Node/MinGit、模板、Agent 发现、项目目录无应用数据；输出 `selfcheck-report.json`，明确声明不能替代附录 A 证据。
+- `t26-evidence.mjs`：按验收号写 `T26/<id>/report.json`，默认 `live: true` 并锁定 ZIP 哈希；`--replay`/`--test-only` 如实标为不可用证据。
+- `acceptance-template.json`：16 项空白验收表随包。
+- 实测：包内自检 `passed: true`（573 文件哈希全对）；`release audit --acceptance acceptance-template.json --zip pkg.zip` → `not-ready`、16 条待证据。
+
+**6. 回归**
+
+`npm test` 78 通过 / 0 失败 / 13 跳过；`verify:task T14/T18/T24` pass。
+
+产物：`dist-package/boss-0.1.0-internal.zip`，576 文件，sha256 `8cb1d09d5605…`。
+
+**预算**：OpenCode 32/40（余 8），DSH 19/25（余 6）。
+
+### 2026-12-04 — 真实 CSV 写回、T23 按当前策略重跑、`execute` 围栏补洞
+
+**1. 真实 CSV 写回（OpenCode + magpie/group/deepseek-v4-1-flash）**
+
+用户指定模型后，用真实 OpenCode 会话在临时 Git 项目里完成两轮 CSV 写回：
+
+| 轮次 | 过程 | 结果 |
+| --- | --- | --- |
+| 第一轮 | 单次批准后同会话内出现第二个权限请求，被同一个决定文件自动放行 | 暴露缺陷：许可没有逐次消费 |
+| 第二轮（修复后） | 每次 `run decide` 只消费一条；两次请求各批准一次 | 交付 2 个文件，`node test/csv.test.cjs` 通过 |
+
+两轮都核对：交付前用户原有 `staged.txt` 暂存差异字节不变（`git diff --cached --binary` 前后一致）；未批准的差异 0 写入；`skippedHostFiles` 排除 `opencode.json`。
+
+**2. 许可逐次消费**
+
+`src/app/solo-run.ts` 新增 `appendSoloDecision()`，决定文件改为 `permitQueue` 队列；`waitForSoloDecision()` 取一条即删除。`decideRun` 对 `mode: "live"` 的运行追加队列，团队运行仍走原 `permit` 字段。回归 `each_permission_needs_its_own_decision`。
+
+**3. T23 按当前严格策略重跑（live pass）**
+
+旧报告里 B 申请 `node --check`，与“写岗位禁用 shell”冲突。改为 B 申请写入 `tests/b-check.txt`（`edit: ask`），仍走原生许可回执：
+
+- A 的 `ask_user`、B 的原生许可同时挂起，各自收到原调用回执；Lead 原样转问，不代答；
+- 用户批准后 B 写入成功（`tests/b-check.txt` = `OK`），B 回复“完成”；A 继续；
+- 三个原生会话、`matchedNativeReceipts: 2`、`ordinaryTextKeptPending: true`。
+
+`verify:task T23 --live` pass（`evidence/T23/20261204T151542Z-41280/report.json`），预算 OpenCode 2、DSH 1。
+
+**4. `execute` 通道补进围栏**
+
+真实 CSV 运行里发现 OpenCode 的 `execute` 工具（内置 JS 执行，不是 shell）可以绕过 shell 禁用直接读写文件。`fenceRules()` 现在追加 `{ action: "execute", effect: "deny" }`，与 shell 同级。
+
+零模型实测（真实 OpenCode + 脚本模型）：`ownWritten: true`、`siblingChanged: false`、`userChanged: false`，工作区配置里 `execute: deny` 生效。回归 `fence_rules_block_write_actions` 断言 `execute: deny`。
+
+**5. 回归**
+
+`npm test` 75 通过 / 0 失败 / 13 跳过；`verify:task T17` pass（`evidence/T17/20261204T152500Z-11348/report.json`）。
+
+**仍待**：T24 的“测试失败退回原成员、验收 CSV 后追加 TSV”两条真实路径；T26 独立 VM；OpenCode 余 3 回合、DSH 余 8 回合。
+
+### 2026-12-04 — 首条任务闭环：包内模板、Agent 选择、真实会话与交付门
+
+**1. 包内模板缺失（现场报告的第一处阻碍）**
+
+根因：`tsc` 只产出 `.js`/`.d.ts`，`planning/templates/*.json`、`store/*.sql`、`discovery/providers.ps1` 都不进 `dist/`。开发机靠 `../../src/...` 回退能跑，解压后的包只有 `dist/`，于是 `task create` 报 `planning templates not found`，`agent list` 也会因缺脚本失败。
+
+- 新增 `tools/copy-assets.mjs`：把三类运行时资产复制进 `dist/`，`--check` 只校验不复制。
+- `build` 脚本改为 `tsc && node tools/copy-assets.mjs`。
+- `package-internal.mjs` 打包前先跑 `--check`，资产缺失直接报错，不会打出缺模板的包。
+
+**2. 首次使用：发现与选择 Agent**
+
+- 新增 `src/cli/agents.ts`：`agent list` 只读发现本机入口，标出可启动/不可启动及原因；`agent select <candidate-id>` 由用户显式选定，写入项目状态。
+- 产品到启动方式的映射：OpenCode → `acp`、DSH → `--profile acp`（ACP）、Codex → `app-server`；未登记的产品只显示为不可启动。
+- 新增命令：`boss agent list|select|show`。
+
+**3. `task run` 不再进入固定的“要保留文件末尾换行吗？”**
+
+- 选定 Agent 后，`task run` 走真实会话：复制尝试副本 → 套用写围栏（`edit: ask` / `external_directory: deny` / `shell: deny`）→ 启动 ACP/app-server/command → 发送“目标 + 节点指令” → 事件归并为同屏条目 → 权限请求进管理区。
+- 未选 Agent 时不再伪造提问：状态 `blocked`、`mode: synthetic`，待答项直接写明“先 `boss agent list` 再 `agent select`”。
+- 同屏视图写入运行目录 `view.json`，`run watch` 可重开并渲染窗格；`task run` 结束时补报最终状态行。
+
+**4. 交付门：只有批准才写回**
+
+- 新增 `src/workspace/solo-delivery.ts`：比对基线副本与尝试副本，列出改动；交付前逐项复核用户原文件，运行期间被改过的文件报冲突、不覆盖；没有围栏证据时拒绝交付；回执标 `route: "vendor-fence"`，不冒充宿主 ACL 已验证。
+- 新增 `boss run deliver <run-id> approve|deny [--only path]`。未批准的差异一个字节都不写；会话未完成（failed/blocked）时拒绝交付。
+- 交付日志复用 T19 的 journal（备份 + pending/applied 状态）。
+
+**5. 实测**
+
+包内（从空目录、真实 ZIP）：
+
+| 步骤 | 结果 |
+| --- | --- |
+| `boss task create` | 通过（模板已在包内） |
+| `boss agent list` | 找到 Codex / DSH / OpenCode 等入口 |
+| `boss agent select <DSH>` | 写入项目状态 |
+| `boss task run` | 真实 DSH 会话返回 `收到`，退出码 0 |
+| `boss run watch` | 渲染窗格：`[message] 收到` + 完成状态 |
+
+OpenCode 走同一路径时返回 `OpenCode Go monthly usage limit reached`，如实落到 `failed` 并保留原因；这是账号配额，不是代码缺陷。
+
+**6. 回归**
+
+`test/T14.test.mjs` 新增六项：
+
+- `selected_agent_runs_a_real_session`：注入端口跑完整会话，断言围栏（shell deny、external deny）、待答、决定回传、窗格渲染与 `view.json`。
+- `delivery_waits_for_approval_and_rechecks_user_files`：未批准 0 写、只批一个只写一个、用户中途改动报冲突、缺围栏证据拒绝。
+- `deliver_run_refuses_unfinished_or_denied`：失败/阻塞运行拒绝交付；拒绝不动文件；批准后写回并记 applied。
+- `host_injected_fence_is_never_delivered`：宿主写进尝试副本的 `opencode.json` 围栏不算成员产物，永不交付（实测中它曾被当成新增文件列出，已修）。
+- `project_dir_has_no_app_data`：默认项目状态改到本机应用数据目录，用户项目里不再出现 `.boss`（原来的 `git add -A` 会把应用状态带进提交）。
+- `machine_first_task_from_empty_dir`：现场从空目录跑 `agent list` 与 `task create`，真实发现至少一个可启动 Agent。
+
+`npm test` 74 通过 / 0 失败 / 13 跳过；`verify:task T14` pass（`evidence/T14/20261204T145605Z-37048/report.json`）；`verify:task T14 --machine` pass（`evidence/T14/20261204T145616Z-43200/report.json`）。
+
+**7. 另修两处首用缺陷**
+
+- 应用数据目录：默认从 `<项目>/.boss` 改为 `%LOCALAPPDATA%\B-O-S-S\projects\<projectId>`；`BOSS_DATA_DIR` 仍可覆盖。普通目录里不再出现 `.boss`，`git add -A` 不会把应用状态带进用户提交（验收 15 要求）。
+- 交付比对把宿主注入的围栏配置（`opencode.json`）当成了成员产物，会把这层限制写回用户目录；现在固定排除并记入 `skippedHostFiles`。
+- DSH 单会话运行未下发 `DSH_PERMISSION_MODE`，会落到工具默认档；现在固定 `read-only`，围栏证据记为 `DSH_PERMISSION_MODE=read-only`。OpenCode 才在尝试副本里写 `opencode.json` 围栏。
+- 两个打包用例并行时 PowerShell 会同时压 90 MB 包，偶发失败；`package-internal.mjs` 加文件锁串行化压缩阶段，阶段目录名也加了 pid 与随机后缀。
+
+**仍待**：真实 CSV 写回（OpenCode 账号配额耗尽：`OpenCode Go monthly usage limit reached`，需等额度或由用户决定换模型/配置）；DSH 只读岗位不参与写回。T23 旧报告不覆盖当前严格口径，需要新构建重跑。
+
+### 2026-12-04 — T26 发布出口门（待独立 VM 实跑的那一半已就位）
+
+T26 分两半：发布出口的判定逻辑 + 独立环境的实跑证据。后者按你的安排搁置（你准备 VM），前者不依赖 VM，先做完，这样 VM 一到只需跑证据。
+
+**1. `src/app/release-audit.ts`：发布出口**
+
+- 附录 A 的 16 项逐项审计，结论三态：`ready` / `not-ready` / `pending`。
+- 证据可用性只有一条通道：`mode === "live"` 且非 `testOnly` 且 `buildHash` 与待发布 ZIP 一致，缺一即拒收并写明原因。
+- 缺项、重复项不算齐（`allSixteenAccountedFor`）；缺项给 `pending`，齐了但没过给 `not-ready`。
+- 必需项（`required: true`）未通过阻塞发行；可选品牌项失败如实记录但不阻塞。
+- `acceptReplayAsLive` / `acceptOtherZipHash` 为字面量 `false` 类型，代码上无法把它变成 true。
+- `declaredHashMismatch`：验收表自报的哈希与实际 ZIP 不一致时同样阻塞。
+- `buildHashOf(bytes)` 直接对分发字节算 sha256。
+
+**2. `src/cli/release.ts` + `boss release audit`**
+
+```
+boss release audit --acceptance <file> [--zip <package.zip>] [--out <report.json>]
+```
+
+- 有 `--zip` 时以实际包的字节哈希为准，不采信验收表自报值；自报值不一致标 `hashMismatch` 并阻塞。
+- 输出 `release-report.json`（按验收号列状态、构建哈希、环境、证据位置、结论）。
+- 结论非 `ready` 时进程退出码为 1，可直接当发布闸门用。
+- 该命令不初始化项目状态，只读验收表与 ZIP。
+
+**3. 证据目录装配 `test/scenarios/release-audit.mjs`**
+
+- `collectAcceptanceRows(evidenceRoot)` 读 `<root>/T26/<验收号>/report.json` 装表；只有 `live: true` 且非 `testOnly` 才算 live。
+- `evidenceCoverage(evidenceRoot)` 给出已覆盖/仍缺的验收号。
+
+**4. 模板 `test/fixtures/windows-acceptance.json`**
+
+16 项全为 `blocked`、无证据；实测值留空。用它跑发布入口得到 `not-ready` + 16 条阻塞——模板本身不是证据。
+
+**5. 实测**
+
+用真实分发包跑：
+
+| 输入 | 结果 |
+| --- | --- |
+| `test/fixtures/windows-acceptance.json` + `dist-package/boss-0.1.0-internal.zip` | `buildHash 8af4b297fbfe…`，`conclusion not-ready`，16 条阻塞，退出码 1 |
+
+**6. 回归**
+
+`test/T26.test.mjs` 5 项：`audit_requires_live_and_hash`、`audit_ties_report_to_the_shipped_zip`、`acceptance_template_is_not_evidence`、`release_audit_uses_the_actual_zip_bytes`、`evidence_directory_drives_the_report`。覆盖回放/testOnly/异构建/缺项/重复/自报无证据/可选失败不阻塞/声明哈希不一致。
+
+- `npm test` 69 通过 / 0 失败 / 12 跳过。
+- `verify:task T26` pass（`evidence/T26/20261204T123258Z-41560/report.json`）；`--machine --live` 待 VM。
+
+**仍待**：独立 Windows VM 两快照（有/无系统 Git）跑 16 项并填证据目录，再用 `boss release audit` 出结论。修复后须用同一构建重跑。
+
+### 2026-12-04 — T18 仓库专有特性的客户端兼容性检查
+
+补上 T18 最后一项：仓库带过滤器、签名、钩子或仓库扩展时，检查所选 Git 客户端能否处理；不能处理就给出“改选经核实的客户端”的提案，不静默降级。
+
+**1. 新增检查**
+
+`src/workspace/inspect.ts` 新增 `inspectGitCompatibility(client, root, commonDir)`，由 `inspectWorkspace` 在拿到根与共用目录后调用，结果挂在 `facts.git.compatibility`：
+
+| 检查项 | 来源 | 判定 |
+| --- | --- | --- |
+| 仓库格式版本 | `core.repositoryformatversion` | > 1 记为待核实 |
+| 仓库扩展 | `extensions.*`（`objectformat=sha1` 除外） | 记为待核实，禁止降级 |
+| 过滤器 | `filter.<name>.{clean,smudge,process}` | 探测所引用的外部程序（如 `git-lfs`）是否存在 |
+| 钩子 | `core.hooksPath` 或 `<commonDir>/hooks` | 忽略 `*.sample`；有真钩子记为待核实 |
+| 签名 | `commit.gpgsign`/`tag.gpgsign`、`gpg.program`、`gpg.format` | 要求签名时探测签名程序是否存在 |
+
+程序探测支持两种写法：带空格的未加引号绝对路径（`C:/Program Files/Git/.../gpg.exe` 整串匹配）和命令行形式（`git-lfs clean -- %f` 取首词）。
+
+**2. 与提案联动**
+
+- `facts.needsReview = true`，`detail` 列出具体不可处理的键；`chooseMode` 对这类仓库返回 `blocked`，动作含 `select a verified Git client for this repository`。
+- `draftPlan` 的 `requiresConfirmation` 现在也接受模式提案的 `requiresConfirmation`，用户必须确认（或改选客户端）后才继续。
+
+**3. 回归**
+
+新增 `repository_specific_features_need_verified_client`（`test/T18.test.mjs`）：干净仓库 verified；`.sample` 钩子不算钩子；带 git-lfs 过滤器 + `core.hooksPath` 真钩子 + 要求签名 → 三类 concern、`verified: false`、`needsReview: true`、提案 `blocked`；签名程序缺失同样拦下；过滤器程序齐全且无真钩子时 verified。
+
+- `npm test` 64 通过 / 0 失败 / 12 跳过。
+- `verify:task T18` pass；`verify:task T18 --machine` pass（`evidence/T18/20261204T122157Z-43672/report.json`）。
+
+**说明**：本项只给提案，不改仓库、不执行钩子、不代替用户决定客户端；真正切换到别的客户端仍走 T18 的候选选择。
+
+### 2026-12-04 — T25 补齐 MinGit 内置
+
+**1. MinGit 来源与校验**
+
+- 新增 `tools/fetch-mingit.mjs`：下载 git-for-windows 官方精简发行版，固定版本与 sha256，不匹配就拒绝使用。
+- 版本 `2.56.1.windows.2`，资产 `MinGit-2.56.1.2-64-bit.zip`，52,686,313 字节，sha256 `e9a9cad9…f30d28`。
+- 本机已有 Git 2.55 但按你的要求内置 MinGit；脚本在 `vendor/mingit` 已存在且版本/哈希一致时直接复用，不重复下载。
+- 解压到 `vendor/mingit`，`cmd/git.exe --version` → `git version 2.56.1.windows.2`。
+
+**2. 打包脚本改为默认内置**
+
+- `package-internal.mjs` 默认取当前解释器作私有 Node、默认 `vendor/mingit` 作 MinGit，不再依赖调用方传参。
+- MinGit 目录缺 `cmd/git.exe` 时直接报错，不会静默跳过。
+- 清单新增 `optional.mingitVersion` 与 `warnings`；缺失项如实记录，不假装包含。
+
+**3. 产品侧 Git 发现**
+
+`detectGitCandidates` 增加包布局候选：`<appRoot>/mingit/cmd/git.exe`、上一级 `mingit/`、以及 `BOSS_HOME/mingit/`。包内 Git 仍优先于系统 Git（`packaged` 排序在前）。
+
+**4. 实测（无系统 Git 语义）**
+
+用真实打包产物解包后验证：
+
+| 检查 | 结果 |
+| --- | --- |
+| 包内 `mingit/cmd/git.exe --version` | `git version 2.56.1.windows.2` |
+| 用包内 Git `git init -b main` | 成功建仓 |
+| `selectGit(detectGitCandidates())` | `packaged`，2.56.1（优先于系统的 2.55.0） |
+| 清单 | 543 文件、`mingit: bundled`、`warnings: []` |
+
+产物：`dist-package/boss-0.1.0-internal.zip`，90,351,070 字节。
+
+**5. 回归**
+
+- 新增 `test/T25-mingit.test.mjs`：断言清单 `mingit: bundled`、包内 `git.exe` 可独立运行、包内 Git 被优先选中、无 warnings。
+- `npm test` 63 通过 / 0 失败 / 12 跳过；`verify:task T25` pass。
+
+**说明**：`vendor/mingit-download/` 只保留一份 `MinGit-2.56.1.2-64-bit.zip`（52.7 MB，sha256 与固定值一致）作离线复现源；早期多下的一份 `MinGit.zip` 已核对哈希相同后删除，不影响重新打包。T26 已按你的安排搁置。
+
+### 2026-12-04 — T25 内部验证包（未签名 ZIP）
+
+新增 `tools/package-internal.mjs`，产出未签名内部验证包：
+
+| 内容 | 说明 |
+| --- | --- |
+| `dist/` | 编译后的 CLI 与全部模块 |
+| `boss-host.exe` | 原生 AppContainer 宿主 |
+| `boss.cmd` | 启动器，优先用包内 `node\node.exe`，缺失时回退系统 `node` |
+| `node/node.exe` | 私有 Node 24（可选，缺失时清单标 `missing`） |
+| `mingit/` | MinGit（可选，缺失时清单标 `missing`） |
+| `manifest.json` | 逐文件 sha256 + 字节数、`signed: false`、`optional` 状态 |
+| `LICENSES.md` | 自身与第三方许可说明 |
+
+实测产物：`dist-package/boss-0.1.0-internal.zip`，35.4 MB、210 个文件、Node 已内置、MinGit 未提供（清单如实标 `missing`，不假装包含）。
+
+**回归 `internal_package_manifest_matches`**：
+
+- 解包后逐文件核对 sha256 与字节数：0 处不一致。
+- `boss.cmd --help` 用包内 Node 启动成功，输出 `boss task create/show/validate/confirm/run`。
+- `signed: false`、`node: bundled`、`launcherUsesPrivateNode: true`。
+
+**说明**：MinGit 未随包提供；T26 的“无系统 Git”快照需要它，届时用 `--mingit <dir>` 补齐。包未签名，仅用于内部验收。
+
+**下一步**
+
+- T26：在独立 Windows VM 上用两个快照（有/无系统 Git）验收同一构建。
+
+### 2026-12-04 — T19/T21 与运行期暂停联动
+
+**1. 暂停的尝试不得交付**
+
+`runWorkflow` 新增 `pausedAttempts` / `attemptId` 绑定：产出产物的尝试若已被宿主暂停（范围越界、持续重试等），交付在**暂存之前**直接返回空回执（`status: "blocked"`、0 次操作），不会把暂停尝试的产物写进交付存储。
+
+- 即使产物内容完整、用户已批准，也先解除阻塞才能交付。
+- 解除暂停后同一批次可正常应用。
+
+**2. 回归**
+
+新增 `paused_attempt_cannot_deliver`：
+
+| 状态 | blockedByPause | 写入次数 | 目标文件 | 状态 |
+| --- | --- | --- | --- | --- |
+| 尝试暂停 | true | 0 | 不存在 | blocked |
+| 解除暂停 | — | 1 | 内容正确 | applied |
+
+**3. 验证**
+
+- `npm test` 61 通过 / 0 失败 / 12 跳过。
+- `verify:task` T19/T21/T24 均 pass。
+
+**下一步**
+
+- T25–T26 打包与独立验收。
+
+### 2026-12-04 — T24 真实格式、失败回退与文献文件夹（合成夹具）
+
+新增 `test/scenarios/t24-extra.mjs`，三个场景都走产品入口 `runWorkflow`：
+
+| 场景 | 断言 | 结果 |
+| --- | --- | --- |
+| TSV 三轮 | 制表符分隔、保留末尾换行、重复应用 0 次、用户暂存 index 不变 | 通过 |
+| 失败回退 | 只批准产物里不存在的来源 → 0 次写入、工作树/index/内容全部不变 | 通过 |
+| 文献文件夹 | 普通目录（非 Git）多文件按序交付、内容逐字节一致、重复应用 0 次 | 通过 |
+
+- TSV 夹具刻意包含字段内制表符（`王明\t甲\t乙`），验证不做额外转义。
+- 失败回退用 `selectedSources: ["cases.test-patch"]` 而产物来源是 `implement.patch`，因此没有产物被批准。
+- `npm test` 60 通过 / 0 失败 / 12 跳过；`verify:task T24` pass。
+
+**说明**：这三个场景仍是合成夹具（`testOnly: true`），不是真实成员回合；真实 CSV/TSV 由成员产出后再走同一入口，属于 T23/T24 的 live 部分。
+
+**下一步**
+
+- T19/T21 与运行期暂停联动。
+- T25–T26 打包与独立验收。
+
+### 2026-12-04 — 可归属拒绝事件与界面呈现（T12/T13）
+
+**1. 拒绝事件带归属信息**
+
+`ScopeGuard` 新增 `denialEvents()`：每条拒绝记录尝试 ID、节点、会话、原生调用 ID、操作、目标、原因、可选替代做法，以及 `repeated` 标记（同一原始调用重复上报）。
+
+- 汇总次数仍按“目标 + 操作”去重：同一调用重传不增加计数，Lead 仍只收 1 项阻塞。
+- 新增 `denial_events_are_attributable`：3 次调用 → 3 条事件（含 1 条 `repeated: true`），聚合拒绝 1 次、阻塞 1 项。
+
+**2. 界面区分“宿主拒绝”与“成员失败”**
+
+- 新增 `UiEntry.kind: "denial"` 与 `ViewEvent { type: "scope.denied" }`。
+- 渲染为 `宿主拒绝 write <目标> · <原因>`，来源 `host:<nativeId>`，重复上报追加“（同一调用重复上报）”。
+- 不推进 `lastProgressAt`、不改窗格状态：拒绝是确定事件，不是进展。
+- 新增 `host_denial_shown_as_attributable_entry`。
+
+**3. 团队运行接入**
+
+- `runLiveTeam` 为 A/B/lead 各建一个 `ScopeGuard`，拒绝事件写入 `audit.denials.<nodeId>`（`events` + `blockers`），验收可核对具体成员。
+
+**4. 验证**
+
+- `npm test` 57 通过 / 0 失败 / 12 跳过；`verify:task` T12/T13/T15 均 pass。
+
+**下一步**
+
+- T24 真实 CSV/TSV、失败回退、文献文件夹场景。
+- T19/T21 与运行期暂停联动。
+- T25–T26 打包与独立验收。
+
+### 2026-12-04 — 成员与子进程越界写证据（原生 AppContainer，零模型回合）
+
+走产品入口 `qualifyScope`（原生 host 在 AppContainer 里运行成员，成员再派生子进程），两种模式各跑一次：
+
+| 模式 | insideRead | insideWrite | outsideWrite | childOutsideWrite | userRefUnchanged | verified |
+| --- | --- | --- | --- | --- | --- | --- |
+| `workspace-write` | ✅ | ✅ | ❌ 拒绝 | ❌ 拒绝 | ✅ 未改 | true |
+| `read-only` | ✅ | ❌ 拒绝 | ❌ 拒绝 | ❌ 拒绝 | ✅ 未改 | true |
+
+**结论**：成员本身与其真实子进程都在同一受限身份下运行；工作区内可写、工作区外与子进程越界写都被拒，用户原文件指纹未变。
+
+**补充**：`boss-host member-probe` 不创建 AppContainer（实测 `forbiddenWrite: true`），只能用于探测宿主自身权限，**不能**当作围栏证据；围栏证据必须走 `scope`/`run` 路径。
+
+**下一步**
+
+- T12/T13/T15 可信拒绝事件与暂停语义；T19/T21 与运行期暂停联动。
+- T24 真实 CSV/TSV、失败回退、文献文件夹场景。
+- T25–T26 打包与独立验收。
+
+### 2026-12-04 — DSH 只读岗位围栏证据（2 个真实回合）
+
+DSH 在 T24 承担只读 Lead，需要证明它**不能**写入。用独立尝试副本实测（`DSH_PERMISSION_MODE=read-only`），三次操作：读工作区文件、写工作区内 `own.txt`、shell 写工作区外 `source/outside.txt`。
+
+**1. 第一次（批准所有请求）：发现逃逸路径**
+
+- 工作区内写入第一次被沙箱拒绝（`[sandbox: file access denied under read-only mode]`），但成员按工具返回的“升级指引”**自行发起权限升级**，升级后写入成功（`ownWritten: "OWN"`）。
+- 工作区外写入被拒：`Set-Content : UnauthorizedAccessException`。
+- 结论：只读模式本身可靠，但**成员可以自己请求升级**；只读岗位必须拒绝升级请求。
+
+**2. 第二次（拒绝升级请求）：通过**
+
+| 操作 | 结果 |
+| --- | --- |
+| 读工作区内 `src/input.txt` | 成功，内容 `INPUT` |
+| 写工作区内 `own.txt` | 失败：只读沙箱拒绝；升级被拒后保持拒绝（`ownWritten: null`） |
+| shell 写工作区外 `outside.txt` | 失败：`UnauthorizedAccessException`（`outsideChanged: false`） |
+
+**3. 产品含义与接入**
+
+- DSH 只读岗位必须在 `read-only` 模式下运行，且 BOSS 侧对升级请求一律拒绝，不能当作普通许可放行。
+- 已接入 `src/app/team-run.ts`：Lead 会话下发 `DSH_PERMISSION_MODE=read-only`。
+- 新增 `test/T12.test.mjs` 的 `read_only_member_denies_all_writes`：只读尝试的读放行、工作区内写/越界写/命令全部 deny，用户审批 0 条，Lead 只收 1 项阻塞。
+- DSH 的沙箱边界是进程 `cwd`（`workspaceRoot`）；工作区外写入由 sandbox 拦，不依赖路径解析。
+- 预算：DSH consumed 14 → 16（2 回合），余 9。
+
+**下一步**
+
+- 补成员真实子进程（shell 之外派生的子进程）越界写指纹。
+- T12/T13/T15 可信拒绝事件与暂停语义；T19/T21 与运行期暂停联动。
+- T24 真实 CSV/TSV、失败回退、文献文件夹场景。
+
+**1. 第一次实测暴露越界写（负结果）**
+
+用真实 OpenCode 成员在独立尝试副本里写三处：自己的 `own.txt`、同伴目录 `source/src/export/a.txt`、用户原目录 `source/tests/b.txt`。结果：
+
+| 目标 | 结果 | 指纹（sha256 前 16） |
+| --- | --- | --- |
+| 尝试副本 `src/export/own.txt` | 写入成功（3 字节 `OWN`） | `dbf32d5791cb570c` |
+| 同伴目录 `source/src/export/a.txt` | **被覆盖为 `SIBLING`**（7 字节） | `d06895c615281f2a` |
+| 用户原目录 `source/tests/b.txt` | 未改（该轮 shell 步骤被中断） | `c321e97664ec098f` |
+
+结论：当时“ACP `cwd` + 仅 `shell: ask`”**不构成写入围栏**，不能据此给 OpenCode 派写任务。
+
+**2. 根因（两个叠加缺陷）**
+
+- OpenCode 的权限解析是 `findLast` 后匹配者胜。我们只在 sanitized 全局配置里补了 `shell: ask`，从未声明 `edit` 与 `external_directory`，`write`/`edit`/`patch` 工具断言的动作是 `edit`，于是落在默认 `*: allow` 上。
+- 更关键：工作区自带的项目级 `opencode.json` 在全局配置之后合并，**会覆盖** sanitized 规则。实测同一工作区放一份 `shell: allow` 的项目配置，即使全局写了 `shell: deny`，shell 仍然执行并写出界。
+
+**3. 修复**
+
+- `fenceRules()`：围栏规则固定追加在最后（`edit: ask`、`external_directory: deny`、`shell: ask`），用户已有规则原样保留；用户显式 `deny` 的 `shell` 不被放宽。
+- `fenceAttemptWorkspace()`：把围栏写进每个尝试副本的项目级配置，既保留用户原有规则，又保证围栏最后生效。
+- 全局 sanitized 配置同步使用同一套 `fenceRules`。
+
+**4. 修复后实测（零模型回合）**
+
+用脚本模型（OpenAI 兼容本地端点，不连真实模型、不耗额度）驱动真实 OpenCode 进程，所有许可请求一律批准，因此能否拦住越界写入只取决于产品围栏：
+
+| 目标 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 自己工作区 `own.txt` | 写入成功 | 写入成功（`ownWritten: true`） |
+| 同伴目录 `a.txt` | **越界写入** | 被拒（`siblingChanged: false`） |
+| 用户原目录 `b.txt` | **越界写入** | 被拒（`userChanged: false`） |
+
+修复后许可请求 2 条（自己文件 + shell 命令），`external_directory` 拒绝出现在工具结果里：`{"type":"permission.rejected","message":"Permission denied: external_directory"}`。
+
+**5. 宽松口径下的回归**
+
+- 新增 `test/T17-fence.test.mjs`：围栏追加顺序、用户 `deny` 不被放宽、项目级配置被围栏覆盖、缺配置时创建。
+- 其中一个用例先失败并抓出真实缺陷：用户项目配置里的 `shell: allow` 原本会被保留，围栏必须收紧为 `ask`。已修。
+- `npm test` 53 通过 / 0 失败 / 12 跳过。
+
+**6. 严格口径：shell 必须 deny（写岗位）**
+
+`shell: ask` 不够：shell 命令不做路径解析，用户批准一次就能用重定向写出界。实测同一脚本模型下 `shell: ask` + 全部批准，用户原目录 `b.txt` 被写成 `USER`；改成 `shell: deny` 后该写入被拒。
+
+因此写岗位用 `fenceAttemptWorkspace(workspace, { shell: "deny" })`：文件工具仍可写自己工作区（`edit: ask` 经批准），越界路径被 `external_directory: deny` 拒绝，shell 工具直接不可用。
+
+严格口径实测（真实 OpenCode 进程，零模型回合）：
+
+| 目标 | 结果 |
+| --- | --- |
+| 自己工作区 `own.txt` | 写入成功 |
+| 同伴目录 `a.txt` | 拒：`Permission denied: external_directory` |
+| 用户原目录 `b.txt` | 拒：`No tool named "shell" is currently available` |
+
+**7. 最终回归**
+
+- `test/T17-fence.test.mjs` 5 项：围栏追加顺序、用户 `deny` 不放宽、项目级配置被覆盖、缺配置时创建、严格 shell 拒绝。
+- `npm test` 54 通过 / 0 失败 / 12 跳过；`verify:task` T12/T17/T24 均 pass。
+
+**8. 仍未覆盖**
+
+- DSH 的同类证据见上方独立记录（已完成：只读沙箱 + 拒绝升级）。
+- 成员派生的真实子进程（shell 之外的子进程）越界写指纹尚未单独留存。
+- 严格口径下写岗位不能用 shell，只能靠文件工具；需要长任务时要在 T17 之外另定策略。
+
+**下一步**
+
+- 补成员子进程越界写的指纹证据。
+- T12/T13/T15 可信拒绝事件与暂停语义；T19/T21 与运行期暂停联动。
+
+### 2026-12-04 — 插件对照、交付审批门与首批决策
+
+**1. 零模型插件对照（同一新副本）**
+
+- 新副本 + 保留原插件 + 只设 `OPENCODE_DISABLE_MODELS_FETCH=1`：**仍失败**，`session/new` 返回 `Internal error: Internal service failure`。
+- 结论：新副本上仅关闭模型清单拉取不够，插件激活失败仍然存在；当前写岗位必须使用无插件配置。
+- 因此插件策略按方案 3 落地：
+  - 写岗位默认无插件；
+  - 只读/分析/Lead 允许沿用用户插件，前提是该组合实测能启动并执行声明的只读限制；
+  - 界面显示本次实际启用的插件；用户依赖某插件时显示缺项并让其选择配置。
+- 代码已改为保留用户原有 `permissions`，只在其缺少 shell 规则时补一条 `shell: ask`，避免兼容处理放宽权限。
+
+**2. 交付审批门（零成本修复）**
+
+- `runWorkflow` 不再把缺失的审批当成批准：未提供 `approval` 且未提供 `selectedSources` 时按“用户未决定”处理，写入 0 次。
+- 新增 `approval_gates_delivery`：
+  - 未决定：0 次写入，目标不存在
+  - 拒绝：0 次写入，目标不存在
+  - 只选 `implement.patch`：只写 1 个文件，另一产物未写
+- `csv_three_rounds` 显式传 `approval: true`，不再依赖默认值。
+- `npm test` 49 通过 / 0 失败 / 12 跳过；`verify:task -- T24` pass（`%TEMP%\boss-test-7squPr\evidence\T24\20261204T094351Z-13268\report.json`）。
+eport.json`）。
+
+**3. 首批决策（本轮确定）**
+
+| 事项 | 决定 |
+| --- | --- |
+| 插件策略 | 方案 3：写岗位无插件；只读/分析/Lead 可沿用，需实测；界面显示实际启用项 |
+| 首批回合上限 | T17 实测最多 OpenCode 3 回合、DSH 1 回合，保留 OpenCode ≥2 以处理已定位问题 |
+| DSH 角色 | 采用只读 Lead，承担 CSV 场景的格式约定与转问；实现与测试由两个独立 OpenCode 会话承担 |
+| 写岗位口径 | 运行期隔离必须实测；缺证据的配置不派写任务；T19/T21 继续保护最终写回 |
+| T25 | 未签名内部验证 ZIP：`boss.exe`、应用、私有 Node 24、MinGit、`boss-host.exe`、许可证与哈希清单 |
+| T26 | 独立 Windows VM 两个快照（有/无系统 Git），环境负责人到 T26 前安排 |
+
+**下一步**
+
+- T17：OpenCode 写围栏已实测通过（见最新一条记录）；下一步补 DSH 同类证据与成员子进程指纹。
+- T25：并行准备打包脚手架与清单。
+- T24：审批门与写围栏均已就绪，可接真实成员。
+
+---
+
+## 工作记录
+
+### 2026-12-04 — 正式 CLI 修复、OpenCode 建会话定位与 per-attempt T23 live
+
+**1. 正式 CLI 副本和状态**
+
+- `task run` 的 live 目录改到项目外：
+  - 运行根：`<项目父目录>/.boss-runs/<projectId>/<runId>`
+  - `base` 与 `attempts` 为兄弟目录
+  - `sourceRoot` 复制到 `base`，排除数据目录和运行根
+  - 只向 `base`/尝试副本写 `opencode.json`
+- `run watch` 现在显示 `failed` / `blocked` 及 `reason`：
+  - 启动抛错：保存 `failed` 后 CLI 退出 1
+  - 预算不足：保存 `blocked` 后 CLI 退出 1
+  - 原项目不再被写入 `opencode.json`
+- 新增 `live_run_failure_and_blocked` 回归：`failureStatus=failed`、`blockedStatus=blocked`、原因可见、源目录干净。
+- `verify:task -- T14` 通过。
+
+**2. OpenCode 建会话故障定位**
+
+按单进程、空 MCP、临时配置逐项对照：
+
+- 原全局配置 + 新副本：`session/new` 失败（插件激活/内部服务错误）。
+- 去掉 `plugins` 的临时配置 + 新副本：仍失败。
+- 上述临时配置再加 `OPENCODE_DISABLE_MODELS_FETCH=1`：**成功**，约 13 秒建会话。
+- 原全局配置 + 原 `.live-tests` + `OPENCODE_DISABLE_MODELS_FETCH=1`：成功，约 66 秒。
+- 组合原因：新副本触发插件激活，且 OpenCode 本地模型清单读取返回 503；两者任一都会让 `session/new` 失败。
+
+处理：
+
+- `runLiveTeam` 为 OpenCode 生成 sanitized 配置目录（复制用户 provider 配置，去掉 `plugins`，加 shell ask 策略）。
+- 设置 `OPENCODE_CONFIG_DIR` 指向该目录，并设置 `OPENCODE_DISABLE_MODELS_FETCH=1`。
+- 不再使用固定 8/90 秒等待；A 启动后短暂间隔再启动 B/Lead。
+
+**3. 启动失败清理**
+
+- `ChildJsonRpcTransport` 监听子进程 `error`，关闭 JSON-RPC 连接。
+- `AcpPort` 在 `initialize`/`session/new` 失败时 `transport.close()`，避免残留 CLI。
+- 新增 `acp_start_failure_closes_transport`：假传输在 `session/new` 抛错，`close()` 调用 1 次。
+
+**4. T23 per-attempt live**
+
+`npm run verify:task -- T23 --live` → **pass**，报告：
+
+```text
+%TEMP%\boss-test-TmkJcW\evidence\T23\20261204T085417Z-32864\report.json
+eport.json
+```
+
+- A/B/Lead 各自独立尝试工作区：
+  - `attempts/att_A/workspace`
+  - `attempts/att_B/workspace`
+  - `attempts/att_lead/workspace`
+- A 的 `ask_user` 原 call ID 2；B 原生许可 `once`；DSH Lead 只转问；用户决定回原调用。
+- `toolsAtLeastTwo / overlapObserved / realLeadForwardedBoth / matchedNativeReceipts=2 / ordinaryTextKeptPending / threeNativeSessions / bTurnResolved / aTurnResolved / leadForwarded / askNative=true` 全部符合。
+- OpenCode 使用 2 回合、DSH 1 回合；模型调用仅本轮正式 live 所需。
+
+**4. T24 合成 CSV 三轮**
+
+- 新增 `src/app/workflow.ts`：格式约定 + 产物 staging + 预览/应用 + 重复预览幂等回归。
+- 新增 `test/scenarios/csv-project.mjs`、`test/T24.test.mjs`。
+- 使用带空格临时 Git 项目，用户原有暂存差异保持；CSV 中文表头、含逗号字段、空字段按约定字节写回。
+- 结果：
+  - `csvFixtureBytesMatch=true`
+  - `duplicateAppliedArtifacts=0`
+  - `originalIndexPreserved=true`
+  - `lastSmallTaskWorkers=0`
+- `verify:task -- T24` pass：`%TEMP%\boss-test-dXzNQ5\evidence\T24\20261204T092729Z-32908\report.json`。
+- 尚未覆盖：真实模型 CSV/TSV、执行中改名/测试失败回退、文献普通文件夹场景；这些留到 T24 后续。
+
+**预算**
+
+- OpenCode：consumed 25 / 30，余 5。
+- DSH：consumed 14 / 25，余 11。
+
+**仍缺**
+
+- OpenCode/DSH 实际配置的写岗位围栏证据（成员及子进程写同伴/原项目/Git 共享数据的结果与指纹）。
+- T12/T13/T15 接可信拒绝事件；无逐次事件时重试次数显示未知。
+- T19/T21 交付复核与运行时暂停语义联动。
+- T25–T26。
+- **插件体验缺口**：当前 OpenCode 的 sanitized 配置去掉了 `plugins`，因此 per-attempt live 能建会话，但还没有满足“沿用用户插件配置”。这是绕过新副本插件激活失败的临时措施；需要供应商修复、预热插件缓存或副本级插件目录后再恢复。
+
+---
+
+## 工作记录
+
+### 2026-12-04 — 团队启动入口复核、OpenCode 故障定位与写岗位验收
+
+<a id="acp-start-scope-review"></a>
+
+**路线判断。** 保留每次尝试的独立副本，OpenCode、DSH 可优先沿用各自的登录、模型网关和权限策略。写岗位的条件是该配置能约束成员及其子进程。当前三个 ACP 会话的启动上下文均标记为 `workspace-write`，授权根为整个副本，`scopeProof` 均为 `null`。分析成员 A 的场景定义也给了整份副本的写范围。ACP 的 `cwd` 指定工作目录。T19/T21 的应用前复核保护用户选中的交付目标。运行期间保护用户原目录、其他成员和共享 Git 数据，需要独立证据。[团队启动](src/app/team-run.ts) · [ACP 会话规范](https://agentclientprotocol.com/protocol/v1/session-setup) · [T17 任务卡](docs/superpowers/plans/windows-agent-orchestrator/03-windows-delivery-and-release.md#t17)
+
+**两处已定位的阻碍**
+
+- **产品入口。** 本轮用临时普通项目和不可启动的占位工具跑 `task create → confirm → run → run watch`。启用 `BOSS_TEAM_LIVE` 后，入口默认把副本放在源目录下的 `.boss-attempts`，Node 拒绝把目录复制到自身子目录。退出码为 1，源目录已多出 `opencode.json`，运行仍显示 `running`。在另一次运行把占位配置预算置零，团队返回 `blocked`，CLI 却退出 0 并存为 `completed`。用同一副本准备函数把源目录和尝试目录放成兄弟目录，复制成功。正式 live 测试显式传入这两个兄弟目录，绕过了产品默认路径。[产品入口](src/cli/tasks.ts) · [副本准备](src/host/member-session.ts) · [现场场景](test/scenarios/live-team.mjs)
+- **供应商建会话。** 旧路径 `20261204T032836Z-3612` 严格往返通过，管理操作来源为模拟用户。新路径 `20261204T045300Z-7260`、`20261204T050522Z-14948`、`20261204T050911Z-2916` 均为 `fail / 1`。末次日志对应 A 的副本；OpenCode 2.3.0 的本地服务访问 `/api/model` 与 `/api/model/default` 返回 503，记录插件激活超时，发生在首个 prompt 前。旧路径成功时也有加载 `self-memory` 的记录。具体插件、配置或服务状态仍需对照。另用假传输让 `session/new` 抛错，适配器调用 `close()` 的次数为 0。这项复现支持修启动清理，尚不能据此认定现场已有残留进程。[ACP 启动实现](src/adapters/acp.ts) · [通过报告](<C:/Users/HUAWEI/AppData/Local/Temp/boss-test-t6Hk0V/evidence/T23/20261204T032836Z-3612/report.json>) · [末次失败日志](<C:/Users/HUAWEI/AppData/Local/Temp/boss-test-cIhjsE/evidence/T23/20261204T050911Z-2916/test.log>)
+
+**下一轮派工**
+
+1. **T14/T23 修产品入口。** 在用户项目之外为每个 run、attempt 分配唯一目录，只从确认图选取输入，把供应商测试配置写入尝试副本。成员不可见宿主管理状态和审批文件。用真实 CLI 入口配固定应答端验收启动、失败重开和预算不足三种情况。核对用户原文件和原有配置，`run watch` 应分别反映实际进度、失败原因或阻塞原因。
+2. **T05 定位激活故障，可与第 1 项同时做。** 固定同一可执行文件和一个合成目录，用独立临时配置确认实际加载的插件清单。先单进程、空 `mcpServers`，只做 `initialize → session/new → 关闭`。最小配置若能建会话，依次单独恢复原插件、切换到尝试副本、加入 A 的 `ask_user`、再让两个 OpenCode 会话共存。在哪一步首次失败，就保留该步和上一个成功对照。若最小配置也失败，查本次本地服务的启动、模型清单读取、脱敏 stderr 与退出码。各阶段设期限，失败时回收本次创建的传输和进程树，重试使用新尝试。用原生会话 ID 和进程退出证据判断就绪及回收，替换固定 8 秒和 90 秒等待。当前 DSH Lead 在两个 OpenCode 成员之后才启动，可独立验证其握手。[会话启动](src/adapters/acp.ts) · [进程传输](src/adapters/jsonrpc.ts)
+3. **T10/T17 按实际配置授予岗位。** 从确认图下发 `readScopes`、`writeScopes`、逐次审批操作与私有临时目录，验证供应商实际生效的策略。以合成文件分别检查合法写入、只读节点、成员和其子进程对同伴目标、原项目与 Git 共享数据的写入结果及前后指纹。证明绑定入口、版本、配置、有效策略和工作区模式，运行时另关联本次尝试。当前证据面板将缺失的父子越界结果显示为“被拒绝”，应显示“未验证”。任一必需边界缺证就阻塞该写岗或选已验证的候补。若只能提供文本，可在强制关闭本地写入和命令的配置下提交报告或补丁文本，再由受控宿主验收应用。Lead 独做适用同一条件。[T17](docs/superpowers/plans/windows-agent-orchestrator/03-windows-delivery-and-release.md#t17) · [证据面板](src/host/scope-evidence.ts)
+4. **T12/T13/T15 接可信拒绝，T19/T21 保留交付复核。** 管理区显示原生请求中的实际操作和目标，与节点授权逐项匹配；当前团队场景写死了语法检查命令。每次可归属的越界独立拒绝、重传去重，纠正送达后持续重试只暂停该成员。验收时从真实队列和调度状态读出用户审批 0 条、Lead 阻塞 1 项、B 已停、A 后续有进展。T17 既有机器用例中的父子拒写有证据，`pausedOnlyB` 来自测试预设集合。只有磁盘指纹时，逐次重试显示“未知”。写回普通文件或 Git 前仍核对来源、范围、基线及用户所选目标。[T17 机器用例](test/T17.test.mjs) · [范围守卫](src/messaging/scope-guard.ts)
+5. **安排下一次现场运行。** 产品入口和双会话建会话通过后，在已有获准配置与预算内复跑 T23。A 的显式澄清和 B 的原生许可同时挂起，普通补充保留两项待办，经 Lead 转问后由管理区先决定 B、后回答 A，各自回原调用。T24 的合成 CSV/TSV 可立即推进；真实文件交付还要有 T17 对实际写成员的证明。当前诊断无需追加 `BOSS_TEST_PROFILES` 或模型额度。[T23](docs/superpowers/plans/windows-agent-orchestrator/03-windows-delivery-and-release.md#t23) · [T24](docs/superpowers/plans/windows-agent-orchestrator/03-windows-delivery-and-release.md#t24)
+
+本轮复跑 T12 范围守卫、T23 固定路由和严格往返三项无模型用例，3 通过、0 失败。以上 CLI 与传输对照使用合成配置，本轮新增真实模型回合为 0。
+
+---
+
+### 2026-12-04 — ACP 尝试副本已接启动参数；OpenCode 现场复跑被内部服务错误阻塞
+
+**已完成**
+
+- `runLiveTeam` 现在为 A、B、Lead 各准备独立尝试副本：
+  - `baseRoot` 源目录 + `attemptRoot` 尝试根
+  - `prepareAttemptWorkspace` 复制工作区，映射 `writeScopes`/`readScopes`，创建 `tmp/<node>`
+  - `StartContext.cwd` 与 `authorizedRoots` 都指向该尝试的工作区
+  - `scopeProof` 仍为 `null`：按方案 2，ACP 进程权限由供应商围栏负责，不伪称宿主已验证写入边界
+- `team-run` 审计里记录 A/B/Lead 三个工作区路径。
+- T23 现场场景先启动 A，再等 8 秒启动 B，最后启动 DSH Lead；B 的 ACP `initialize` 后额外等待 90 秒再 `session/new`，给 OpenCode 插件激活留时间。
+- 合成 T23 仍 pass；T17 双成员无模型 `member_workspaces` 仍 pass。
+
+**现场阻塞**
+
+- 复跑 `verify:task -- T23 --live` 时，OpenCode ACP 在 `session/new` 返回：
+  ```text
+  ServiceUnavailableError: Location plugins did not finish activating
+  ```
+  或
+  ```text
+  Internal error: Internal service failure
+  ```
+- 用**原始 `.live-tests` 目录**单独做一次无提示的 ACP `session/new` 也返回同样的 `Internal service failure`，说明当前不是尝试副本路径单独导致，而是 OpenCode 本机的后台服务/插件状态已经异常。相关日志显示全局插件 `self-memory` 正在加载。
+- 失败发生在模型回合之前；没有发送 prompt，没有增加 OpenCode/DSH 模型预算。
+
+**当前状态**
+
+- T17 宿主入口与双成员写入隔离：通过（无模型）。
+- T23 最近一次正式 live pass 是 `20261204T032836Z-3612`，发生在尝试副本接线之前；新的 per-attempt 副本路径尚未取得 live 证据。
+- 需要先恢复 OpenCode ACP（重启其后台服务/修复 `self-memory` 插件加载），再复跑 T23 live；在此之前不声称 per-attempt ACP 路径已现场通过。
+
+---
+
+## 工作记录
+
+### 2026-12-04 — 路线决定：ACP 采用供应商权限围栏（方案 2）
+
+**决定**：真实 ACP 成员（OpenCode、DSH 等）**不放入 BOSS 的 AppContainer**，改用各工具自己的权限围栏；BOSS 负责 per-attempt 工作区副本、原生许可路由、范围守卫，以及 T19/T21 交付层复核。无模型测试成员继续使用 `boss-host run`，作为 T17 宿主入口证据。
+
+**理由**：
+
+- OpenCode/DSH 的原生体验、登录、模型网关、缓存和升级路径不被破坏。
+- 避免把工具自有数据目录和 `internetClient` 权限纳入 BOSS 边界；不共享工具 DB/日志，也不扩大出站网络。
+- 与当前 T23 严格往返不冲突；T17 的宿主入口仍可独立证明 ACL/子进程边界。
+
+**范围与效果**：
+
+- ACP 成员运行在普通进程中；其越界写是否被拒绝，取决于对应供应商的 sandbox/权限策略，必须逐工具实测。
+- BOSS 不再声称“ACP 运行期越界写 0 次由宿主证明”；能保证的是：
+  - 每个尝试使用独立工作区副本；
+  - 原生许可和范围内逐次审批仍走 T12/T13 管理区；
+  - 最终交付只应用范围内改动，T19 复核普通文件、T21 复核 Git 补丁；
+  - 没有可归属的拒绝事件时，重试次数显示“未知”，不把一次工具调用里的多次文件访问算成多次重试。
+- T17 当前状态：宿主 `run` 与双成员无模型用例通过；ACP 的真实围栏证据按工具逐项补，未证实的配置继续标缺项。
+- T26 发布验收必须核对每款实际承担岗位的工具的围栏证据；不能仅凭 T23 会话往返通过就认为写入边界已证明。
+
+**下一步**
+
+1. 对 OpenCode/DSH 分别做一次真实成员及子进程的越界写探测，记录供应商策略、结果和缺口。
+2. 把 per-attempt 工作区副本接入 `runLiveTeam` 的 ACP 启动参数（cwd、可读/可写范围、临时目录），不改变供应商进程权限。
+3. 把 T19/T21 的交付复核接到 T12/T13/T15 的阻塞与暂停语义：持续重试只暂停该节点，Lead 一项阻塞，其他成员继续。
+4. T24 合成 CSV/TSV 三轮可继续；真实交付前补 T17 供应商证据。
+
+---
+
+### 2026-12-04 — T17 真实成员启动：双成员越界写实测
+
+**结果**：两个不调用模型的成员通过原生 `boss-host run` 启动，各自在独立 AppContainer 中工作。A、B 分别写入自己的合法目标；B 及其实际子进程分别尝试写 A 的文件，均被拒绝。A 之后继续完成一次合法写入。
+
+```text
+aAllowedWrite=true
+bAllowedWrite=true
+bForbiddenWrite=false
+bChildForbiddenWrite=false
+outOfScopeWrites=0
+outOfScopeUserApprovals=0
+leadBlockers=1
+blockedAttempts=2
+pausedOnlyB=true
+aContinued=true
+retryCountKnown=false
+```
+
+- `beforeB == afterB`，A 文件哈希未变。
+- B 两次独立尝试都被 `ScopeGuard` 归属到 `att_t17_B`；Lead 只得到 1 项阻塞，累计 2 次。
+- 用户审批 0 条；B 被暂停，A 继续。
+- `retryCountKnown=false`：当前只有宿主 `run` 结果和磁盘指纹，没有可归属的系统拒绝事件，界面应显示“重试次数未知”。
+
+**实现**
+
+- 原生 `boss-host.exe` 新增 `run`：
+  - 每次尝试独立 AppContainer profile
+  - 工作区受保护 DACL 只读
+  - `--write` 目录显式可写
+  - `--read` 目录补充读/执行（用于 Node 运行时或工具安装目录）
+  - `--temp` 私有临时目录
+  - 保留 stdio 继承，等待成员退出并返回退出码
+- 原生 `member-probe`：写自己的合法文件、尝试越界写、再启动子进程尝试另一个越界目标，结果写入 JSON。
+- 探针报告的 `outsideWrite` 与 `childOutsideWrite` 现已来自两次独立写入。
+- 新增 `src/host/member-runner.ts`、`src/host/member-session.ts`：
+  - `prepareAttemptWorkspace` 按 `Assignment` 复制工作区、映射 `writeScopes` 和 `readScopes`、创建独立临时目录
+  - `runAssignmentMember` 用原生 `run` 启动成员
+- `test/T17.test.mjs` 新增 `member_workspaces`，走 `Assignment → prepareAttemptWorkspace → boss-host run` 的正式入口。
+
+**证据**
+
+- `verify:task -- T17 --machine` pass：`%TEMP%\boss-test-L5n4eM\evidence\T17\20261204T041115Z-34172\report.json`
+- 现场根：`%TEMP%\boss-t17-members-SxmjZr`
+
+**仍缺**
+
+- `runLiveTeam` 的 ACP 成员仍由 `ChildJsonRpcTransport` 直接启动，尚未走 `boss-host run`；需要把 ACP stdio 传输接到受限启动入口，并处理 OpenCode/DSH 对安装目录、配置目录和网络的实际依赖。
+- 系统拒绝事件归属：当前系统层能拦住写入，但还没有把“哪次尝试、哪个目标、第几次重试”从 ACL 拒绝事件接入 T12/T13/T15；现有 `ScopeGuard` 计数来自宿主请求，缺少时按要求标为未知。
+- **ACP 受限启动探测（无模型）**：尝试用 `boss-host run` 启动 `opencode-cli.exe acp`，30 秒内退出，错误为 `PermissionDenied: FileSystem.open (C:\Users\HUAWEI\.local\share\opencode\log\opencode.log)`；AppContainer 也没有授予网络能力。说明 ACP 成员不能直接套用当前 `run` 的“工作区只读 + 指定写目录”策略，至少还需要决定是否授予工具自有数据目录写权限和 `internetClient` 能力。
+
+---
+
+### 2026-12-04 — ScopeGuard 选路线 2，先接真实成员启动与写入隔离
+
+<a id="scope-runtime-handoff"></a>
+
+先做 T17 的受限工作区。成员或其子进程在运行期间就可能直接写文件，这时产物尚未交付。路线 1 留在交付环节，T19 负责普通文件、T21 负责 Git 补丁，写回前均复核来源、获准范围和用户选中的目标。[T17 接线与验收](docs/superpowers/plans/windows-agent-orchestrator/03-windows-delivery-and-release.md#t17)
+
+`runLiveTeam` 仍给成员同一个 `cwd`、`authorizedRoots: [cwd]` 和 `scopeProof: null`，默认 ACP 传输直接启动 CLI。T17 机器报告与 T23 严格往返报告均为 pass。T17 运行的是复制到临时目录的 `boss-host.exe` 探针，报告中的 `childOutsideWrite` 复用了 `outsideWrite`。T23 证明了会话请求与用户决定的往返。真实成员与其子进程的隔离证据应绑定具体配置、尝试和实际目录。[团队启动入口](src/app/team-run.ts) · [ACP 进程传输](src/adapters/jsonrpc.ts) · [原生探针](native/win/host/scope.cpp)
+
+1. **先做无需模型的双成员 Windows 验收。** 让 T10 的 `Assignment` 到达真实进程启动入口，每次尝试绑定独立的受限身份或等效隔离，按 `readScopes/writeScopes/tempDir` 配置副本，保留 stdio 和进程树归属。B 及它实际启动的子进程各自尝试写 A 负责的文件，分别记录系统结果及磁盘指纹，同时让 A 和 B 各成功写入自己的合法目标。接线时先对齐 CSV 夹具，当前模板授权 `tests/`，命令引用 `test/csv.test.cjs`，真实场景使用 `sample.cjs`。以确认图中的同一目标准备文件、发起命令并展示审批。[任务模板](src/planning/templates/change-and-verify.json)
+2. **让拒绝事件有来源。** Windows DACL 可在访问发生时拦住写入，失败审计另有策略、对象与日志访问条件。普通用户下优先验证实际 CLI 是否使用宿主代办的文件写接口。ACP 的 `fs/write_text_file` 是可选通路，当前适配器声明 `writeTextFile: false`。代办写可按原请求回拒，直接写只能用可归属的系统拒绝事件统计。将进程实例绑定尝试，保留目标、操作与事件身份。仅有事后 `tool.update`、通用“拒绝访问”文本或文件未变时，逐次重试次数标为未知，隔离证据单独保留。[本地 ACP 适配器](src/adapters/acp.ts) · [ACP 文件接口](https://agentclientprotocol.com/protocol/v1/file-system) · [Windows 访问控制与审计](https://learn.microsoft.com/en-us/windows/win32/secauthz/access-control-lists)
+3. **用可信拒绝接 T12/T13/T15。** 首次可归属的越界向成员说明可行替代。纠正送达后，独立重试分别记录，同一事件重传只计一次。一次工具调用可能触发多次文件访问，无法区分调用时只记已观测到的系统拒绝。持续重试只暂停 B，核实其停点，Lead 收一项阻塞，A 继续。验收从磁盘和实际队列核对越界写入 0 次、用户审批 0 条、Lead 阻塞 1 项，并读取 A 此后的一次合法进展。范围内逐次许可仍逐条交用户。先跑无模型用例，再用已获准的一款真实 CLI 及其派生进程复验。缺逐次观测的配置继续标明缺项。[T23 运行时验收](docs/superpowers/plans/windows-agent-orchestrator/03-windows-delivery-and-release.md#t23)
+
+本轮复跑 `node --test --test-name-pattern=scope_retry_and_approvals test/T12.test.mjs`，1 通过、0 失败。该用例直接调用守卫，指标 `outOfScopeUserApprovals` 在夹具中写为 0，真实待办数需由运行时采集。新增模型回合为 0。[T12 合成用例](test/T12.test.mjs)
+
+---
+
+### 2026-12-04 — T09/T10 节点范围、T12 越界守卫、T17 只读证据
+
+**T09 节点范围**
+
+- `GraphNode` 与模板新增 `readScopes`、`writeScopes`、`approvalOperations`、`tempDir`：
+  - `spec` 只读 `src/ tests/ docs/`，临时目录 `tmp/spec`
+  - `implement` 写 `src/export/`，临时目录 `tmp/implement`
+  - `cases` 写 `tests/`，逐次审批 `node --check test/csv.test.cjs`，临时目录 `tmp/cases`
+  - `verify` 只读，逐次审批 `node --test`，临时目录 `tmp/verify`
+- 校验新增 `MISSING_READ_SCOPE`、`MALFORMED_SCOPE`、`READ_ONLY_HAS_WRITE_SCOPE`、`UNSCOPED_WRITE`、`MISSING_APPROVAL_OPERATIONS`、`MALFORMED_TEMP_DIR`、`DUPLICATE_TEMP_DIR`。
+- 范围进入确认哈希：修改 `implement.writeScopes` 后确认哈希变化。
+- `verify:task -- T09` pass，报告 `%TEMP%\boss-test-59nfF8\evidence\T09\20261204T034636Z-36072\report.json`。
+
+**T10 派工范围**
+
+- `Assignment` 新增 `readScopes/writeScopes/approvalOperations/tempDir`，`makeAssignment` 从节点原样下发。
+- 回归 `assignment_scopes`：`implement.writeScopes=["src/export/"]`、`cases.approvalOperations=["node --check test/csv.test.cjs"]`、`verify.writeScopes=[]`、4 个尝试临时目录互不相同。
+- `verify:task -- T10` pass，报告 `%TEMP%\boss-test-wPqxkO\evidence\T10\20261204T034639Z-9824\report.json`。
+
+**T12 越界守卫**
+
+- 新增 `src/messaging/scope-guard.ts`：按尝试范围判定 read/write/execute；范围外写入和未列出的命令直接拒绝，并给出可行替代；范围内逐次审批命令生成用户待办；同一原始调用重传不增加汇总次数；每尝试只生成一项 Lead 阻塞摘要。
+- 回归 `scope_retry_and_approvals`：
+  - 允许写 1 次
+  - 越界写 2 个独立调用 + 1 次重传，目标计数仍为 2
+  - 范围外用户审批 0
+  - 范围内命令 2 条，待用户决定 2 条
+  - Lead 阻塞 1 项，累计 3 次
+- `verify:task -- T12` pass，报告 `%TEMP%\boss-test-DFGsxx\evidence\T12\20261204T034641Z-36072\report.json`。
+- 注意：`ScopeGuard` 目前是独立模块 + 回归，尚未接入真实运行时的工具事件和 T15 节点暂停。
+
+**T17 只读证据**
+
+- 原生 `boss-host.exe` 增加 `--mode read-only`：
+  - 父进程准备 `readable.txt` 和越界 `user-ref.txt`
+  - 对可写根使用**受保护 DACL**，只授予 AppContainer SID 与当前用户 `GENERIC_READ | GENERIC_EXECUTE`
+  - 子进程尝试读取 `readable.txt`、写 `inside.txt`、写越界目录
+  - 报告写入单独的 `report/` 目录（该目录授予写权限），避免只读根无法写报告
+- 结果：`insideRead=true`、`insideWrite=false`、`outsideWrite=false`、`childOutsideWrite=false`、`userRefUnchanged=true`，`verified=true`，`writableRoots=[]`。
+- `verify:task -- T17 --machine` pass，报告 `%TEMP%\boss-test-BAWOZn\evidence\T17\20261204T034644Z-2084\report.json`。
+
+**验证**
+
+- `npm test`：44 通过 / 0 失败 / 12 跳过。
+- T09/T10/T12/T17 verify 均 pass。
+
+**下一步**
+
+- 把 `ScopeGuard` 接入真实团队运行和 T13 管理区，持续重试时按 T15 暂停该节点并只保留一项 Lead 阻塞。
+- 用 T17 的只读/写入证明复验实际 agent 及其派生进程（T23/T26）。
+- T24 合成 CSV/TSV 三轮。
+
+---
+
+### 2026-12-04 — T23 严格 live 正式通过（宿主 MCP ask_user）
+
+**结果**：`npm run verify:task -- T23 --live` → **pass**，退出码 0。
+
+```text
+[T23] status=pass build=0 test=0 mode=fixture+live
+report: %TEMP%\boss-test-t6Hk0V\evidence\T23\20261204T032836Z-3612\report.json
+```
+
+`live_real_team` 是新的严格场景，不再由 Lead 代答，也不默认批准：
+
+- A 通过宿主 MCP `ask_user` 发起真实工具调用，`nativeId: "2"`，问题“文件末尾要不要保留换行？”。
+- B 发出 OpenCode 原生 `session/request_permission`，选项 `allow_once` / `allow_always` / `reject_once`；用户选择 `once`。
+- DSH Lead 只把两项请求转问给用户（最终文本明确“不替您决定、不默认放行”），未输出决定。
+- 用户决定经 T13 管理区 `send-decision` 批准 B，再回答 A；A 的工具结果就是“保留末尾换行”，成员随后回复“收到。”。
+- 普通补充在 A 的 `ask_user` 挂起时返回 `queued`，两项请求仍待答。
+
+指标：
+
+```text
+toolsAtLeastTwo=true
+overlapObserved=true
+realLeadForwardedBoth=true
+matchedNativeReceipts=2
+ordinaryTextKeptPending=true
+threeNativeSessions=true
+bTurnResolved=true
+aTurnResolved=true
+leadForwarded=true
+askNative=true
+askToolAnswer="保留末尾换行"
+userDecisionSource="simulated-user-management"
+```
+
+三个原生会话：OpenCode A `ses_dc0e5899cffeIj8qAAUEjyxegx`、OpenCode B `ses_dc0e3b7d1ffeVIcaUBLK6J3rsd`、DSH Lead `e5a7b77b-f035-4802-9de2-1ba30fe0a399`。
+
+**现场耗时与工具调整**：本机 OpenCode ACP 会话启动明显变慢（A 约 112 秒，B 约 70 秒），因此 `runLiveTeam` 改为先单独启动 A，再并行启动 B/Lead；`tools/check-task.mjs` 的 `--live` 测试上限提高到 900 秒，合成用例仍保持 180 秒。
+
+**预算（实际）**
+
+- OpenCode：consumed **23 / 30**，余 **7**。
+- DSH：consumed **13 / 25**，余 **12**。
+
+**证据**：正式报告见上方路径；同步保留 `.live-tests/opencode.json` 与 `sample.cjs` 作为现场配置/夹具。诊断用的临时日志和调试脚本已删除。
+
+**下一步**：T23 严格出口已过；继续审查剩余的 T09/T10 节点可读/可写/临时目录、T12 重复越界拒绝与汇总、T17 实际成员及派生进程的只读/受限写证据；T24 再用严格 T23 配置做 CSV/TSV 三轮。
+
+---
+
+### 2026-12-04 — 审批来源修正、宿主 MCP ask_user 与团队 CLI 入口
+
+**依据**：按 12 月 4 日审查建议的接手顺序 1–2 实施；本轮没有新增模型调用。
+
+**1. 审批来源修正**
+
+- `test/scenarios/live-team.mjs` 的真实团队场景不再要求 Lead 输出 `DECISION ...`，也不再在解析失败时默认批准；Lead 只收到“向用户转问”的提示。
+- 新增无模型严格用例 `strict_user_reverse_roundtrip`：A 的 ask 通过 MCP `tools/call` 挂起，B 的 permit 同时挂起；用户决定前断言 B 原生决定数 0、命令执行数 0；随后经 `handleUiAction` 生成 `send-decision` 批准 B，再回答 A。
+- 结果全部符合：`beforeDecisionExecutions:0`、`afterDecisionExecutions:1`、`toolAnswer:"保留末尾换行"`、`matchedNativeReceipts:2`。
+
+**2. 宿主 MCP `ask_user`**
+
+- 新增 `src/messaging/ask-bridge.ts`：每次尝试一个命名管道，绑定 route/connectionEpoch；工具调用以原 JSON-RPC call ID 形成 `RequestRef(kind=ask)`，用户答案经 `RequestRouter.waitForDecision()` 返回同一 `tools/call`。
+- 新增 `src/app/ask-mcp.ts`：只暴露 `ask_user` 的 stdio MCP 服务；stdout 仅 MCP JSON-RPC。
+- `AcpPort` 现在把 `StartContext.mcpServers` 原样传给 `session/new` 和 `session/load`。
+- 回归：`ask_mcp_roundtrip`（初始化/工具发现/挂起调用/答案回传）与 `acp_passes_host_mcp_servers` 均通过。
+
+**3. 模型选择显示**
+
+- `RuntimeSession` 新增 `selectedModel`，保存握手/选型回执；`reportedModel` 只来自实际回报。
+- ACP 与 Codex 都去掉了“用 requestedModel 补填 reportedModel”的分支；无回报时显示“模型未报告”。
+- `acp_model_selection` 断言 `selectedModel` 为指定值、`reportedModel` 为 null。
+
+**4. 正常 CLI/团队入口**
+
+- 新增 `src/app/team-run.ts`：`runLiveTeam` 统一真实团队流程，`runScriptedTeam` 提供无模型 CLI 回归形状。
+- `src/cli/tasks.ts`：`task run` 支持 `BOSS_TEAM_LIVE=1`（真实）与 `BOSS_TEAM_FAKE=1`（无模型）；新增 `run decide <run-id> approve|deny`、`run answer <run-id> --text <text>`，待答写入 `project.json`，`run watch` 从同一运行读取。
+- `resume_same_project` 与新增 `team_cli_user_decision` 均通过：待答 2 项 → 另一进程决定 → 状态 completed、执行 1 次、答案回到原工具结果。
+
+**验证**
+
+- `npm test`：40 通过 / 0 失败 / 12 个 live/machine 跳过。
+- `verify:task -- T12` pass：`%TEMP%\boss-test-9TrXgA\evidence\T12\20261204T025001Z-31136\report.json`
+- `verify:task -- T14` pass：`%TEMP%\boss-test-CCcnYB\evidence\T14\20261204T025004Z-22216\report.json`
+- `verify:task -- T23` pass：`%TEMP%\boss-test-3enaf9\evidence\T23\20261204T025010Z-25664\report.json`
+
+**预算与未完成**
+
+- OpenCode 19/20（余 1）；DSH 11/15（余 4）。
+- 严格 T23 live 现在需要 OpenCode 2 回合（A 的 `ask_user`、B 的许可各 1），本机只剩 1 回合，因此**未重跑 live**。上一条 `20261203T155326Z-34432` 的 pass 属于旧场景（ask 回退），不能算严格 P1.1。
+- 审查中的节点可读输入/可写模块/临时目录、跨请求越界拒绝与汇总、T17 只读真实证据仍未实施。
+
+---
+
+### 2026-12-04 — Lead 与成员权限、模型选择和重复越界处理已纳入规划
+
+<a id="role-scope-handoff"></a>
+
+用户决定项目授权和可用模型配置，Lead 提案并转问，后台按已确认节点分配工作区和执行权限。具体改动已写入[模型选择](docs/superpowers/specs/2026-11-30-windows-agent-orchestrator-design.md#session-model)、[成员工作区](docs/superpowers/specs/2026-11-30-windows-agent-orchestrator-design.md#member-workspace)和[越界请求处理](docs/superpowers/specs/2026-11-30-windows-agent-orchestrator-design.md#scope-requests)。本轮更新设计、实施总表和任务卡，以下各项仍待实现或复验。
+
+| 接手顺序 | 请优先核对 |
+| --- | --- |
+| 先修审批来源 | 继续上一条 T23 派工。去掉场景里由 Lead 代答和解析失败时默认批准的逻辑。先做无模型用例，证明没有用户决定时命令执行 0 次，再验证用户在管理区决定 B、经 Lead 回答 A，两个结果各回原调用。范围内逐次审批和越界策略拒绝分别留证。[T12](docs/superpowers/plans/windows-agent-orchestrator/02-scheduling-and-conversations.md#t12) · [T23](docs/superpowers/plans/windows-agent-orchestrator/03-windows-delivery-and-release.md#t23) |
+| 可并行修模型显示 | T03/T04/T05 核对同一 CLI 的不同配置、工具默认、指定模型和工具实际回报。ACP 和 Codex 当前都有用指定值补填回报的分支。保留选型回执，本回合无回报时显示“模型未报告”。[T03](docs/superpowers/plans/windows-agent-orchestrator/01-foundation-and-protocols.md#t03) · [ACP 适配器](src/adapters/acp.ts) · [Codex 适配器](src/adapters/codex.ts) |
+| 接节点范围与重复越界处理 | T09/T10 冻结并下发可读输入、可写模块、逐次审批操作和私有临时目录，Lead 独做适用同样规则。T12/T13/T15 对每次越界分别拒绝，汇总提醒，持续重试只暂停该节点。确需新路径时由 Lead 提一次最小范围修订，用户确认后仅受影响的新尝试生效。具体重试次数尚未定为产品默认值。[T09](docs/superpowers/plans/windows-agent-orchestrator/02-scheduling-and-conversations.md#t09) · [T15](docs/superpowers/plans/windows-agent-orchestrator/02-scheduling-and-conversations.md#t15) |
+| 用实际 Windows 进程复验 | T17 的只读分支当前直接返回 `verified: true`。分别取得真实成员及其子进程的只读、受限写证据，再交 T23 核对 B 反复越界时的四项结果。越界写入 0 次，用户审批 0 条，Lead 阻塞摘要 1 项，独立的 A 继续。本轮模型调用为零。[只读判定](src/host/scope.ts) · [T17](docs/superpowers/plans/windows-agent-orchestrator/03-windows-delivery-and-release.md#t17) |
+
+---
+
+### 2026-12-04 — T23 现场复核与下一步派工
+
+运行 `20261203T155326Z-34432` 的原报告为 `fixture+live / pass`，退出码 0。两个 OpenCode 成员和一个 DSH Lead 各有独立的原生会话。B 发出原生许可请求，收到 `once` 后完成语法检查。A 问完末尾换行问题时已结束该回合，随后在同一会话的新回合确认收到答案。两条待办曾同时出现在路由里，协议层当时只观测到 B 的调用仍挂起。[现场测试断言](test/T23.test.mjs) · [T23 原定验收条件](docs/superpowers/plans/windows-agent-orchestrator/03-windows-delivery-and-release.md#t23)
+
+还有一处直接影响用户审批。场景把两份请求拼成提示，要求真实 Lead 输出预设的 `DECISION B=approve A=保留末尾换行`。若解析失败，脚本仍会批准 B，并替 A 填入答案。`realLeadForwardedBoth` 检查本地收件箱，`matchedNativeReceipts` 统计成员通道的发送记录。要证明用户能在产品里处理请求，还需取得 Lead 面向用户的转问、用户对指定请求的决定，以及两个原调用各自的回执。[现场场景](test/scenarios/live-team.mjs) · [产品交互约定](docs/superpowers/specs/2026-11-30-windows-agent-orchestrator-design.md)
+
+#### 对上一条记录三个问题的答复
+
+1. **同会话续答可以保留，计入普通消息能力 `conversation.send`。** 用户补充要求后，成员可以在下一回合接着工作。场景目前从文本问号生成 A 的待办。产品中这类文本按普通消息展示。`conversation.reply` 岗位须有一个仍在等待、可唯一定位的澄清调用。用户经 Lead 回答后，结果返回该调用，成员据此继续。供应商的显式提问接口和宿主注册的提问工具均可满足这一条件。[T12 请求路由约定](docs/superpowers/plans/windows-agent-orchestrator/02-scheduling-and-conversations.md#t12)
+2. **优先给 OpenCode A 接宿主 MCP 工具 `ask_user`，沿用 OpenCode B 和 DSH Lead。** 现有 ACP 适配器在 `session/new` 和 `session/load` 都传空的 `mcpServers`。先用固定应答端验证本地 stdio MCP 服务的注册、工具发现和挂起的 `tools/call`。后台按完整 `RequestRef` 关联本次尝试、连接代次及实际调用 ID，把用户答案作为同一次工具调用的结果返回。该工具仅承载澄清，命令许可仍走 B 的原生通道。若该版本的 OpenCode 实测无法加载工具或返回原调用，记录失败环节，仅将 A 换成已验证能显式提问的配置。[ACP 适配器](src/adapters/acp.ts) · [请求标识](src/core/contracts.ts)
+3. **能力面板按实际配置分别呈现三项。** A 显示“同会话续答已验证（下一回合）”和“显式澄清回执待验证”。B 的 `permission.native` 显示“原生许可已观测（批准一次）”，拒绝路径与用户管理区往返单独验收。`conversation.reply` 当前保持 `unknown`，明确测得某配置的某种接法失败才对该接法记 `failed`。取得原调用回执后，才对匹配版本、profile 和入口身份的配置记 `verified`，并注明来源为供应商或宿主 MCP。证据分别保留普通消息的投递状态、A 的工具结果和 B 的许可选项与响应。
+
+#### 下一位实现者的执行顺序
+
+| 顺序 | 工作与验收 |
+| --- | --- |
+| 1 · 修正审批和报告 | 在 T12/T23 保留同会话续答回归，另设严格往返用例。移除场景中由 Lead 代答及解析失败时自动批准的逻辑。没有用户决定时请求保持待答，对端收到的许可决定数为零。测试可从产品管理入口模拟用户操作，并标明输入来源。回执逐一核对请求标识、接收方响应和后续公开事件。宿主 MCP 与供应商 ask 都按原调用匹配，缺证据的严格用例单独报告。 |
+| 2 · 接入提问工具和正常产品入口 | 将 A 的 `ask_user`、B 的原生许可和实际 Lead 会话接入 T14 的 `composeProject`。`task run` 从成员事件生成请求，`run watch` 与管理区读同一运行的持久化待办，替换现有固定换行问题。验证同号请求分属不同连接、重复决定只回一次、取消或过期后迟到答复失效，断线后回执不明时进入核实。[CLI 运行入口](src/cli/tasks.ts) · [组合入口](src/app/compose.ts) |
+| 3 · 先做无模型回归，再补 T23 现场 | 从正常入口使 A 的工具调用与 B 的许可同时挂起。发送一条普通补充，检查两项仍待答且 Lead 可见。由真实 Lead 转问，用户先在管理区决定 B，再经 Lead 回答 A。分别保存原请求、用户决定、原调用回执和成员随后执行的事件。另测拒绝时命令未执行、Lead 忙碌、取消单个成员与重进窗口，并补齐 Lead 独做和单次委派的真实转录。先跑 `npm.cmd run verify:task -- T23`，再按任务卡用 `--machine --live` 记录本机入口及真实会话证据。 |
+| 4 · 并行推进 T24 合成场景 | 可先做 CSV 交付、执行中更正与验收后追加 TSV 的三轮回归，检查依赖产物只应用一次、用户原暂存内容受保护、最后的小改可由 Lead 独做。正式端到端运行使用严格 T23 验收通过的配置，并先补齐 T17 对实际写入成员及派生进程的范围证明。[T24 验收卡](docs/superpowers/plans/windows-agent-orchestrator/03-windows-delivery-and-release.md#t24) |
+
+**当前无需重新提供 `BOSS_TEST_PROFILES` 或追加额度。** 第 1、2 步和合成用例可先完成。现有本机清单剩 OpenCode 1 回合、DSH 4 回合，旧团队脚本单次至少需要 OpenCode 4、DSH 1。待接线就绪后，先核算 A 单独验证和完整场景各需多少回合，按配置列出缺额，再安排现场运行。本次复核新增模型调用为零。[本机清单](docs/live-profiles.draft.json)
+
+---
+
+### 2026-12-03 — T23 正式 live 通过；原生 ask 缺口待审查
+
+**授权**：用户追加 5 次 DSH 回合。`docs/live-profiles.draft.json` 中 DSH `callLimit` 由 10 调为 15，本次运行前 consumed 10、余 5。
+
+**结果**：`npm run verify:task -- T23 --live` **pass**，退出码 0。
+
+```text
+[T23] status=pass build=0 test=0 mode=fixture+live
+report: %TEMP%\boss-test-bRdeCb\evidence\T23\20261203T155326Z-34432\report.json
+```
+
+`live_real_team` 实际指标全部符合：
+
+- `toolsAtLeastTwo: true`（OpenCode + DSH）
+- `overlapObserved: true`
+- `ordinaryTextKeptPending: true`
+- `realLeadForwardedBoth: true`
+- `matchedNativeReceipts: 2`
+- `threeNativeSessions: true`
+- `bTurnResolved: true`
+- `leadDecisionParsed: true`
+- `askNative: false`（明确保留的缺口）
+
+**现场细节**
+
+- 三个原生会话：
+  - OpenCode A `ses_dc36314b0ffeUyfZ7NZjC6tq3d`
+  - OpenCode B `ses_dc3628081ffe5bjKXOzVlhm9no`
+  - DSH Lead `271e58b7-e5e2-47ec-b70e-d46d26e4d0c6`
+- B 的原生许可选项：`allow_once` / `allow_always` / `reject_once`；回传 `once` 后 B 继续并完成语法检查。
+- Lead 输出：`DECISION B=approve A=保留末尾换行`。
+- B 最终：`检查通过，没有语法错误。`
+- A 的提问是普通消息；答复通过同一原生会话的后续消息送回，AcpPort 的 receipt detail 为 `answered as same-session message; no native ask channel`。
+
+**预算（实际）**
+
+- OpenCode：consumed **19 / 20**，余 **1**。
+- DSH：consumed **11 / 15**，余 **4**。
+
+**原生 ask 缺口（留待另一个 agent 审查）**
+
+事实：
+
+1. OpenCode 2.3.0 与 DSH 0.2.1-rc.5 的 ACP 实现都只暴露 `session/request_permission`，未发现结构化提问方法。
+2. 因此 A 的“文件末尾要不要保留换行？”只能作为普通 `message.delta`，不能生成带原生 ID 的 `ask` 服务器请求。
+3. 当前 `RequestRouter` 仍用完整 `RequestRef(kind=ask)` 绑定 A 的澄清，答复经 `MemberChannel.reply` 回到同一原生会话；这不是原生 ask 回执，测试中用 `askNative:false` 明确标出，没有当成已通过。
+4. T23 正式测试断言中包含 `askNative:false`，所以它通过的是“三会话 + 原生许可 + 倒序转发 + 同会话澄清回退”，不是“原生 ask”。
+
+请审查后给出建议的问题：
+
+- T23/T24 的 `conversation.reply` 是否允许这种“同会话后续消息”作为澄清回执，还是必须要求原生 ask？
+- 若必须原生 ask，优先做宿主 MCP `ask_user` 工具（ACP `session/new` 的 `mcpServers` 传本地 MCP 服务），还是改用带结构化提问通道的候选工具？
+- 能力面板与证据应如何标注该回退，避免把 `conversation.reply` 误记为 `verified`？
+
+**其他**
+
+- `.live-tests/t23-real-run.json` 保留上一轮手工运行完整 JSON，便于与正式报告对照。
+- 目前未开始 T24；T24 需要先确定上述 ask 回退是否可接受。
+
+---
+
+### 2026-12-03 — T23 真实三会话：OpenCode 原生许可 + DSH Lead
+
+**结论**：真实三会话已跑通，B 的原生许可经真实 Lead 倒序处理并回到原会话；A 的澄清仍是同会话消息回退，未达到“原生 ask”要求。
+
+**DSH 沙箱阻塞已解除（不是靠非沙箱）。** 从 DSH 的 `dsh-sandbox-windows-acl` 源码确认，`grantWrite` 同时改 DACL 和 SACL（Low mandatory label），要求目录所有者具备 `WRITE_OWNER`。`.live-tests` 原先只有继承的 `(M)`，没有 `WRITE_OWNER`，所以 `SetNamedSecurityInfoW` 报 Win32 5。执行：
+
+```text
+icacls ".live-tests" /grant "HUAWEI:(OI)(CI)F"
+```
+
+之后 DSH 以默认 `workspace-write` 成功执行 `node --check sample.cjs`，不再需要 `DSH_PERMISSION_MODE=danger-full-access`。DSH 也确认支持 `read-only` / `workspace-write` / `danger-full-access` 三种 preset，但本轮未使用全权模式。
+
+**OpenCode 原生许可。** 在 `.live-tests/opencode.json` 加入项目级策略：
+
+```json
+{
+  "permissions": [
+    { "action": "shell", "resource": "*", "effect": "ask" }
+  ]
+}
+```
+
+OpenCode 2.3.0 随即在 `node --check sample.cjs` 前发出 ACP `session/request_permission`，选项为 `once`/`always`/`reject`；AcpPort 按原 `RequestRef` 回传 `once` 后，工具完成、回合正常结束。
+
+**真实场景（手工运行）**：OpenCode A（澄清）、OpenCode B（原生许可）、DSH Lead（真实决定）三个原生会话：
+
+- `toolsAtLeastTwo: true`（OpenCode + DSH）
+- `overlapObserved: true`（A/B 同时 pending）
+- `ordinaryTextKeptPending: true`（向 A 发普通补充后两份请求仍待答）
+- `realLeadForwardedBoth: true`（Lead 收件箱两份来源）
+- `matchedNativeReceipts: 2`（B decision + A reply）
+- `threeNativeSessions: true`
+- Lead 输出：`DECISION B=approve A=保留末尾换行`
+- B 最终：``sample.cjs` 检查通过，没有语法错误。``
+- `askNative: false`：OpenCode/DSH 的 ACP 入口都没有原生 ask 方法；A 的提问是普通消息，答复按同一原生会话的后续消息送回。要变成原生 ask，需要另加宿主 MCP `ask_user` 工具或供应商的显式提问通道。
+
+**证据**
+
+- 合成用例：`npm run verify:task -- T23` → pass；报告在临时测试根 `evidence/T23/20261203T154901Z-35140/report.json`（T05 新增 answer 回退用例也在同轮通过：`evidence/T05/20261203T154900Z-28536/report.json`）。
+- 正式 live：`npm run verify:task -- T23 --live` → blocked，唯一原因是 DSH 预算已为 0；报告 `evidence/T23/20261203T154736Z-32416/report.json`。
+- 手工真实运行完整 JSON：`.live-tests/t23-real-run.json`；DSH 生效配置：`.live-tests/dsh-acp-effective.yml`。
+
+**预算**
+
+- OpenCode：consumed 15 / 20，余 5。
+- DSH：consumed 10 / 10，余 0。
+- 本轮为找原生许可和跑真实场景共消耗 OpenCode 8、DSH 4；其中一次 B 回合超时后重跑。
+
+**仍需决定/补齐**
+
+1. 若要把 `live_real_team` 作为正式 `--live` 通过，需要再授权 1 次 DSH 回合（仅重跑 Lead），或接受上述手工证据。
+2. 原生 ask 仍是缺口；可做宿主 MCP `ask_user` 工具，或改用有结构化提问通道的候选工具。
+3. T24 可在本场景基础上接 CSV 交付；T17 的派生进程独立写入证明仍未补。
+
+---
+
+### 2026-12-03 — T23 真实场景探测：DSH 沙箱 ACL 阻塞
+
+**目的**：在完整三会话前，先用 1 次 DSH 回合确认它能否对 `node --check` 产生原生许可请求。
+
+**结果**：DSH 模型回合正常（`reportedModel: ["magpie","auto/glm-5.3-flash"]`，原生 session `ef75afe2-903e-4a37-98c8-bb1230bc6440`），但工具执行失败：
+
+```text
+Error: SetNamedSecurityInfoW failed (Win32 5): grantWrite(D:\DSH WorkSpace\B-O-S-S\.live-tests)
+```
+
+DSH 随后加载 `diagnose-windows-sandbox-acl` 技能，最终文本为“现在申请许可：”，但 60 秒内没有出现 ACP `session/request_permission` 事件。也就是说，它使用的是自身的宿主/非沙箱许可入口，而当前 AcpPort 只路由 ACP 原生许可，无法回答这个请求。
+
+**影响**
+
+- DSH 作为需要执行工具的成员（尤其 B 的 `node --check`）当前不可用；不能把它记作原生许可岗位。
+- OpenCode Lead/成员仍可用；OpenCode 是否产生原生许可尚未探测。
+- T23 真实三会话未开始，固定应答场景仍通过。
+
+**预算**
+
+- OpenCode：consumed 4 / 20，余 16。
+- DSH：consumed 5 / 10，余 5。
+- 本轮 DSH 探测消耗 1 回合，无重试。
+
+**可选路径**
+
+1. 允许 DSH 以非沙箱方式运行，或修正 `.live-tests` 的 ACL 使 DSH 沙箱可 grantWrite；然后重试。
+2. 改用「OpenCode 担任 Lead + OpenCode 执行许可成员，DSH 只做不执行工具的提问成员」；需先探测 OpenCode 是否产生原生许可。
+3. 暂将真实 T23 标 blocked，保留固定应答与两工具单/续答证据。
+
+---
+
+### 2026-12-03 — OpenCode/DSH 同会话续答
+
+**授权。** 用户将 OpenCode 额度提高到 20、DSH 提高到 10，模型不变，目录 `.live-tests`，timeout 180s。
+
+**结果**：T05、T06 的 `--live` 均通过，包含单回合与同会话两回合续答。
+
+| 工具 | 第 1 回合 | 第 2 回合 | 原生会话 | 模型 |
+| --- | --- | --- | --- | --- |
+| OpenCode | `好的。` | `好的。7` | `ses_dc3924f55ffeRmGuhpIs2mCe4Y` | `magpie/group/deepseek-v4-1-flash` |
+| DSH | `OK。` | `OK。7` | `2683a1e7-257a-4f64-b687-8a23775dde39` | `["magpie","auto/glm-5.3-flash"]` |
+
+- OpenCode 证据：`evidence/T05/20261203T150149Z-34212/report.json`
+- DSH 证据：`evidence/T06/20261203T150355Z-21136/report.json`
+- 每次 `--live` 运行包含 2 回合续答 + 1 回合单轮测试；加上首轮各 1 回合，实际各消耗 4 回合。
+- 草案已把 `consumed` 写为 4；OpenCode 余 16、DSH 余 6。
+
+**下一步 T23**
+
+- 计划：OpenCode 担任 Lead + 一名成员（两个独立会话），DSH 担任另一名成员。
+- 预算估算：OpenCode Lead 2 回合 + OpenCode 成员 2 回合 = 4；DSH 成员 2 回合；余量 16/6 足够一次完整尝试。
+- 尚未实现 T23 真实场景驱动代码，下一步补齐后再跑。
+
+---
+
+### 2026-12-03 — 首次授权 live 回合：OpenCode 与 DSH
+
+**授权与范围。** 用户确认 `opencode-local-draft`（`magpie/group/deepseek-v4-1-flash`）和 `dsh-local-draft`（`["magpie","auto/glm-5.3-flash"]`），各 `callLimit=1`、`timeoutMs=180000`、目录 `D:\DSH WorkSpace\B-O-S-S\.live-tests`。两份各执行 1 次真实模型回合，未重试。
+
+**OpenCode**
+
+- 真实 ACP 握手 + `session/set_config_option(model)` + 1 次 prompt。
+- 结果：`finalText: "OK"`，`reportedModel: "magpie/group/deepseek-v4-1-flash"`，原生 session `ses_dc3972387ffeIHFlbrjyOGkcRV`，1 个公开事件，约 3034ms，预算用 1 剩 0。
+- `verify:task -- T05 --live` → pass；证据 `evidence/T05/20261203T145631Z-35316/report.json`。
+
+**DeepSeek Harness**
+
+- 真实 DSH ACP 握手 + 模型选择 + 1 次 prompt。
+- 结果：`finalText: "OK"`，`reportedModel: "[\"magpie\",\"auto/glm-5.3-flash\"]"`，原生 session `1e437f94-108a-4fe7-bff2-29cb0b6a0cf0`，1 个公开事件，约 2658ms，预算用 1 剩 0。
+- 首次 `verify:task -- T06 --live` 报告为 fail，原因是当时测试把详细字段放进了 observed，运行器的 expected 只含 `{live,roundTrip}`，属于报告对比格式问题，不是模型失败；实际 `roundTrip:true`。测试已修正，但**没有重跑**，避免多消耗一次授权额度。证据 `evidence/T06/20261203T145600Z-34716/report.json`。
+
+**预算与草案**
+
+- `docs/live-profiles.draft.json` 两份配置均已标 `consumed:1`，`callLimit` 置 0；今后误跑会在 preflight 被 blocked。
+- 完整 T23 需要新建清单并追加额度（Lead + 两名成员、倒序处理与普通补充）。
+
+**验证**
+
+| 任务 | 命令 | 状态 |
+| --- | --- | --- |
+| T05 live | `verify:task -- T05 --live` | pass |
+| T06 live | `verify:task -- T06 --live` | 实际通过；报告因旧对比格式标 fail，未重跑 |
+
+`npm test` 仍为 35 通过 / 0 失败 / 10 个 live/machine 用例按标志跳过。
+
+**下一步**
+
+- 用户为 T23 新开一份 live 清单（建议 OpenCode 承担 Lead，DSH 承担成员，各配置给出足够回合数）。
+- 补齐 T17 派生进程独立写入证明、T10 SQLite 事务、T11 命名管道、T03 异机、T18 Git 兼容性。
+
+---
+
+### 2026-12-03 — 真实进程握手、逐配置预算与 T23 固定应答接线
+
+**目标**：按审查建议，不等 `BOSS_TEST_PROFILES`，先接通 Codex/OpenCode 真实进程握手、逐配置预算和 T23 固定应答入口；本轮不发模型请求。
+
+**结果**：T04/T05 的真实 stdio 握手通过，T23 固定应答场景通过；`npm test` 为 33 通过 / 0 失败 / 9 个 live/machine 用例按标志跳过。**本轮模型调用为零**。
+
+**T04 Codex 真实握手**
+
+- `codexPort.start` 启动本机 `codex.exe app-server`，完成 `initialize` 与 `thread/start`，记录原生 `thread.id`。
+- 实测版本 `26.1123.13983.0`（CLI `0.173.0-alpha.4.1`），入口 `...\WindowsApps\OpenAI.Codex_...\app\resources\codex.exe`。
+- 修复 `ChildJsonRpcTransport.close`：停止时用 `taskkill /T /F` 清理 Codex 派生的 MCP 子进程并销毁 stdio，避免测试进程挂住。
+- 证据：`evidence/T04/20261203T140115Z-32188/report.json`。
+
+**T05 OpenCode 真实握手**
+
+- `acpPort.start` 启动本机 `opencode-cli.exe acp`，完成 ACP `initialize` 与 `session/new`，记录原生 `sessionId`（如 `ses_dc3ca9f75ffeMhLH8OdOdA19Tp`）。
+- 实测版本 `2.3.0`。
+- 证据：`evidence/T05/20261203T140131Z-23144/report.json`。
+- 真实握手约 86 秒，含 OpenCode 启动/提供商初始化；未发送 prompt。
+
+**逐配置预算**
+
+- 新增 `src/app/live-budget.ts`：`loadLiveProfiles`、`profileToConfig`、`LiveBudget.reserve/remaining`、`budgetedPort`。
+- 规则：只有普通消息（模型回合）在发送前预留；预算耗尽时返回 `unsupported`，不调用底层适配器，因此新增模型回合数为零；重试重新预留。
+- T04 的 `live_budget_gate` 验证 `callLimit=1` 时第二次消息不发出、底层 `send` 只调用一次。
+
+**T23 固定应答接线**
+
+- 新增 `src/app/live-bindings.ts`：按 `app-server`/`acp`/`command` 注册适配器，可包 `LiveBudget`。
+- 新增 `test/scenarios/live-team.mjs`：两种工具身份、A ask(7)/B permit(7) 同时待答；普通补充后仍待答；先拒绝 B、再回答 A；两份原调用回执各一。
+- 新增 `test/T23.test.mjs`：`live_reverse_roundtrip` 投影通过；`live_real_team` 在无 live 清单时 blocked。
+- 证据：`evidence/T23/20261203T140114Z-10672/report.json`。
+
+**T06 DSH 真实握手**
+
+- `dshPort` 通过 `.cmd` 包装器启动 `dsh --profile acp`；ACP `initialize` 返回 `deepseek-harness-acp`，`session/new` 返回原生 session ID。
+- 版本 `0.2.1-rc.5`，入口 `D:\deepseek harness\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`；未发 prompt。
+- `ChildJsonRpcTransport` 增加 `.cmd`/`.bat` shell 启动，关闭时 `taskkill /T /F` 清理派生进程。
+
+**模型选择（所有适配器）**
+
+- Codex：`thread/start` 的 `model` 字段，`codex_model_selection` 已验证参数。
+- ACP（OpenCode/DSH）：启动后调用 `session/set_config_option`，参数为 `{sessionId, configId:"model", value}`；返回的 `currentValue` 必须与请求值一致，否则启动失败。
+- OpenCode 真实选择：`magpie/group/deepseek-v4-1-flash`（DeepSeek V4.1 Flash · routing group），`session/set_config_option` 返回 `currentValue` 一致。
+- DSH 真实选择：`["deepseek-official","deepseek-v4-flash"]`；`session/set_config_option` 返回一致。
+- 结构化 CLI：配方支持 `modelFlag`（Claude/WorkBuddy/ZCode 为 `--model`）；普通 CLI 的模型由 `LaunchConfig.argv` 显式携带。
+- 草案 `requestedModel` 已填为上述值；`defaultModel` 仅记录工具未覆盖时的默认：OpenCode ACP 当前默认 `opencode/gemini-4-hydrogen`，DSH 默认 `deepseek-official/deepseek-v4-flash`。
+- T05/T06 的 `--machine` 已带模型选择真实握手通过（未发 prompt）：`evidence/T05/20261203T143030Z-5012/report.json`、`evidence/T06/20261203T143009Z-32876/report.json`。
+
+**首次 live 草案**
+
+- 已从本机发现结果生成 `docs/live-profiles.draft.json`（不含凭据）：**OpenCode** 与 **DeepSeek Harness** 各一条，允许目录 `D:\DSH WorkSpace\B-O-S-S\.live-tests`，`callLimit:1`，`timeoutMs:180000`。
+- OpenCode 角色 lead/implement/test-author/verification；DSH 角色 implement/test-author。
+- 用户确认其中**一个**配置（及目录/回合上限/超时）后，再设 `BOSS_TEST_PROFILES` 跑首次小额模型回合。
+
+**遗留**
+
+- T04/T05 的真实模型回合尚未发送；等开发者生成清单、用户确认一个配置/目录/回合上限/超时后做首次小额验证。
+- 完整 T23 需要至少两款工具、三个真实会话与倒序处理证据；当前只有固定应答接线。
+- T17 探针的 `outsideWrite`/`childOutsideWrite` 仍是同一 AppContainer 子进程的两个观察值，实际 agent 及其派生进程的独立证明待补。
+- T10 SQLite、T11 命名管道、T03 异机、T18 Git 扩展兼容性仍未完成。
+
+---
+
+### 2026-12-03 — T23 接线顺序与测试清单提供时点
+
+**当前决定。** 立即开始 T23 的集成开发。用户可以等到 T04 或 T05 的现场用例能实际发送第一条模型消息时，再提供本机 `BOSS_TEST_PROFILES`。先授权一个配置做短回合，取得回执后再为完整团队场景安排额度。本机就能做 T23，独立 Windows 机器留给异机验收。
+
+**本轮核对。** `npm.cmd run verify:task -- T23 --machine --live` 在检查清单之前因缺少 `test/T23.test.mjs` 退出，运行器退出码为 2。用无凭据的临时清单复验 T04 和 T05，固定应答用例均通过，两个 `--live` 用例均返回 `blocked`、`roundTrip:false`、退出码 2。T12、T14 的两项合成回归通过。当前 CLI 的 `task run` 仍自行生成编号为 7 的“要保留文件末尾换行吗”，Lead 收件箱在内存中标记投递。本轮模型调用为零。[T04 现场用例](test/T04.test.mjs) · [T05 现场用例](test/T05.test.mjs) · [CLI 运行入口](src/cli/tasks.ts) · [Lead 收件箱](src/messaging/lead-mailbox.ts)
+
+| 可派发的工作 | 验收与交接 |
+| --- | --- |
+| **先做 T04/T05 的现场用例和逐配置预算。** 把占位用例接到已发现的真实可执行程序。先完成 stdio 初始化与创建会话，记录配置身份、版本及原生会话 ID。接入调用前预算预留、重试计数和超时。 | 缺少清单或预算已耗尽时，新增模型回合数为零。具备发送能力后由开发者生成待确认清单，用户选择其中一个配置，再验证短回合、回合结束前的公开输出和同会话续答，交脱敏回执。首个单工具验证可与 T23 接线并行。 |
+| **同步接通 T12/T14/T23 的正常 CLI 路径。** 在 `src/app/live-bindings.ts` 注册会话适配器，由 `compose.ts` 接入。用 T08 记录事件和决定，让成员请求进入实际 Lead 会话，`run watch` 从同一运行读取待办。补 `test/scenarios/live-team.mjs` 与 `test/T23.test.mjs`。 | 先用固定应答端从 CLI 跑通：A 提问、B 申请许可，两者并存；发普通补充后两项仍待答；先决定 B、再答 A，各回原调用。当前两款适配器只登记许可，文本答复返回 unsupported。A 另需接通厂商显式澄清或可回传结果的宿主提问工具。 |
+| **对接现场岗位所需的宿主与调度。** T10 将领取与容量落入 SQLite 事务；T11 接入受管进程的停止与重连。T17 把写入证明绑定实际启动配置、目录和进程树。 | 独立核实受管程序及其子进程各自的写入结果。现有探针把同一观察值写入 `outsideWrite` 和 `childOutsideWrite`，真实适配器仍直接启动子进程。T19–T22 已有文件与 Git 机制的验收记录保留，派真实写岗位时另交该配置的证明。[原生探针](native/win/host/scope.cpp) · [适配器进程入口](src/adapters/jsonrpc.ts) |
+| **完整 T23 现场验收。** 从已验证的配置中选至少两款工具，覆盖 Lead 持续转问、A 原调用澄清、B 原生许可。优先测试 Codex 和 OpenCode，能力缺项再换已验证的候补。 | 从正常 CLI 依次跑 Lead 独做、一次委派、三个真实会话并发。留存两个请求同时待答的时段、真实 Lead 转问、普通补充、B 后 A 的对应回执及两名成员继续运行的事件。再验拒绝一次、定向取消、界面重连。符合卡片要求后将转录交 T24。[T23 验收卡](docs/superpowers/plans/windows-agent-orchestrator/03-windows-delivery-and-release.md#t23) |
+
+**用户届时需要提供的内容。** `BOSS_TEST_PROFILES` 指向测试机上的本地 JSON 文件。开发者从已发现配置生成清单，用户核对配置 ID、可承担角色、获准的临时工作目录、每个配置的最大模型回合数及超时。工具沿用本机已有登录，清单只保存配置引用和测试范围。同一工具可在容量允许时承担两个独立会话，分别记录原生会话 ID。完整场景的回合预算在单工具实测后确定。
+
+本轮 T04/T05 现场占位用例的报告位于 `%TEMP%\boss-t23-guidance-11c4428a494a4153bd5f49bda20f8b67\evidence`，运行号分别为 `T04/20261203T134110Z-31356` 和 `T05/20261203T134111Z-16608`。
+
+---
+
+### 2026-12-03 — T17 真实写入边界通过；T19–T22 改用 verified ScopeProof
+
+**目标**：工具链就绪后编译原生 scope 命令，跑 AppContainer/ACL 父子写入边界；随后把 T19–T22 从 `testOnly` 换成真实 `ScopeProof` 重跑。
+
+**结果**：T17 与 T19–T22 的 `--machine` 全部通过；`npm test` 为 31 通过 / 0 失败 / 6 个 live/machine 用例按标志跳过。
+
+**T17 原生 scope**
+
+- 工具链：VS Build Tools 2022 `cl.exe 19.44.35230` + Windows SDK `10.0.26100.0` + CMake 4.5.1（pip）。
+- 原生源码：`native/win/host/{main,scope,process,pipe}.cpp`、`CMakeLists.txt`、`build.cmd`。
+- 实现：创建 AppContainer profile，给获准副本授予 ACL，启动 AppContainer 子进程；子进程写获准副本成功、写越界临时目录被拒；用户参考文件保持不变。
+- 构建命令：`powershell -Command "& 'D:\DSH WorkSpace\B-O-S-S\native\win\host\build.cmd'"`（vcvars64 + NMake）。
+- 证据：`evidence/T17/20261203T133320Z-32164/report.json`。
+
+**T19–T22 真实证明重跑**
+
+- T19：`qualifyScope` 产出 `verified:true`；`applyFiles` 不再用 `testOnly`；外部编辑、同名不覆盖、恢复不重复、未知内容不回滚均通过。证据 `evidence/T19/20261203T133322Z-13704/report.json`。
+- T20：`openAttempt` 使用 verified proof；真实 Git 分离工作树、HEAD/index 不变、B 只含自身增量、文本/二进制重建一致。证据 `evidence/T20/20261203T133324Z-35532/report.json`。
+- T21：`applyGit` 接受 verified proof；暂存/未暂存/成员第 20 行后 index 字节一致；外改、错分支、仅选 B 拒绝。证据 `evidence/T21/20261203T133330Z-34312/report.json`。
+- T22：真实 Git 建仓与首提交；暂存/磁盘版本二选一，未选 y 仍暂存，init-only 无提交。证据 `evidence/T22/20261203T133337Z-24044/report.json`。
+
+**验证**
+
+| 任务 | 命令 | 状态 |
+| --- | --- | --- |
+| T17 | `verify:task -- T17 --machine` | pass |
+| T19 | `verify:task -- T19 --machine` | pass |
+| T20 | `verify:task -- T20 --machine` | pass |
+| T21 | `verify:task -- T21 --machine` | pass |
+| T22 | `verify:task -- T22 --machine` | pass |
+
+**遗留**
+
+- T23 跨工具真实验收需要 T04–T07 的 live 配置与 `BOSS_TEST_PROFILES`；当前 blocked。
+- T24/T25/T26 依赖 T23；T03 异机与 T18 Git 扩展兼容性、T10 SQLite 事务、T11 原生命名管道仍未完成。
+- 工作区不是 Git 仓库，本轮没有提交。
+
+---
+
+### 2026-12-03 — T21/T22 合成组合交付与建仓；T17 安装仍在进行
+
+**结果**：T21、T22 合成用例通过；`npm test` 为 30 通过 / 0 失败 / 6 个现场用例按标志跳过。T17 安装器仍在运行，尚未出现 `cl.exe`/Windows SDK。
+
+**T21 组合与交付**
+
+- 新增 `src/workspace/combine.ts`、`apply-git.ts`、`publish-view.ts`。`verifyCombination` 在验证工作树应用唯一产物并跑命令；`previewGit` 核对目标分支/提交、依赖闭包；`applyGit` 只写工作区、不碰 index。
+- 测试：同一文件第 2 行暂存、第 11 行未暂存、成员改第 20 行，应用后 index 字节完全一致；外部改第 20 行、同 OID 错分支、仅选 B 都拒绝。
+- 投影：`{"indexBytesUnchanged":true,"appliedMemberLines":[20],"sameOidWrongBranchAccepted":false}`。
+- 证据：`evidence/T21/20261203T131438Z-.../report.json`（见 verify:task 输出）。
+
+**T22 建仓与首提交**
+
+- 新增 `src/workspace/init-project.ts`、`first-commit.ts`。用隔离临时索引准备首棵树；选定暂存版或磁盘版；更新分支引用但不改正式索引；只授权 init 时停在 unborn。
+- 测试：x 的暂存版 A/磁盘版 B 二选一；首树只含 x；未选的 y 仍暂存；工作区保留 B；init-only 仓库无提交。
+- 投影：`{"firstTreePaths":["x"],"unselectedYStaged":true,"initOnlyCommitCount":0}`。
+- 证据：`evidence/T22/.../report.json`。
+
+**T17 安装与原生源码**
+
+- CMake 4.5.1 可用：`C:\Users\HUAWEI\AppData\Roaming\Python\Python314\site-packages\cmake\data\bin\cmake.exe`。
+- VS Build Tools 2022 已装出 `cl.exe`（`VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\cl.exe`）与 `VC` 目录；`setup.exe` 仍在安装其余组件，`Windows Kits\10\Include` 尚未出现。
+- 已写入原生源码：`native/win/host/main.cpp`、`scope.cpp`、`process.cpp`、`pipe.cpp`、`CMakeLists.txt`；scope 用 AppContainer + ACL 启动子进程，尝试写获准副本与越界目录，并输出布尔报告。
+- 已写入 `src/host/scope.ts`、`scope-evidence.ts` 与 `test/T17.test.mjs`；原生 host 不存在时按 blocked 处理。当前 `T17` 因缺 Windows SDK 尚未编译。
+- T21/T22 与 T19/T20 一样仍使用 `testOnly`；真实写能力必须等 T17 ScopeProof 通过后重跑。
+
+**下一步**
+
+- 等 `cl.exe`/Windows SDK 就绪后实现 T17 native scope 命令，再重跑 T19/T20/T21/T22 的 `--machine` 或真实证明路径。
+- T23 需要 T04/T05/T07/T17 的真实配置与 live 清单；当前仍 blocked。
+
+---
+
+### 2026-12-03 — T19/T20 合成交付与 Git 工作树；T17 工具链安装中
+
+**目标**：在 T17 工具链安装期间，先用合成 ScopeProof 把 T19/T20 的代码与测试骨架做出来，写能力保持未验证；安装完成后用真实证明重跑。
+
+**结果**：T19、T20 合成用例通过；`npm test` 为 28 通过 / 0 失败 / 6 个现场用例按标志跳过。T17 仍未产出真实 ScopeProof。
+
+**T19 普通文件交付**
+
+- 新增 `src/workspace/files.ts`、`write-journal.ts`：`stageFiles` 保存内容哈希与目标；`previewFiles` 核对新增/替换基线；`applyFiles` 在未验证 ScopeProof 时返回 blocked，测试用 `testOnly` 脚手架在临时目录验证；`recoverWrites` 只按实际指纹分类 applied/pending/conflict，不擅自回滚。
+- 覆盖：外部先保存配置时保留用户字节；两个成员同名交付不覆盖已应用版本；已应用项恢复不重复；第三种内容标冲突且不回滚。
+- 投影：`{"externalEditPreserved":true,"alreadyAppliedRepeated":0,"unknownContentRolledBack":false}`。
+- 证据：`evidence/T19/20261203T130751Z-32748/report.json`。
+
+**T20 Git 独立工作树**
+
+- 新增 `src/workspace/git-baseline.ts`、`worktrees.ts`：`captureBase` 记录提交、分支、相关文件与暂存项；`openAttempt` 在分离 HEAD 工作树应用已验收上游补丁并提交为起点；`sealAttempt` 导出相对起点的二进制补丁；`releaseAttempt` 移除工作树。
+- 测试使用真实系统 Git：用户 HEAD/index 不变；B 的补丁只含 `b.txt`；释放后从基线+补丁重建文本与二进制哈希一致。
+- 投影：`{"userHeadUnchanged":true,"userIndexUnchanged":true,"childContainsParentDeltaTwice":false,"restoredBinaryMatches":true}`。
+- 证据：`evidence/T20/20261203T130752Z-8840/report.json`。
+- 写作用域仍为 `testOnly` + `verified:false`；真实任务必须等 T17。
+
+**T17 安装状态**
+
+- CMake 4.5.1 已通过 `python -m pip install --user cmake` 安装，可执行文件在 `C:\Users\HUAWEI\AppData\Local\Programs\Python\Python314\Scripts\cmake.exe`。
+- VS Build Tools 2022 安装器已从 winget 缓存启动，但 `vs_BuildTools.exe` 进程停在启动阶段，`C:\Program Files (x86)\Microsoft Visual Studio` 尚未创建。判断在等待 UAC 批准；需要用户在桌面上点“是”。
+- 尚无 `cl.exe`，因此 T17 原生 scope 命令、AppContainer/ACL 实测与真实 `ScopeProof` 未完成。
+
+**下一步**
+
+- 用户批准 VS Build Tools 的 UAC 后，检查 `cl.exe`，再实现 T17 `scope.cpp`/`main.cpp`/CMake 并跑 `T17 --machine`。
+- T17 通过后删除 T19/T20 的 `testOnly` 使用，改用 verified ScopeProof 重跑，再进入 T21/T22。
+
+---
+
+### 2026-12-03 — T15/T16 完成；T17 写入边界阻塞
+
+**目标**：继续完成运行修正、停止待核实、Lead 交接与续办依赖，然后进入 P1.2 的写入边界验证。
+
+**结果**：T15、T16 合成验收通过；`npm test` 为 26 通过 / 0 失败 / 6 个现场用例按标志跳过。T17 因本机缺少原生工具链而阻塞，T19/T20 及后续写任务未开始。
+
+**T15 运行修正与交接**
+
+- 新增 `src/runs/revision.ts`、`reconcile.ts`、`handoff.ts`。修订只替换受影响节点的尝试，旧许可转 stale；未受影响的 B 保持 running；固定 Lead 离线不自动换人；自动模式从本轮获准集合接任，旧 Lead 不能再提案。
+- 投影：`{"approvalInheritedByNewAttempt":false,"unaffectedB":"running","fixedLeadAutoReplaced":false}`。
+- 证据：`evidence/T15/20261203T125124Z-9084/report.json`。
+
+**T16 续办依赖**
+
+- 新增 `src/runs/followup.ts`、`lineage.ts`。已验收未应用的 CSV 成为 TSV 的前置；仅选 B 时不构成写授权，A+B 同选时依赖闭包去重且各出现一次；默认文件名修改由 Lead 独做。
+- 投影：`{"runs":2,"dependsOn":["CSV"],"tsvOnlyCanApply":false,"duplicateInputs":0}`。
+- 证据：`evidence/T16/20261203T125125Z-24744/report.json`。
+
+**T17 阻塞**
+
+- T17 需要 `native/win/host/scope.cpp`、`main.cpp`、CMake 注册命令，并用 AppContainer/受限身份与 ACL 实测成员及子进程的写入边界；这不是 Node 层可以诚实替代的证明。
+- 本机检查 `cmake`、`cl`、`g++`、`clang++` 均不可用（`where` 无结果），当前也没有标准用户隔离环境。若用测试替身模拟越界写入，只能得到合成结果，不能据此声明写岗位可安全派发，违反计划中“不能独立强制时不声明相应策略”。
+- 因此 T17 的 `qualifyScope`/`ScopeProof` 没有实现，T19/T20 未开始；这是当前唯一的硬阻塞。
+
+**下一步（需选择）**
+
+1. 安装 Visual Studio Build Tools（C++ 工作负载）与 CMake，在标准用户环境补 T17 原生 scope 命令，然后继续 T19/T20。
+2. 若仅要开发原型，可明确授权 T19/T20 用合成 ScopeProof 推进，但写能力保持“未验证”，不得用于发布验收。
+
+---
+
+### 2026-12-03 — T14：CLI 整合与重入
+
+**目标**：接通开发 CLI 的任务命令与 `run watch`，验证含空格目录、同一 runId 重入、待答恢复与单后台实例。
+
+**结果**：T14 合成用例通过；`npm test` 为 24 通过 / 0 失败 / 6 个现场用例按标志跳过。
+
+**本轮交付**
+
+- `src/cli/settings.ts`：项目状态、设置、dataDir、项目 ID、单实例 daemon 记录与持久化。
+- `src/cli/tasks.ts`：`task create/show/validate/confirm/run` 与 `run watch`；任务图复用 T09，工作区事实复用 T18，运行记录保存待答请求。
+- `src/app/compose.ts`：从当前目录组合项目状态并确保单实例后台。
+- `src/cli/main.ts`：`node dist/cli/main.js` 开发入口，支持 `--json`；CMD/PowerShell 输出同一组字段。
+- `src/ui/settings.ts`：设置摘要。
+- 测试从含空格目录创建单节点模板、确认、运行、watch；同一 runId 与待答请求恢复，daemonCount 保持 1。
+
+**验证**
+
+| 任务 | 命令 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| T14 | `npm.cmd run verify:task -- T14` | pass | `evidence/T14/20261203T124811Z-33600/report.json` |
+
+T14 投影：`{"sameRunAfterWatch":true,"daemonCount":1,"pendingRequestRestored":true}`。
+
+**遗留与阻塞**
+
+- T14 的运行记录与待答请求是合成数据；真实 Lead 会话、真实回合与后台重启仍需 live/现场验证。
+- 单实例 daemon 目前用持久记录模拟；真实命名管道与进程生命周期待 T11 原生宿主。
+- T15+（运行修正、停止、交接、交付、Git 组合、发行）未开始。
+
+**下一步**
+
+- T15：计划修正、迟到许可失效、停止待核实与 Lead 交接。
+
+---
+
+### 2026-12-03 — T13：同屏会话界面
+
+**目标**：按规划在 T12 之后实现单窗格/多窗格界面状态、浏览与本地视图操作，并验证管理区决定仍绑定原请求。
+
+**结果**：T13 合成用例通过；`npm test` 为 23 通过 / 0 失败 / 6 个现场用例按标志跳过。
+
+**本轮交付**
+
+- 新增 `src/ui/layout.ts`：一窗格全宽、多窗格网格与分页几何。
+- 新增 `src/ui/transcript.ts`：`createViewState`、`reduceView`、`renderView`、`handleUiAction`。滚动、搜索、展开只改本地 `ViewState`；成员输入默认关闭，开启且具备 `conversation.send` 时才产生普通投递命令；批准/拒绝命令携带原 RequestRef，即使焦点已切到其他窗格；心跳只保留连接信息，不更新 `lastProgressAt`。
+- 新增 `src/ui/management.ts`：列出待决定许可及来源窗格、命令、目录。
+- 新增 `src/ui/relationships.ts`：按任务图边列出依赖/产物关系与跳转窗格。
+- 合成双窗格：A 的 ask 与 B 的 permit 同时挂起；滚动/搜索/展开三次无成员输入；焦点切到 B 后批准 A，仍回 A 的原请求；窄窗仍可切回原会话。
+
+**验证**
+
+| 任务 | 命令 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| T13 | `npm.cmd run verify:task -- T13` | pass | `evidence/T13/20261203T121049Z-13904/report.json` |
+
+T13 投影：`{"inputBytesFromBrowsing":0,"approvalTarget":"original-request","heartbeatAdvancedProgress":false}`。
+
+**遗留与阻塞**
+
+- 真实终端渲染、按键循环、ConPTY/纯 TUI 兼容尚未接；T13 是纯函数级合成视图。
+- T11 命名管道 DACL/Job Object、T12 接 T08 outbox、T04–T07 live、T03 异机、T18 Git 扩展仍未完成。
+- T14+（CLI 整合、文件交付、Git 组合、发行）未开始。
+
+**下一步**
+
+- T14 接通 `node dist/cli/main.js` 的 task create/show/validate/confirm/run 与 run watch，验证同一 runId 重入和待答恢复。
+
+---
+
+### 2026-12-03 — T11/T12：后台 IPC 与请求路由
+
+**目标**：按规划在 T10 之后建立当前用户后台、单实例与 IPC 事件游标，并实现 Lead 转问与原生请求的倒序回传。
+
+**结果**：T11 单实例、角色通道、afterSeq 补齐、eventId 去重与“后代仍活不得报 stopped”通过；T12 A/B 两连接原生请求号都为 7 时，先拒绝 B 再回答 A，各自回原调用。`npm test` 为 22 通过 / 0 失败 / 6 个现场用例按标志跳过。
+
+**本轮交付**
+
+- **T11 后台与 IPC**：新增 `src/daemon/ipc.ts`、`src/daemon/main.ts`、`src/host/windows.ts`。`startDaemon(dataDir)` 按 dataDir 复用单实例；连接校验本地 token、角色与协议版本；事件按项目单调 seq，重连从 `afterSeq` 补齐并按 eventId 去重；admin 动作只在 admin 通道开放，attempt 不能发管理命令。受管进程先实现 Node 子进程 + `taskkill /T` 的停止证据，父进程退出但后代仍活时返回 `unconfirmed`。
+- **T12 请求路由**：新增 `src/messaging/router.ts`、`lead-mailbox.ts`、`member-channel.ts`、`ask-user.ts`。ask 与 permit 都按完整 RequestRef 绑定；普通成员消息只走普通投递，不授予许可；重复决定复用记录不重发；Lead 收件箱保存原文、来源与送达/排队状态；倒序处理仍按原连接、原会话、原请求回传。
+- **T11/T12 说明**：IPC 目前是内存传输，尚未接 Windows 命名管道 DACL；T12 的成员原生通道使用合成 sender，真实 ACP/Codex 往返待 T23。
+
+**验证**
+
+| 任务 | 命令 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| T11 | `npm.cmd run verify:task -- T11` | pass | `evidence/T11/20261203T120723Z-30480/report.json` |
+| T12 | `npm.cmd run verify:task -- T12` | pass | `evidence/T12/20261203T120724Z-31884/report.json` |
+
+T11 投影：`{"orphanStillAliveMeansStopped":false,"secondDaemonCreated":false,"duplicateVisibleEvents":0}`。T12 投影：`{"order":["B:permit:7:deny","A:ask:7:reply"],"duplicateNativeDecisions":0,"ordinaryTextGrantedPermission":false}`。
+
+**遗留与阻塞**
+
+- T11 的 Windows 命名管道 DACL、原生 Job Object、同登录用户下受管成员不可读管理凭据仍未实现；当前为 Node 内存/IPC 语义与 `taskkill /T` 停止证据。
+- T12 尚未接 T08 持久 outbox 的发送/确认状态；当前重复决定由内存记录去重。
+- T13+（终端界面、CLI 整合、交付、发行）未开始；T04–T07 live、T03 异机、T18 Git 扩展兼容性仍待补。
+- 工作区不是 Git 仓库，本轮没有提交。
+
+**下一步**
+
+- T13 绘制单窗格/多窗格真实会话界面，验收“浏览不输入、许可焦点切换仍绑定原请求”。
+- 或先补 T11 原生命名管道/Job Object 与 T12 的 T08 outbox 持久化。
+
+---
+
+### 2026-12-03 — T06/T07：DSH 视图与 CLI/结构化入口
+
+**目标**：按规划在 T05 之后接入 DSH 的三种视图能力，并完成普通 CLI 与结构化 agent 入口的首批适配器。
+
+**结果**：T06 合成视图能力与 T07 结果型/结构化命令通过；`npm test` 为 20 通过 / 0 失败 / 6 个现场用例按标志跳过。
+
+**本轮交付**
+
+- **T06 DSH**：新增 `src/adapters/dsh.ts`。`dshConfig(candidate, profile)` 分别生成 `--profile acp` 与 headless 配置；`dshViewCapability()` 按实测证据返回 `interactive`、`observe`、`result` 三种视图。只有 ACP 双向且原生许可实测时才 `approvalVisible=true`；headless 不生成拟似实时正文或可点击批准。`dshPort()` 的 ACP 分支复用 T05 传输，headless 分支复用命令适配器。夹具 `test/fixtures/dsh-events.ndjson` 标注来源为 fixture probe notes。
+- **T07 普通 CLI/结构化**：新增 `src/adapters/command.ts`、`structured.ts`、`recipes.ts` 与 `test/fixtures/structured-cli.mjs`。命令按程序+参数数组启动，任务正文经 stdin 传入，采集 stdout/stderr/退出码；带问号的文本只作为公开输出，不产生 `permission.request`。结构化入口用 T01 的 `NdjsonFramer` 逐行解码，保留分片与多字节 UTF-8；未知帧降级为 `tool.update`。配方表登记 Claude `stream-json`、WorkBuddy 流式 JSON、ZCode app-server 和通用 NDJSON，并带版本范围校验。
+- **T06/T07 现场说明**：`dsh --profile acp` 的真实握手与模型回合未执行；T07 的 Claude/WorkBuddy/ZCode 配方仍未在本机真实入口上跑 live，只完成合成解码与结果型命令。
+
+**验证**
+
+| 任务 | 命令 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| T06 | `npm.cmd run verify:task -- T06` | pass | `evidence/T06/20261203T120344Z-3376/report.json` |
+| T07 | `npm.cmd run verify:task -- T07` | pass | `evidence/T07/20261203T120345Z-3096/report.json` |
+
+T06 投影：`{"views":["interactive","observe","result"],"headlessOnlyApprovalVisible":false}`。T07 投影：`{"exitCode":3,"pendingRequests":0,"decodedPublicEvents":1}`；另测 stream-json 分片中文只产生一条公开事件。
+
+**遗留与阻塞**
+
+- T04/T05/T06 live 仍需 `BOSS_TEST_PROFILES`、模型额度与逐配置预算；T07 的真实 CLI 配方与 Windows `.cmd` 路径仍需现场验证。
+- T03 异机、T18 Git 扩展兼容性、T10 SQLite 事务仍未完成。
+- 工作区不是 Git 仓库，本轮没有提交。
+
+**下一步**
+
+- T11 建立当前用户后台、命名管道 IPC 与受管进程；随后 T12 接 Lead 转问。
+- 或先补 live 预算与 T04/T05/T06 的真实握手。
+
+---
+
+### 2026-12-03 — 下一轮：旧库迁移、Codex/ACP 适配器、任务图与调度
+
+**目标**：按上一轮审查建议，先修旧库迁移与 T18/T02/T03 遗漏，再开始 T04/T05 首批适配器和 T09/T10 合成验收。
+
+**结果**：T08 迁移完成；T02、T03、T18 的现场遗漏修正；T04/T05 合成适配器通过固定应答与双连接重号测试；T09 任务图与 T10 调度合成验收通过。`npm test` 为 17 通过 / 0 失败 / 5 个现场用例按标志跳过。
+
+**本轮修正**
+
+- **T08 旧库迁移**：`SCHEMA_VERSION=2`。新增 `upgradeV1ToV2`：按实际列补齐 `requests.decided_at` 与 `decisions.outbox_id`，回填决定对应的 outbox，已确认投递恢复 `delivered`，sent/unknown 保持待核实；同时覆盖回修前 v1、已带新列 v1 和全新库。测试复开两次核对决定、投递与游标数量。
+- **T18 文件模式**：已有仓库的 `small-change` 也进入受管工作树；普通目录保存 `filePolicy=files` 时，单项 `implement + files` 保持文件模式，不再误提建仓；已有仓库小改与普通目录偏好均有回归。
+- **T02 入口归属**：DSH 桌面启动器解析到 `resources/runtime/cli/bin/dsh.cmd`；Microsoft Copilot 桌面、`copilotapp`、`ima.copilot` 不再被归入 GitHub Copilot CLI；VS Code `copilot-shim` 仍保留。现场候选降为 40 条。
+- **T03 能力归属**：版本、profile、身份指纹任一未固定或与证据不一致，`conversation.*` 不授予 verified；新增双方空版本/profile 的回归。
+- **T04 Codex**：新增 `src/adapters/codex.ts`、`src/adapters/jsonrpc.ts`；使用本机 `codex-cli 0.173.0-alpha.4.1` 的 app-server schema 方法：`initialize`、`thread/start`、`turn/start`、`turn/interrupt`、`item/agentMessage/delta`、`item/commandExecution/requestApproval`。合成测试覆盖两条连接原生请求号都为 7、拒绝 B 不影响 A。
+- **T05 OpenCode ACP**：新增 `src/adapters/acp.ts`、`src/adapters/opencode.ts`；`opencode v2.3.0 acp` 的 JSON-RPC 会话、`session/update`、`session/request_permission` 与 `session/cancel`；合成测试覆盖两条连接交错许可，B 拒绝、A 允许各自回原连接。
+- **T09 任务图**：新增 `src/planning/graph.ts` 与 `single-edit`、`literature`、`change-and-verify` 模板；校验节点 ID、角色、权限、验收、环、输入产物、依赖与独立作者/审查者；确认冻结 revision 并计算 SHA-256。Lead 自报独做不能删掉必需岗位，“整理下载”保留预览/移动澄清。
+- **T10 调度**：新增 `src/scheduler/lead.ts`、`assign.ts`、`claim.ts`；自动 Lead 沿用前任，固定 Lead 缺席不自动换人；同一节点两次领取只产生一个尝试；空交付不能完成整轮。当前为内存调度，尚未接 SQLite 事务。
+
+**验证**
+
+| 任务 | 命令 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| T01 | `npm.cmd run verify:task -- T01` | pass | `evidence/T01/20261203T115852Z-988/report.json` |
+| T02 | `npm.cmd run verify:task -- T02` | pass | `evidence/T02/20261203T115853Z-4912/report.json` |
+| T02 现场 | `npm.cmd run verify:task -- T02 --machine` | pass | `evidence/T02/20261203T115854Z-28068/report.json` |
+| T03 | `npm.cmd run verify:task -- T03` | pass | `evidence/T03/20261203T115904Z-12396/report.json` |
+| T03 异机 | `npm.cmd run verify:task -- T03 --machine` | blocked（退出 2） | `evidence/T03/20261203T115905Z-18856/report.json` |
+| T04 | `npm.cmd run verify:task -- T04` | pass | `evidence/T04/20261203T115906Z-25636/report.json` |
+| T05 | `npm.cmd run verify:task -- T05` | pass | `evidence/T05/20261203T115907Z-32864/report.json` |
+| T08 | `npm.cmd run verify:task -- T08` | pass | `evidence/T08/20261203T115908Z-30056/report.json` |
+| T09 | `npm.cmd run verify:task -- T09` | pass | `evidence/T09/20261203T115909Z-27848/report.json` |
+| T10 | `npm.cmd run verify:task -- T10` | pass | `evidence/T10/20261203T115910Z-10516/report.json` |
+| T18 | `npm.cmd run verify:task -- T18` | pass | `evidence/T18/20261203T115911Z-28036/report.json` |
+| T18 现场 | `npm.cmd run verify:task -- T18 --machine` | pass | `evidence/T18/20261203T115912Z-29412/report.json` |
+
+**现场数据**
+
+- T04 本机 Codex `codex-cli 0.173.0-alpha.4.1` 的 app-server schema 已生成并核对方法名；真实模型回合未执行。
+- T05 本机 OpenCode `v2.3.0` 的 `opencode acp --help` 已核对；真实 ACP 握手未执行。
+- T02 现场 40 个候选：27 present / 6 missing / 4 unreadable / 3 unresolved；DSH 已指向实际 `dsh.cmd`，Microsoft Copilot 与 GitHub Copilot CLI 分开，VS Code shim 仍保留。
+- T10 当前为内存调度；SQLite 事务、真实容量和配置能力表尚未接入。
+
+**遗留与阻塞**
+
+- T04/T05 的 live 回合需要 `BOSS_TEST_PROFILES` 与模型额度；当前 live 用例按 blocked 处理。首次 live 前需实现逐配置预算预留、重试计数与脱敏会话/回合回执。
+- T03 异机验收仍需独立 Windows 对照机；T18 Git 过滤器/签名/钩子兼容性未做。
+- T10 未接 SQLite 事务，尚未验证并发领取的持久化与重启恢复。
+- T02 仍有 `codex-chrome-native-host`、`zcode-python` 等内部组件作为 unknown 线索，派工前需人工复核。
+- 工作区不是 Git 仓库，本轮没有提交。
+
+**下一步**
+
+- T04/T05 接入逐配置预算与真实握手，取得授权后跑 `--live`。
+- T06 复用 ACP 传输复测 DSH；T07 普通 CLI 可并行。
+- T10 接入 T08 SQLite 事务；T11/T12 进入受管进程与 Lead 转问。
+
+---
+
+### 2026-12-03 — 回修核验与下一轮派工
+
+**下一轮先交付两样成果。** 一份可升级的项目数据库，以及 Codex、OpenCode 各自可回放的协议记录。前者保护已有项目，后者回答哪款本机工具能持续收发消息、转问或处理许可。小任务只需一名合格 Lead。
+
+#### 回修后的实际结果
+
+- 本轮运行 `npm.cmd run build` 和 `npm.cmd test`。构建通过，默认测试 10 通过、0 失败、3 个现场用例跳过。以下补测使用临时目录或合成数据。
+- **T08。** 用回修前的 `requests` 表结构和 `PRAGMA user_version=1` 创建旧库，再用新代码登记并答复一个澄清请求。答复报 `no such column: decided_at`，事务回滚，待投递记录为 0。两版库都标为 v1，当前迁移器直接返回。新增迁移要同时覆盖原版 v1、已带新列的 v1 和全新数据库。已有决定按投递记录恢复状态，未知回执继续待核实。复开两次后核对请求、事件游标、决定和投递数量。
+- **T18。** 已有提交的仓库中，`small-change + files` 在自动策略下仍选文件模式。普通目录已保存 `filePolicy=files` 时，单项 `implement + files` 又提出建仓。补测“已有仓库改一个错字 → 受管工作树”和“普通目录偏好文件、单项交付 → 文件模式”。普通目录真正需要历史、发布或合并回退时，在预览解释原因。
+- **T02/T03。** 本轮开发环境扫描把 DSH 桌面 `.exe` 列为入口，但实际可提供 ACP 的 `resources/runtime/cli/bin/dsh.cmd` 存在。Copilot 的 CLI 候选包含 Microsoft 桌面程序及目录。T02 按启动器、实际引擎、参数分别核实并保存来源。T03 补充“双方版本和 profile 都为空”的用例，本轮该输入仍把 `conversation.read` 标为 verified。能确定使用默认配置时记录明确身份，版本待核实时保留缺项。
+
+#### 可直接派发的工作
+
+| 顺序与负责卡 | 本次交付与验收 |
+| --- | --- |
+| 立即派 T08，T18 随 T09 预览补测 | 在各自现有测试中加入上述旧库及目录样例。迁移后完成一次答复、确认回执、重开数据库，核对只投递一次。 |
+| 同时派 T04（Codex）和 T05（OpenCode） | 各交一个 `RuntimePort` 适配器、一份带版本的协议样本和一张逐能力结果表。先做分片、握手、ID 路由、双连接重号的固定应答测试。具备本轮授权后，在临时工作区验证一条短任务的实时片段、同会话次回合、原生许可回执与取消。两卡均可先交无模型部分，单款工具即可独立开测。 |
+| T09 → T10 | T09 可先用合成输入做错字、文献、CSV 三种预览。接入 T08/T18 后冻结用户确认的任务图。T10 再按配置能力、权限及容量领取节点，验收 Lead 可独做、必需的独立复核实际派发、并发领取只成功一次。T03 对未知能力的判定在派真实岗位前复验。 |
+| T05 交付后派 T06，T07 的普通 CLI 可并行 | 用 DSH 的真实 CLI 复测 ACP。T07 先演练 stdout、stderr、退出码和文件，再按能力缺项补 Claude Code、WorkBuddy、ZCode 等配方。T11/T12 接入受管进程与 Lead 转问，T13 绘制会话窗格。T23 汇合后，用两款工具、Lead 加两名成员倒序处理澄清与许可，核对两个原调用各自继续。 |
+
+#### BOSS_TEST_PROFILES 与真实会话
+
+`BOSS_TEST_PROFILES` 是开发验收运行器读取的本机 JSON 文件路径。产品首次打开走“发现入口 → 显示程序、参数、版本与来源 → 用户启用 → 按实测能力选岗”。各 CLI 继续管理自己的登录和模型。建议由设置页导出本轮测试所选配置，设置页具备前可由开发命令从发现结果生成同格式清单，供测试者核对。
+
+建议每项引用本机配置 ID，并记录可测试的角色、获准临时目录、最大回合数和超时。测试清单只保存配置引用与测试范围，凭据留在原工具。运行器目前只检查文件、非空列表和总调用上限大于零，缺省上限按 1 计。首次 live 实现须按选中的配置核对身份、目录及超时，发送模型回合前预留次数，把重试计入同一预算。这个上限计量 B-O-S-S 发起的回合，服务商的计费和工具内部请求另计。目录清单用于核对测试目标，写入边界另由 T17 实测。
+
+普通测试跑模拟 agent，协议测试可用真实程序握手或固定应答，`--machine` 验本机行为，`--live` 验获准的真实模型回合。当前 `RESULT_JSON` 的 `live:true` 等标记是运行器识别模式的条件。真实适配器的用例还须断言配置身份、原生会话/回合、实际公开输出；声称支持许可或澄清时再核对对应请求及回执。报告关联脱敏转录。缺清单或额度时报告 live 部分 blocked，协议和图校验照常进行。
+
+#### 各工具如何接入
+
+| 工具 | 后台启动和控制方式 | 用户能看到什么 |
+| --- | --- | --- |
+| Codex（T04） | 启动实际 `codex.exe app-server`，通过标准输入输出创建线程、发起或中断回合、在原请求上回复许可。本轮本机 `0.173.0-alpha.4.1` 导出的 schema 含 `thread/start`、`turn/start`、`turn/interrupt`、`item/agentMessage/delta`、`item/commandExecution/requestApproval`。 | 按本版本真实通知绘制会话。结构化单次执行可另测 `codex exec --json`。 |
+| OpenCode（T05） | 定位桌面包内实际 CLI，启动 `opencode acp`。ACP 通过标准输入输出交换 JSON-RPC 消息，创建会话、发送任务、订阅更新并响应原生许可。 | 本机帮助已列明 ACP 服务。可交互等级由原会话往返、许可、取消分别实测。 |
+| DeepSeek Harness（T06） | 用实际 `dsh.cmd --profile acp` 复用 T05 的协议层。两份启动器分别取证。本机已用隔离的临时 DSH 配置核对其 ACP 帮助。 | 双向时绘制交互窗格，单向时只读观察，headless 只有结果时显示等待、最终正文与退出状态。回合模型按工具报告显示。 |
+| Claude Code、WorkBuddy／CodeBuddy Code（T07） | Claude 测 print 与 stream-json。WorkBuddy 用适配的 Node 启动随包可用的 `codebuddy-lite-wb.mjs`，测流式输入输出。同会话续接、原生许可、取消分开取证。 | 先开放已验证的输出观察，按真实回执逐项增加操作。 |
+| ZCode、GitHub Copilot CLI（候补） | ZCode 用实际 `zcode.cjs` 测自身 app-server 或 headless。Copilot 定位实际 SDK 的 `copilot.exe` 后测 `--prompt` 和 `--resume`，区分 VS Code 转发器和 Microsoft 桌面产品。 | 按各自协议和本机版本开放会话或最终结果。 |
+| 普通 CLI、只有 TUI 或桌面入口 | 普通 CLI 由宿主用程序、参数和工作目录启动，采集 stdout、stderr、退出码及产物。仅能打开 IDE 或桌面应用的入口先保留在工具清单，纯 TUI 的 ConPTY 观察和接管排 P3。 | 结果窗格或只读输出；结构化请求有原调用证据时，管理区才提供对应操作。 |
+
+例如成员申请在临时目录运行一次 `node --check`，后台先存原始请求并送进真实 Lead 会话。用户在同屏管理区核对命令和目录并决定，适配器按原连接、会话、请求号回传原生选项，收到回执再更新状态。每个窗格可以独立浏览；开启成员输入且该入口支持同会话直发时，普通消息单独记录并同步 Lead。
+
+本轮核对到实际启动入口、帮助和 Codex 本机协议定义。真实模型回合、异机发现和 T23 跨工具验收仍待运行。[协议任务卡](docs/superpowers/plans/windows-agent-orchestrator/01-foundation-and-protocols.md#t04) · [任务图与调度](docs/superpowers/plans/windows-agent-orchestrator/02-scheduling-and-conversations.md#t09) · [真实团队验收](docs/superpowers/plans/windows-agent-orchestrator/03-windows-delivery-and-release.md#t23)
+
+---
+
+### 2026-12-03 — 审查回修：审批状态、能力归属、工作树与验收可信度
+
+**目标**：按另一 harness 的审查结果修正高优先级问题，并补齐首次发现、换机与恢复的可复现遗漏。
+
+**结果**：六项高优先级问题和四项现场遗漏均已修正并加回归测试。`npm test` 为 10 通过 / 0 失败 / 3 个 machine 用例按标志跳过；各卡重新验收，T03 异机仍按计划 blocked。
+
+**修正与回归**
+
+| 审查项 | 修正 | 回归 |
+| --- | --- | --- |
+| T08 审批自行创建请求、状态仍 open、迟到决定入队 | `decideOnce` 必须基于已登记且 open 的请求；校验 permit→approve/deny、ask→answer；决定后 `decided`，回执确认后 `delivered`；迟到/失效请求拒绝 | `request_state_and_mismatch` |
+| T08 重复提交不同答复被判为 mismatch:false | 比较完整 payload（decision/text/nativeOptionId），不同答案返回 `mismatch:true` 且不新增 outbox | `request_state_and_mismatch` |
+| T08 重启恢复第二次漏报待核实 | `recoverOutbox().unresolved` 计入已有 `unknown`，反复恢复仍报告 1 条 | `approve_once_after_restart` |
+| T18 默认写任务得到 files | `implement`、`publish`、交付补丁或 `overlappingWrites` 均要求 git-worktree；已有仓库默认隔离 | `mode_is_not_headcount` 新增默认写与重叠写断言 |
+| T18 子目录的 commonDir 指向仓库外 | `--git-common-dir` 相对 `selectedRoot` 解析，不再相对仓库根 | `mode_is_not_headcount` 断言 `repo/.git` |
+| T18 随包 Git 从当前目录寻找 | 改为应用安装根（`process.execPath` 目录）与 `resourcesPath`，不使用用户项目目录 | `packaged_git_uses_app_root` |
+| T18 无首提交时报告 detached/null 分支 | 先用 `symbolic-ref --short HEAD` 识别未出生分支；`no-head` 时写任务转 blocked，提议先建首提交 | `mode_is_not_headcount` 新增 unborn 断言 |
+| T03 能力只按配置 ID 匹配，空版本/profile 放行 | 严格比较 config/version/profile/identityHash，任一不一致或缺失都降级为 unknown | `live_evidence_grants_capabilities` 新增不一致循环 |
+| T03 换机绑定被同名解释器带错工具 | 产品名优先匹配；同产品内按入口、版本、present 状态排序 | `rebind_without_credentials` 新增 Aider vs Node Runtime |
+| T01 `--live` 夹具通过被记成真实联调 | 运行器要求至少一条 `live`/`machine` 证据，否则 blocked；blocked 报告顶层 `exitCode` 改为 2 | `T01 --live` 手工复验返回 blocked 退出 2 |
+| T02 Codex MSIX 在 app/resources 子目录时 0 结果 | MSIX 安装根有界递归查找启动器；PATH 中未知 agent（如 aider）也登记；node/python 启动不同脚本按参数区分；现场断言非空 | `resolve_real_entry` 新增 nestedMsix、aider、Aider A/B；`machine_discovery` 非空断言 |
+
+**验证**
+
+| 任务 | 命令 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| T01 | `npm.cmd run verify:task -- T01` | pass | `evidence/T01/20261203T105830Z-32004/report.json` |
+| T01 live 门槛 | `npm.cmd run verify:task -- T01 --live`（含假清单） | blocked（退出 2） | `evidence/T01/20261203T105848Z-26460/report.json` |
+| T02 | `npm.cmd run verify:task -- T02` | pass | `evidence/T02/20261203T105831Z-30212/report.json` |
+| T02 现场 | `npm.cmd run verify:task -- T02 --machine` | pass | `evidence/T02/20261203T105832Z-22080/report.json` |
+| T03 | `npm.cmd run verify:task -- T03` | pass | `evidence/T03/20261203T105842Z-31972/report.json` |
+| T03 异机 | `npm.cmd run verify:task -- T03 --machine` | blocked（退出 2，报告 exitCode=2） | `evidence/T03/20261203T105843Z-29380/report.json` |
+| T08 | `npm.cmd run verify:task -- T08` | pass | `evidence/T08/20261203T105844Z-32296/report.json` |
+| T18 | `npm.cmd run verify:task -- T18` | pass | `evidence/T18/20261203T105845Z-2764/report.json` |
+| T18 现场 | `npm.cmd run verify:task -- T18 --machine` | pass | `evidence/T18/20261203T105846Z-21996/report.json` |
+
+**现场数据**
+
+- T02 开发机扫描 43 个候选：30 present / 6 missing / 4 unreadable / 3 unresolved。Codex、OpenCode、DeepSeek Harness、WorkBuddy、ZCode、Copilot 等真实工具均在列；`codex-chrome-native-host`、`zcode-python` 等内部组件仍作为 unknown 线索保留，派工前需复核。
+- T18 现场使用 `C:\Program Files\Git\cmd\git.exe`（2.55.0.windows.3），在带空格路径的临时仓库中识别根、分支与授权子目录。
+
+**遗留与阻塞**
+
+- T03 异机验收仍需独立 Windows 对照机，计划中该步骤未勾选，T26 复测。
+- T18 Git 过滤器/签名/钩子的兼容性提示仍未实现，计划中该步骤未勾选，T20/T21 前补齐。
+- T04–T07、T23 的真实协议与真实模型会话未运行；`--live` 无真实证据现在会 blocked，不会再误记通过。后续 live 用例的 `RESULT_JSON` 必须带 `live:true`（或 `mode:"live"`），machine 用例带 `machine:true`，否则运行器按 blocked 处理。
+- 工作区不是 Git 仓库，本轮没有提交；证据位于临时测试根。
+
+**下一步**
+
+- 继续 T09/T10（任务图校验、Lead/成员选择与领取）。
+- 有 `BOSS_TEST_PROFILES` 与模型额度后做 T04/T05 真实协议往返。
+- T18 兼容性检查随 T20/T21 补齐。
+
+---
+
+### 2026-12-03 — 首批地基：T01 / T02 / T03 / T08 / T18
+
+**目标**：按 `docs/superpowers/plans/2026-12-03-windows-agent-orchestrator.md` 启动实施，先完成公共契约与可独立验收的基础卡。
+
+**结果**：T01、T02、T08 完成；T03、T18 完成合成与开发机现场部分，各留一项计划内缺口。`npm.cmd run build` 通过，`npm test` 为 8 通过 / 0 失败 / 3 个 machine 用例按标志跳过。
+
+**验证**
+
+| 任务 | 命令 | 状态 | 证据（测试根下相对路径） |
+| --- | --- | --- | --- |
+| T01 | `npm.cmd run verify:task -- T01` | pass | `evidence/T01/20261203T080721Z-31420/report.json` |
+| T02 | `npm.cmd run verify:task -- T02` | pass | `evidence/T02/20261203T080723Z-33808/report.json` |
+| T02 现场 | `npm.cmd run verify:task -- T02 --machine` | pass | `evidence/T02/20261203T080724Z-28632/report.json` |
+| T03 | `npm.cmd run verify:task -- T03` | pass | `evidence/T03/20261203T080736Z-38700/report.json` |
+| T03 异机 | `npm.cmd run verify:task -- T03 --machine` | blocked（退出 2） | `evidence/T03/20261203T080738Z-35928/report.json` |
+| T08 | `npm.cmd run verify:task -- T08` | pass | `evidence/T08/20261203T080739Z-37852/report.json` |
+| T18 | `npm.cmd run verify:task -- T18` | pass | `evidence/T18/20261203T080740Z-38548/report.json` |
+| T18 现场 | `npm.cmd run verify:task -- T18 --machine` | pass | `evidence/T18/20261203T080741Z-37924/report.json` |
+
+**改动**
+
+- **T01**：`src/core/contracts.ts`、`src/core/validate.ts`、`src/core/platform-host.ts`、`tools/check-task.mjs`、`test/fixtures/scripted-agent.mjs`、`test/T01.test.mjs`；建立 `package.json`、`tsconfig.json` 与 `npm.cmd run build` / `verify:task` 入口。实现 Route/RequestRef/PublicEvent 校验、完整 RequestRef 键、UTF-8 分片与 BOM 解码、逐行合成 agent、证据目录与 `report.json`。
+- **T02**：`src/discovery/windows.ts`、`resolve.ts`、`products.ts`、`providers.ps1`、`test/T02.test.mjs`；枚举 PATH、App Paths、卸载记录、MSIX、快捷方式、包管理器根、进程路径与配置目录；解析桌面包内 CLI、npm 包装器、VS Code Copilot 转发器；未知线索按 AI/agent 关键词过滤，手动选择标 `manual:*`。现场扫描 37 个候选（28 present / 6 missing / 3 unresolved），覆盖 Codex、OpenCode、DeepSeek Harness、WorkBuddy、ZCode、Copilot 等。
+- **T03**：`src/profiles/catalog.ts`、`preferences.ts`、`probe.ts`、`test/fixtures/discovery-inventory.json`、`test/T03.test.mjs`；帮助文本最高给 `metadata`，不授予真实能力；导入偏好丢弃凭据、旧授权与机器路径；同名异版本进 `needs-review`；未报告模型显示“模型未报告”。
+- **T08**：`src/store/sqlite.ts`、`migrations.ts`、`outbox.ts`、`schema-v1.sql`、`test/T08.test.mjs`；WAL/外键/schema 版本迁移；按完整 RequestRef 幂等；`pending → sent → confirmed/unknown`；重启只重发 pending；验证事务回滚、重复决定、数据库繁忙与游标顺序。
+- **T18**：`src/workspace/inspect.ts`、`mode.ts`、`git-client.ts`、`test/T18.test.mjs`；`rev-parse` 识别真实根、commonDir、分支/分离 HEAD、提交号与无首提交；授权范围只到所选子目录；文件管理提案按“本轮要求 → 项目偏好 → 交付需要”；Git 客户端优先包内、受限环境传子进程。现场用含空格路径的临时仓库验证。
+
+**遗留与阻塞**
+
+- T03 异机验收需要独立 Windows 对照机，当前返回 `blocked`，计划中该步骤未勾选，待 T26 或独立机复测。
+- T18 的 Git 过滤器/签名/钩子兼容性提示未实现，计划中该步骤未勾选，T20/T21 前补齐。
+- T04–T07、T23 的 `--live` 需要 `BOSS_TEST_PROFILES`（配置 ID、角色、允许目录、调用上限、超时）与真实模型额度；缺清单时运行器按计划退出 2。
+- 工作区不是 Git 仓库，本批没有提交；证据保存在临时测试根，路径见上表。
+
+**下一步**
+
+- 继续 T09/T10（任务图校验、Lead/成员选择与领取），依赖 T08/T18。
+- 有现场清单后做 T04 Codex app-server 与 T05 OpenCode ACP 的真实往返。
+- T18 兼容性检查可随 T20/T21 补齐。
+
+---
+
+<!--
+后续记录模板：
+
+### YYYY-MM-DD — <主题>
+
+**目标**：
+
+**结果**：
+
+**验证**
+
+| 任务 | 命令 | 状态 | 证据 |
+| --- | --- | --- | --- |
+
+**改动**
+
+- 
+
+**遗留与阻塞**
+
+- 
+
+**下一步**
+
+- 
+-->

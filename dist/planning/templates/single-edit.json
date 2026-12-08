@@ -1,0 +1,65 @@
+{
+  "graphId": "tg_template_single_edit",
+  "revision": 1,
+  "objective": "",
+  "workspace": {
+    "root": "",
+    "mode": "files"
+  },
+  "constraints": {
+    "outsideWorkspace": "deny"
+  },
+  "routing": {
+    "mode": "auto",
+    "pool": "approved-local-at-confirmation"
+  },
+  "delegation": {
+    "mode": "lead-only",
+    "minimumWorkers": 0,
+    "workerNodes": [],
+    "distinctOwners": []
+  },
+  "nodes": [
+    {
+      "id": "edit",
+      "title": "完成单项修改",
+      "role": "lead",
+      "instruction": "按用户目标修改指定位置并给出可审阅的差异",
+      "inputs": [],
+      "outputs": [
+        "diff"
+      ],
+      "requiredCapabilities": [
+        "conversation.read",
+        "conversation.reply",
+        "workspace.read",
+        "workspace.write",
+        "artifact.report"
+      ],
+      "workspacePolicy": "files",
+      "permissionProfile": "workspace-write",
+      "acceptance": [
+        "只改用户指定的位置",
+        "给出可审阅的差异"
+      ],
+      "owner": "lead",
+      "readScopes": [
+        "."
+      ],
+      "writeScopes": [
+        "."
+      ],
+      "approvalOperations": [],
+      "tempDir": "tmp/edit"
+    }
+  ],
+  "edges": [],
+  "finalAcceptance": {
+    "mode": "user",
+    "requiredEvidence": [
+      "edit.diff"
+    ]
+  },
+  "state": "draft",
+  "hash": null
+}

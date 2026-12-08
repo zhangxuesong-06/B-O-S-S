@@ -1,0 +1,19 @@
+{
+  "name": "b-o-s-s",
+  "version": "0.1.0",
+  "private": true,
+  "description": "B-O-S-S: Windows-native single-machine agent orchestrator",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node tools/copy-assets.mjs",
+    "verify:task": "node tools/check-task.mjs",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

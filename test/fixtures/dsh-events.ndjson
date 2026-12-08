@@ -1,0 +1,3 @@
+{"entry":"dsh-acp-bidirectional","transport":"acp","version":"0.2.1-rc.5","profile":"acp","source":"fixture:probe-notes","observed":{"events":true,"bidirectional":true,"approval":true,"cancel":true,"resume":true}}
+{"entry":"dsh-acp-observe","transport":"acp","version":"0.2.1-rc.5","profile":"acp","source":"fixture:probe-notes","observed":{"events":true,"bidirectional":false,"approval":false,"cancel":true,"resume":false}}
+{"entry":"dsh-headless","transport":"headless","version":"0.1.0-rc.5","profile":"headless","source":"fixture:probe-notes","observed":{"events":false,"bidirectional":false,"approval":false,"cancel":false,"resume":true}}

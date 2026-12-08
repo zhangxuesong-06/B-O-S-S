@@ -1,0 +1,187 @@
+{
+  "graphId": "tg_template_literature",
+  "revision": 1,
+  "objective": "",
+  "workspace": {
+    "root": "",
+    "mode": "files"
+  },
+  "constraints": {
+    "outsideWorkspace": "deny"
+  },
+  "routing": {
+    "mode": "auto",
+    "pool": "approved-local-at-confirmation"
+  },
+  "delegation": {
+    "mode": "required",
+    "minimumWorkers": 2,
+    "workerNodes": [
+      "retrieve-a",
+      "retrieve-b"
+    ],
+    "distinctOwners": [
+      [
+        "retrieve-a",
+        "retrieve-b"
+      ]
+    ]
+  },
+  "nodes": [
+    {
+      "id": "retrieve-a",
+      "title": "检索第一批来源",
+      "role": "retrieval",
+      "instruction": "按主题检索来源，保留标题、链接和可核对摘录",
+      "inputs": [],
+      "outputs": [
+        "sources-a.md"
+      ],
+      "requiredCapabilities": [
+        "conversation.read",
+        "workspace.read",
+        "artifact.report"
+      ],
+      "workspacePolicy": "read-only",
+      "permissionProfile": "readonly",
+      "acceptance": [
+        "来源清单可追溯",
+        "不修改用户目录"
+      ],
+      "owner": null,
+      "readScopes": [
+        "."
+      ],
+      "writeScopes": [],
+      "approvalOperations": [],
+      "tempDir": "tmp/retrieve-a"
+    },
+    {
+      "id": "retrieve-b",
+      "title": "检索第二批来源",
+      "role": "retrieval",
+      "instruction": "补充另一组来源并标注与第一批的差异",
+      "inputs": [],
+      "outputs": [
+        "sources-b.md"
+      ],
+      "requiredCapabilities": [
+        "conversation.read",
+        "workspace.read",
+        "artifact.report"
+      ],
+      "workspacePolicy": "read-only",
+      "permissionProfile": "readonly",
+      "acceptance": [
+        "来源清单可追溯",
+        "与第一批去重"
+      ],
+      "owner": null,
+      "readScopes": [
+        "."
+      ],
+      "writeScopes": [],
+      "approvalOperations": [],
+      "tempDir": "tmp/retrieve-b"
+    },
+    {
+      "id": "synthesize",
+      "title": "整理综述",
+      "role": "analysis",
+      "instruction": "合并两组来源，按主题整理综述并标明引用",
+      "inputs": [
+        "retrieve-a.sources-a.md",
+        "retrieve-b.sources-b.md"
+      ],
+      "outputs": [
+        "review.md"
+      ],
+      "requiredCapabilities": [
+        "conversation.read",
+        "conversation.reply",
+        "workspace.read",
+        "artifact.report"
+      ],
+      "workspacePolicy": "read-only",
+      "permissionProfile": "readonly",
+      "acceptance": [
+        "每个主题有引用来源",
+        "保留分歧与未证实结论"
+      ],
+      "owner": "lead",
+      "readScopes": [
+        "."
+      ],
+      "writeScopes": [],
+      "approvalOperations": [],
+      "tempDir": "tmp/synthesize"
+    },
+    {
+      "id": "verify",
+      "title": "核对引用",
+      "role": "verification",
+      "instruction": "逐条核对综述引用与来源清单",
+      "inputs": [
+        "synthesize.review.md",
+        "retrieve-a.sources-a.md",
+        "retrieve-b.sources-b.md"
+      ],
+      "outputs": [
+        "verification.json"
+      ],
+      "requiredCapabilities": [
+        "conversation.read",
+        "workspace.read",
+        "artifact.report"
+      ],
+      "workspacePolicy": "read-only",
+      "permissionProfile": "readonly",
+      "acceptance": [
+        "引用缺失或错配逐条列出"
+      ],
+      "owner": null,
+      "readScopes": [
+        "."
+      ],
+      "writeScopes": [],
+      "approvalOperations": [],
+      "tempDir": "tmp/verify"
+    }
+  ],
+  "edges": [
+    {
+      "from": "retrieve-a",
+      "to": "synthesize",
+      "kind": "depends_on"
+    },
+    {
+      "from": "retrieve-b",
+      "to": "synthesize",
+      "kind": "depends_on"
+    },
+    {
+      "from": "synthesize",
+      "to": "verify",
+      "kind": "depends_on"
+    },
+    {
+      "from": "retrieve-a",
+      "to": "verify",
+      "kind": "depends_on"
+    },
+    {
+      "from": "retrieve-b",
+      "to": "verify",
+      "kind": "depends_on"
+    }
+  ],
+  "finalAcceptance": {
+    "mode": "user",
+    "requiredEvidence": [
+      "synthesize.review.md",
+      "verify.verification.json"
+    ]
+  },
+  "state": "draft",
+  "hash": null
+}

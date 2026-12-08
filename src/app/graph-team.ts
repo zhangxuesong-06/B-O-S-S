@@ -1,0 +1,395 @@
+/**
+ * 多节点任务图运行（T24 真实路径）。
+ *
+ * 顺序执行已确认图：分析节点用只读 Lead，实现/测试节点各用自己的尝试副本；
+ * 宿主把各节点改动组合到验证副本里跑测试（成员禁用 shell，测试由宿主执行）。
+ * 测试失败时把失败输出退回原实现节点重跑一次；交付仍走用户批准。
+ */
+
+import { spawnSync } from "node:child_process";
+import { cp, mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+import type { TaskGraph } from "../planning/graph.js";
+import type { UiPane, ViewState } from "../ui/transcript.js";
+import type { SelectedAgent } from "./solo-run.js";
+import {
+  runSoloAgent,
+  saveSoloView,
+  waitForSoloDecision,
+  type SoloPending,
+} from "./solo-run.js";
+import {
+  applySoloChanges,
+  previewSoloChanges,
+  type SoloPreview,
+} from "../workspace/solo-delivery.js";
+
+export interface GraphTeamOptions {
+  root: string;
+  runRoot: string;
+  graph: TaskGraph;
+  lead: SelectedAgent;
+  member: SelectedAgent;
+  decideFile: string;
+  onPending?: (pending: SoloPending[]) => void | Promise<void>;
+  onNode?: (nodeId: string, status: string) => void | Promise<void>;
+  timeoutMs?: number;
+  portFactory?: Parameters<typeof runSoloAgent>[0]["portFactory"];
+  seedFiles?: Array<{ relativePath: string; sourcePath: string }>;
+}
+
+export interface GraphTeamNodeResult {
+  nodeId: string;
+  role: string;
+  agent: string;
+  status: string;
+  reason?: string;
+  finalText: string;
+  changed: string[];
+  workspace: string;
+}
+
+export interface GraphTeamResult {
+  status: "completed" | "failed" | "blocked";
+  reason?: string;
+  nodes: GraphTeamNodeResult[];
+  preview: SoloPreview | null;
+  fenceEvidence: string[];
+  /** 各节点窗格合并后的同屏视图。 */
+  view: ViewState;
+  verification: {
+    command: string | null;
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+    attempts: number;
+  };
+}
+
+const ORDER = ["spec", "implement", "cases", "verify"];
+
+const orderedNodes = (graph: TaskGraph) =>
+  [...graph.nodes].sort(
+    (left, right) =>
+      (ORDER.indexOf(left.id) < 0 ? 99 : ORDER.indexOf(left.id)) -
+        (ORDER.indexOf(right.id) < 0 ? 99 : ORDER.indexOf(right.id)) ||
+      left.id.localeCompare(right.id),
+  );
+
+const isReadOnlyRole = (role: string): boolean =>
+  role === "lead" || role === "analysis" || role === "verification";
+
+const copyTree = async (from: string, to: string): Promise<void> => {
+  await mkdir(to, { recursive: true });
+  await cp(from, to, { recursive: true, force: true });
+};
+
+/** 组合各节点产物：把每个尝试副本里改过的文件覆盖到验证副本。 */
+const compose = async (
+  baseRoot: string,
+  verifyRoot: string,
+  attempts: Array<{ workspace: string }>,
+): Promise<void> => {
+  await copyTree(baseRoot, verifyRoot);
+  for (const attempt of attempts) {
+    const preview = await previewSoloChanges({
+      baseRoot,
+      workspace: attempt.workspace,
+      userRoot: attempt.workspace,
+    });
+    for (const item of preview.items) {
+      const source = path.join(attempt.workspace, item.relativePath);
+      const target = path.join(verifyRoot, item.relativePath);
+      await mkdir(path.dirname(target), { recursive: true });
+      await cp(source, target, { force: true });
+    }
+  }
+};
+
+export async function runGraphTeam(
+  options: GraphTeamOptions,
+): Promise<GraphTeamResult> {
+  const nodes = orderedNodes(options.graph);
+  const baseRoot = path.join(options.runRoot, "base");
+  await copyTree(options.root, baseRoot);
+  for (const seed of options.seedFiles ?? []) {
+    const target = path.join(baseRoot, seed.relativePath);
+    await mkdir(path.dirname(target), { recursive: true });
+    await cp(seed.sourcePath, target, { force: true });
+  }
+
+  const results: GraphTeamNodeResult[] = [];
+  const fenceEvidence: string[] = [];
+  const attempts: Array<{ nodeId: string; workspace: string }> = [];
+  const panes: UiPane[] = nodes.map((node) => ({
+    id: `pane_${node.id}`,
+    role: node.role,
+    product: isReadOnlyRole(node.role) ? options.lead.product : options.member.product,
+    nodeId: node.id,
+    status: "waiting" as const,
+    entries: [],
+    lastProgressAt: null,
+    pendingApprovals: [],
+    inputEnabled: false,
+    canSend: false,
+    scrollOffset: 0,
+    search: "",
+    expanded: false,
+  }));
+  let viewRevision = 1;
+  const viewFile = path.join(options.runRoot, "view.json");
+  const writeView = async (): Promise<void> => {
+    const view: ViewState = {
+      panes,
+      activePaneId: panes[0]?.id ?? "",
+      focus: "transcript",
+      revision: ++viewRevision,
+    };
+    await mkdir(options.runRoot, { recursive: true });
+    await writeFile(viewFile, `${JSON.stringify(view, null, 2)}
+`, "utf8");
+  };
+  await writeView();
+
+  const runNode = async (
+    nodeId: string,
+    prompt: string,
+    runId: string,
+  ): Promise<GraphTeamNodeResult | null> => {
+    const node = nodes.find((entry) => entry.id === nodeId);
+    if (!node) return null;
+    const readOnly = isReadOnlyRole(node.role);
+    const agent = readOnly ? options.lead : options.member;
+    const paneId = `pane_${node.id}`;
+    const pane = panes.find((entry) => entry.id === paneId);
+    if (pane) {
+      pane.status = "running";
+      await writeView();
+    }
+    await options.onNode?.(node.id, `running:${agent.product}`);
+    const result = await runSoloAgent({
+      root: baseRoot,
+      runRoot: path.join(options.runRoot, "nodes", runId),
+      agent,
+      goal: options.graph.objective,
+      instruction: prompt,
+      nodeId: node.id,
+      role: node.role,
+      writeScopes: node.writeScopes ?? ["."],
+      readScopes: node.readScopes ?? ["."],
+      decide: () => waitForSoloDecision(options.decideFile, options.timeoutMs ?? 180_000),
+      onPending: options.onPending,
+      // 每个成员的事件一产生就写进它自己的窗格，运行中即可 watch。
+      onView: (nodeView) => {
+        const live = nodeView.panes[0];
+        if (!live || !pane) return;
+        pane.entries = [...live.entries];
+        pane.status = live.status;
+        pane.pendingApprovals = [...live.pendingApprovals];
+        pane.lastProgressAt = live.lastProgressAt;
+        void writeView().catch(() => undefined);
+      },
+      timeoutMs: options.timeoutMs,
+      portFactory: options.portFactory,
+    });
+    await saveSoloView(path.join(options.runRoot, "nodes", runId), result.view);
+    const preview = await previewSoloChanges({
+      baseRoot,
+      workspace: result.workspace,
+      userRoot: result.workspace,
+    });
+    if (pane) {
+      pane.entries = [...result.view.panes[0]?.entries ?? []];
+      pane.status =
+        result.status === "completed" ? "done" : result.status === "blocked" ? "awaiting_user" : "done";
+      pane.pendingApprovals = [];
+      await writeView();
+    }
+    const nodeResult: GraphTeamNodeResult = {
+      nodeId: node.id,
+      role: node.role,
+      agent: agent.product,
+      status: result.status,
+      ...(result.reason ? { reason: result.reason } : {}),
+      finalText: result.finalText,
+      changed: preview.items.map((item) => item.relativePath),
+      workspace: result.workspace,
+    };
+    results.push(nodeResult);
+    if (!readOnly) {
+      attempts.push({ nodeId: node.id, workspace: result.workspace });
+      fenceEvidence.push(...result.fenceEvidence);
+    }
+    await options.onNode?.(node.id, result.status);
+    // 真机连续拉起 ACP 会话时给插件激活留出时间；假端口不需要等待。
+    if (!options.portFactory) {
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+    }
+    return nodeResult;
+  };
+
+  const failNode = (result: GraphTeamNodeResult | null): GraphTeamResult => ({
+    status: "failed",
+    reason: `${result?.nodeId ?? "node"} failed: ${result?.status ?? "unknown"}${
+      result?.reason ? ` (${result.reason})` : ""
+    }`,
+    nodes: results,
+    preview: null,
+    fenceEvidence,
+    view: {
+      panes,
+      activePaneId: panes[0]?.id ?? "",
+      focus: "transcript",
+      revision: viewRevision,
+    },
+    verification: {
+      command: null,
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      attempts: 0,
+    },
+  });
+
+  const spec = await runNode(
+    "spec",
+    `${options.graph.objective}\n\n${nodes.find((n) => n.id === "spec")?.instruction ?? ""}`,
+    "spec",
+  );
+  if (!spec || spec.status !== "completed") return failNode(spec);
+  const specText = spec.finalText;
+
+  const scopeLine = (nodeId: string): string => {
+    const node = nodes.find((entry) => entry.id === nodeId);
+    const scopes = node?.writeScopes ?? ["."];
+    return scopes.length === 0
+      ? "你只读：任何写入都会被宿主拒绝。"
+      : `你只能写这些路径：${scopes.join("、")}；写其他位置会被宿主拒绝。`;
+  };
+
+  const implementPrompt = (failure?: string) =>
+    [
+      options.graph.objective,
+      scopeLine("implement"),
+      "格式约定：",
+      specText.slice(0, 4000),
+      nodes.find((n) => n.id === "implement")?.instruction ?? "",
+      failure ? `上一轮测试失败，请修正：\n${failure.slice(0, 2000)}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+  let implementation = await runNode("implement", implementPrompt(), "implement");
+  if (!implementation || implementation.status !== "completed") {
+    return failNode(implementation);
+  }
+  const cases = await runNode(
+    "cases",
+    [
+      options.graph.objective,
+      scopeLine("cases"),
+      "不要修改实现文件，也不要创建 package.json；只写测试。",
+      "格式约定：",
+      specText.slice(0, 4000),
+      nodes.find((n) => n.id === "cases")?.instruction ?? "",
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
+    "cases",
+  );
+  if (!cases || cases.status !== "completed") return failNode(cases);
+
+  const verifyRoot = path.join(options.runRoot, "verify");
+  let testCommand: string | null = null;
+  let exitCode: number | null = null;
+  let stdout = "";
+  let stderr = "";
+  let testAttempts = 0;
+  let failureText = "";
+
+  const runHostTests = async (): Promise<boolean> => {
+    testAttempts += 1;
+    await compose(baseRoot, verifyRoot, attempts);
+    // 验收只用测试成员自己提交的测试文件：实现成员的测试不能替它验收。
+    const testFiles = (cases?.changed ?? []).filter((relative) =>
+      /(^|\/)(test|tests)\/.+\.(cjs|mjs|js)$/i.test(relative),
+    );
+    if (testFiles.length === 0) {
+      testCommand = null;
+      exitCode = null;
+      return false;
+    }
+    testCommand = testFiles
+      .map((relative) => `node ${relative.split("/").join(path.sep)}`)
+      .join(" && ");
+    exitCode = 0;
+    stdout = "";
+    stderr = "";
+    for (const relative of testFiles) {
+      const run = spawnSync(process.execPath, [path.join(verifyRoot, relative)], {
+        cwd: verifyRoot,
+        encoding: "utf8",
+        timeout: 120_000,
+        windowsHide: true,
+      });
+      stdout += run.stdout ?? "";
+      stderr += run.stderr ?? "";
+      if ((run.status ?? 1) !== 0) {
+        exitCode = run.status ?? 1;
+        break;
+      }
+    }
+    failureText = `${stdout}\n${stderr}`.trim().slice(0, 4000);
+    return exitCode === 0;
+  };
+
+  let passed = await runHostTests();
+  if (!passed && implementation && testCommand) {
+    // 测试失败退回原实现节点：新尝试重跑，旧许可已逐次消费。
+    implementation = await runNode(
+      "implement",
+      implementPrompt(failureText),
+      "implement-retry",
+    );
+    passed = await runHostTests();
+  }
+
+  const view: ViewState = {
+    panes,
+    activePaneId: panes[0]?.id ?? "",
+    focus: "transcript",
+    revision: panes.length + 1,
+  };
+
+  if (!passed) {
+    return {
+      status: "failed",
+      reason: testCommand
+        ? `tests failed: exit ${exitCode}`
+        : "no test file produced by the cases node",
+      nodes: results,
+      preview: null,
+      fenceEvidence,
+      view,
+      verification: { command: testCommand, exitCode, stdout, stderr, attempts: testAttempts },
+    };
+  }
+
+  // 验证副本相对用户目录的最终差异；批准后才写回。
+  const preview = await previewSoloChanges({
+    baseRoot: options.root,
+    workspace: verifyRoot,
+    userRoot: options.root,
+  });
+  return {
+    status: "completed",
+    nodes: results,
+    preview,
+    fenceEvidence,
+    view,
+    verification: { command: testCommand, exitCode, stdout, stderr, attempts: testAttempts },
+  };
+}
+
+export { previewSoloChanges, applySoloChanges };

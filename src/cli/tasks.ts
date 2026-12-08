@@ -1,0 +1,839 @@
+/** 任务命令（T14）。 */
+
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+import type { RequestRef } from "../core/contracts.js";
+import { LiveBudget, loadLiveProfiles } from "../app/live-budget.js";
+import { runGraphTeam } from "../app/graph-team.js";
+import {
+  runSoloAgent,
+  renderSoloView,
+  saveSoloView,
+  waitForSoloDecision,
+  type SoloPending,
+} from "../app/solo-run.js";
+import {
+  runLiveTeam,
+  runScriptedTeam,
+  type TeamRunDecisions,
+  type TeamRunPending,
+  type TeamRunResult,
+} from "../app/team-run.js";
+import { detectGitCandidates } from "../workspace/git-client.js";
+import { inspectWorkspace } from "../workspace/inspect.js";
+import {
+  applySoloChanges,
+  previewSoloChanges,
+  type SoloPreview,
+} from "../workspace/solo-delivery.js";
+import type { ViewState } from "../ui/transcript.js";
+import {
+  confirm,
+  draftPlan,
+  validateGraph,
+  type Issue,
+  type TaskGraph,
+} from "../planning/graph.js";
+import type { ProjectState, ProjectRunState } from "./settings.js";
+import { saveProjectState } from "./settings.js";
+
+export interface TaskSummary {
+  graphId: string;
+  revision: number;
+  state: string;
+  objective: string;
+  nodeCount: number;
+  issues: Issue[];
+  preview: {
+    mode: string;
+    requiresConfirmation: boolean;
+    clarifications: string[];
+  };
+}
+
+const graphFor = (state: ProjectState, graphId: string): TaskGraph => {
+  const graph = state.graphs[graphId];
+  if (!graph) throw new Error(`unknown graph: ${graphId}`);
+  return graph;
+};
+
+const summaryOf = (graph: TaskGraph): TaskSummary => ({
+  graphId: graph.graphId,
+  revision: graph.revision,
+  state: graph.state,
+  objective: graph.objective,
+  nodeCount: graph.nodes.length,
+  issues: graph.blockers ?? [],
+  preview: {
+    mode: graph.workspace.mode,
+    requiresConfirmation: graph.state !== "confirmed",
+    clarifications: [],
+  },
+});
+
+export async function createTask(
+  state: ProjectState,
+  template: "single-edit" | "literature" | "change-and-verify",
+  goal: string,
+): Promise<TaskSummary> {
+  const facts = await inspectWorkspace(state.root, {
+    gitCandidates: detectGitCandidates(),
+  });
+  const draft = draftPlan(
+    { text: goal, template },
+    facts,
+    {
+      filePolicy: state.settings.filePolicy,
+      delegation: state.settings.delegation,
+    },
+  );
+  state.graphs[draft.graph.graphId] = draft.graph;
+  await saveProjectState(state);
+  return {
+    ...summaryOf(draft.graph),
+    issues: draft.issues,
+    preview: {
+      mode: draft.preview.mode,
+      requiresConfirmation: draft.preview.requiresConfirmation,
+      clarifications: draft.preview.clarifications,
+    },
+  };
+}
+
+export function showTask(state: ProjectState, graphId: string): TaskSummary {
+  return summaryOf(graphFor(state, graphId));
+}
+
+export function validateTask(state: ProjectState, graphId: string): Issue[] {
+  return validateGraph(graphFor(state, graphId));
+}
+
+export async function confirmTask(
+  state: ProjectState,
+  graphId: string,
+): Promise<{ graphId: string; revision: number; hash: string }> {
+  const graph = graphFor(state, graphId);
+  const plan = confirm(graph, graph.revision);
+  await saveProjectState(state);
+  return plan;
+}
+
+export interface RunTaskOptions {
+  onStarted?: (run: ProjectRunState) => void | Promise<void>;
+  onPending?: (pending: SoloPending[]) => void | Promise<void>;
+  baseFrom?: string;
+  seed?: {
+    seedFiles: Array<{ relativePath: string; sourcePath: string }>;
+    prerequisites: string[];
+  };
+}
+
+const pendingToRun = (
+  pending: TeamRunPending,
+): ProjectRunState["pendingRequests"] => [
+  {
+    request: pending.ask.ref,
+    text: pending.ask.question,
+    command: null,
+  },
+  {
+    request: pending.permit.ref,
+    text: "运行一次语法检查",
+    command: pending.permit.command,
+  },
+];
+
+const decisionFile = (dataDir: string, runId: string): string =>
+  path.join(dataDir, "runs", runId, "decisions.json");
+
+const externalRunRoot = (state: ProjectState, runId: string): string => {
+  const root = path.resolve(state.root);
+  const dataRoot = path.resolve(state.dataDir);
+  const relative = path.relative(root, dataRoot);
+  const dataInsideRoot =
+    relative === "" ||
+    (!relative.startsWith("..") && !path.isAbsolute(relative));
+  const base = dataInsideRoot
+    ? path.join(path.dirname(root), ".boss-runs", state.projectId)
+    : path.join(dataRoot, "runs");
+  return path.join(base, runId);
+};
+
+async function waitForDecisions(
+  dataDir: string,
+  runId: string,
+  timeoutMs: number,
+): Promise<TeamRunDecisions> {
+  const file = decisionFile(dataDir, runId);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const value = JSON.parse(await readFile(file, "utf8")) as {
+        permit?: "approve" | "deny";
+        answer?: string;
+      };
+      if (value.permit && typeof value.answer === "string") {
+        return {
+          permit: value.permit,
+          answer: value.answer,
+          source: "cli-user",
+        };
+      }
+    } catch {
+      // 文件尚未创建或尚未写完整；继续等。
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error("user decision timed out");
+}
+
+async function patchDecisionFile(
+  dataDir: string,
+  runId: string,
+  patch: { permit?: "approve" | "deny"; answer?: string },
+): Promise<string> {
+  const file = decisionFile(dataDir, runId);
+  await mkdir(path.dirname(file), { recursive: true });
+  let current: Record<string, unknown> = {};
+  try {
+    current = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+  } catch {
+    // 首次决定。
+  }
+  const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
+  await writeFile(file, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  return file;
+}
+
+type Seed = {
+  seedFiles: Array<{ relativePath: string; sourcePath: string }>;
+  prerequisites: string[];
+};
+
+/** 读取上一轮尚未写回的交付，作为本轮基线。 */
+async function seedFromRun(
+  state: ProjectState,
+  baseRunId: string,
+): Promise<Seed> {
+  const run = state.runs[baseRunId];
+  if (!run?.delivery?.previewPath) {
+    throw new Error(`run ${baseRunId} has no delivery preview`);
+  }
+  const preview = JSON.parse(
+    await readFile(run.delivery.previewPath, "utf8"),
+  ) as SoloPreview;
+  return {
+    seedFiles: preview.items.map((item) => ({
+      relativePath: item.relativePath,
+      sourcePath: path.join(preview.workspace, item.relativePath),
+    })),
+    prerequisites: preview.items.map((item) => item.relativePath),
+  };
+}
+
+export async function runTask(
+  state: ProjectState,
+  graphId: string,
+  options: RunTaskOptions = {},
+): Promise<{
+  runId: string;
+  graphId: string;
+  revision: number;
+  daemonCount: 1;
+  pendingRequests: ProjectRunState["pendingRequests"];
+  status: ProjectRunState["status"];
+  reason?: string;
+  team?: TeamRunResult;
+}> {
+  const graph = graphFor(state, graphId);
+  if (graph.state !== "confirmed") {
+    throw new Error("task graph must be confirmed before run");
+  }
+  const runId = `run_${randomUUID()}`;
+
+  const seed = options.baseFrom
+    ? await seedFromRun(state, options.baseFrom)
+    : { seedFiles: [], prerequisites: [] };
+  // 多节点图 + 已选 Lead：走真实多成员流程（实现/测试各一次尝试）。
+  if (state.agent && state.leadAgent && graph.nodes.length > 1) {
+    return runGraphTask(state, graph, runId, { ...options, seed });
+  }
+  // 用户选定了 Agent：按真实会话跑，不再进入固定的合成待答流程。
+  if (state.agent) {
+    return runSelectedAgent(state, graph, runId, { ...options, seed });
+  }
+
+  if (
+    process.env.BOSS_TEAM_LIVE === "1" ||
+    process.env.BOSS_TEAM_FAKE === "1"
+  ) {
+    const fake = process.env.BOSS_TEAM_FAKE === "1";
+    const profiles = fake ? [] : loadLiveProfiles();
+    const budget = fake ? null : new LiveBudget(profiles);
+    const run: ProjectRunState = {
+      runId,
+      graphId,
+      revision: graph.revision,
+      status: "running",
+      pendingRequests: [],
+      createdAt: new Date().toISOString(),
+    };
+    state.runs[runId] = run;
+    await saveProjectState(state);
+    await options.onStarted?.(run);
+    await mkdir(path.join(state.dataDir, "runs", runId), { recursive: true });
+    const onPending = async (pending: TeamRunPending) => {
+      run.pendingRequests = pendingToRun(pending);
+      run.status = "awaiting_user";
+      await saveProjectState(state);
+    };
+    const decide = () => waitForDecisions(state.dataDir, runId, 180_000);
+    let result: TeamRunResult;
+    try {
+      result = fake
+        ? await runScriptedTeam({ onPending, decide })
+        : await (async () => {
+            const runRoot = externalRunRoot(state, runId);
+            return runLiveTeam({
+              profiles,
+              budget: budget as LiveBudget,
+              cwd: path.join(runRoot, "base"),
+              sourceRoot: state.root,
+              excludeRoots: [state.dataDir, runRoot],
+              baseRoot: path.join(runRoot, "base"),
+              attemptRoot: path.join(runRoot, "attempts"),
+              onPending,
+              decide,
+            });
+          })();
+    } catch (error) {
+      run.status = "failed";
+      run.reason = error instanceof Error ? error.message : String(error);
+      await saveProjectState(state);
+      throw error;
+    }
+    if (result.blocked) {
+      run.status = "blocked";
+      run.reason = result.blocked;
+      (run as ProjectRunState & { team?: TeamRunResult }).team = result;
+      await saveProjectState(state);
+      return {
+        runId,
+        graphId,
+        revision: graph.revision,
+        daemonCount: 1,
+        pendingRequests: run.pendingRequests,
+        status: run.status,
+        reason: run.reason,
+        team: result,
+      };
+    }
+    run.pendingRequests = [];
+    run.status = "completed";
+    delete run.reason;
+    (run as ProjectRunState & { team?: TeamRunResult }).team = result;
+    await saveProjectState(state);
+    return {
+      runId,
+      graphId,
+      revision: graph.revision,
+      daemonCount: 1,
+      pendingRequests: run.pendingRequests,
+      status: run.status,
+      team: result,
+    };
+  }
+
+  // 未选择 Agent：不得伪装成真实会话，也不得凭空编一个问题让用户回答。
+  // 这里给出可执行的下一步，并标为合成会话，等用户选定 Agent 后再跑。
+  const attemptId = `att_${randomUUID()}`;
+  const sessionId = `sess_${randomUUID()}`;
+  const node = graph.nodes[0];
+  const request: RequestRef = {
+    projectId: state.projectId,
+    runId,
+    revision: graph.revision,
+    nodeId: node?.id ?? "edit",
+    attemptId,
+    sessionId,
+    kind: "ask",
+    connectionEpoch: 1,
+    nativeId: "7",
+  };
+  const run: ProjectRunState = {
+    runId,
+    graphId: graph.graphId,
+    revision: graph.revision,
+    // 合成会话：尚未选定 Agent 时只给出下一步，不冒充真实成员提问。
+    status: "awaiting_user",
+    reason:
+      "尚未选择 Agent：先运行 `boss agent list`，再用 `boss agent select <candidate-id>` 选定本机入口",
+    pendingRequests: [
+      {
+        request,
+        text: "尚未选择 Agent：先运行 `boss agent list`，再用 `boss agent select <candidate-id>` 选定本机入口",
+        command: null,
+      },
+    ],
+    createdAt: new Date().toISOString(),
+    mode: "synthetic",
+  };
+  state.runs[runId] = run;
+  await saveProjectState(state);
+  await options.onStarted?.(run);
+  return {
+    runId,
+    graphId: graph.graphId,
+    revision: graph.revision,
+    daemonCount: 1,
+    pendingRequests: run.pendingRequests,
+    status: run.status,
+    ...(run.reason ? { reason: run.reason } : {}),
+  };
+}
+
+/**
+ * 交付一次真实会话的差异。批准前只读预览；批准时逐项核对用户原文件，
+ * 运行期间被改过的文件报冲突、不覆盖。
+ */
+export async function deliverRun(
+  state: ProjectState,
+  runId: string,
+  options: { decision: "approve" | "deny"; selectedPaths?: string[] },
+): Promise<{
+  runId: string;
+  decision: string;
+  delivery: ProjectRunState["delivery"];
+  operations: Array<{ path: string; status: string }>;
+}> {
+  const run = state.runs[runId];
+  if (!run) throw new Error(`unknown run: ${runId}`);
+  if (!run.delivery) throw new Error(`run ${runId} has no delivery`);
+  // 会话没跑完（失败/阻塞/仍在等）时不接受交付，避免把半成品写进用户目录。
+  // 交付本身被前置条件挡下时允许再试。
+  if (run.status !== "completed") {
+    throw new Error(
+      `run ${runId} cannot be delivered while status is ${run.status}`,
+    );
+  }
+  const preview = JSON.parse(
+    await readFile(run.delivery.previewPath, "utf8"),
+  ) as SoloPreview;
+
+  if (options.decision === "deny") {
+    run.delivery = {
+      ...run.delivery,
+      status: "denied",
+      pending: 0,
+      detail: "用户拒绝交付",
+    };
+    await saveProjectState(state);
+    return { runId, decision: "deny", delivery: run.delivery, operations: [] };
+  }
+
+  const approvedPaths =
+    options.selectedPaths && options.selectedPaths.length > 0
+      ? options.selectedPaths
+      : preview.items
+          .filter((item) => item.status === "ready")
+          .map((item) => item.relativePath);
+
+  // 依赖尚未写回的前置交付时，单独选后续产物必须先把前置一起选中（或已写回）。
+  const prerequisites = run.prerequisites ?? [];
+  const hashOf = (file: string) =>
+    readFile(file)
+      .then((data) => createHash("sha256").update(data).digest("hex"))
+      .catch(() => null);
+  if (options.selectedPaths && prerequisites.length > 0) {
+    const missing: string[] = [];
+    for (const relative of prerequisites) {
+      if (approvedPaths.includes(relative)) continue;
+      const item = preview.items.find((entry) => entry.relativePath === relative);
+      if (!item) continue;
+      const current = await hashOf(item.targetPath);
+      if (current !== item.afterSha256) missing.push(relative);
+    }
+    if (missing.length > 0) {
+      run.delivery = {
+        ...run.delivery,
+        status: "blocked",
+        detail: `predecessor changes are not applied yet: ${missing.join(", ")}`,
+      };
+      await saveProjectState(state);
+      return {
+        runId,
+        decision: "approve",
+        delivery: run.delivery,
+        operations: [],
+      };
+    }
+  }
+  const result = await applySoloChanges(
+    preview,
+    { approvedPaths },
+    {
+      runId,
+      journalDir: path.join(state.dataDir, "journal"),
+      fenceEvidence: run.fenceEvidence ?? [],
+    },
+  );
+  run.delivery = {
+    ...run.delivery,
+    status:
+      result.status === "applied"
+        ? "applied"
+        : result.status === "conflict"
+          ? "conflict"
+          : "blocked",
+    // 已应用的差异不再是“待批准”。
+    pending: result.status === "applied" ? 0 : run.delivery.pending,
+    applied: result.operations.filter((op) => op.status === "applied").length,
+    detail:
+      result.status === "applied"
+        ? "已按批准写回"
+        : (result.detail ?? run.delivery.detail),
+  };
+  await saveProjectState(state);
+  return {
+    runId,
+    decision: "approve",
+    delivery: run.delivery,
+    operations: result.operations.map((op) => ({
+      path: op.path,
+      status: op.status,
+    })),
+  };
+}
+
+/**
+ * 多节点真实运行：Lead 只读分析，成员各建尝试副本，宿主组合并跑测试。
+ * 测试失败时退回实现节点重跑一次；交付仍等用户批准。
+ */
+async function runGraphTask(
+  state: ProjectState,
+  graph: TaskGraph,
+  runId: string,
+  options: RunTaskOptions & { seed?: Seed },
+): Promise<{
+  runId: string;
+  graphId: string;
+  revision: number;
+  daemonCount: 1;
+  pendingRequests: ProjectRunState["pendingRequests"];
+  status: ProjectRunState["status"];
+  reason?: string;
+}> {
+  const lead = state.leadAgent!;
+  const member = state.agent!;
+  const runRoot = externalRunRoot(state, runId);
+  const decideFile = decisionFile(state.dataDir, runId);
+  await rm(decideFile, { force: true });
+  await mkdir(runRoot, { recursive: true });
+
+  const run: ProjectRunState = {
+    runId,
+    graphId: graph.graphId,
+    revision: graph.revision,
+    status: "running",
+    pendingRequests: [],
+    createdAt: new Date().toISOString(),
+    mode: "live",
+    // 运行中也能 watch：graph-team 会把窗格实时写进这个文件。
+    viewPath: path.join(runRoot, "view.json"),
+    ...(options.baseFrom ? { baseFrom: options.baseFrom } : {}),
+    ...(options.seed?.prerequisites.length ? { prerequisites: options.seed.prerequisites } : {}),
+  };
+  state.runs[runId] = run;
+  await saveProjectState(state);
+  await options.onStarted?.(run);
+
+  const result = await runGraphTeam({
+    root: state.root,
+    runRoot,
+    graph,
+    lead,
+    member,
+    decideFile,
+    timeoutMs: 240_000,
+    seedFiles: options.seed?.seedFiles,
+    onPending: async (pending) => {
+      run.pendingRequests = pending.map((item) => ({
+        request: item.request,
+        text: item.text,
+        command: item.command,
+      }));
+      // 决定后队列会变空：此时不该继续显示“等待用户”。
+      run.status = pending.length > 0 ? "awaiting_user" : "running";
+      await saveProjectState(state);
+      await options.onPending?.(pending);
+    },
+    onNode: async (_nodeId, status) => {
+      if (status.startsWith("running")) {
+        run.status = "running";
+        run.pendingRequests = [];
+        await saveProjectState(state);
+      }
+    },
+  });
+
+  run.status =
+    result.status === "completed"
+      ? "completed"
+      : result.status === "blocked"
+        ? "blocked"
+        : "failed";
+  if (result.reason) run.reason = result.reason;
+  else delete run.reason;
+  run.pendingRequests = [];
+  run.fenceEvidence = result.fenceEvidence;
+  run.verification = result.verification;
+  await saveSoloView(runRoot, result.view);
+  run.viewPath = path.join(runRoot, "view.json");
+
+  if (result.preview) {
+    const previewFile = path.join(runRoot, "preview.json");
+    await writeFile(
+      previewFile,
+      `${JSON.stringify(result.preview, null, 2)}\n`,
+      "utf8",
+    );
+    const ready = result.preview.items.filter(
+      (item) => item.status === "ready",
+    ).length;
+    run.delivery = {
+      previewPath: previewFile,
+      pending: ready,
+      deletions: result.preview.deletions.length,
+      status: ready > 0 || result.preview.deletions.length > 0 ? "pending" : "applied",
+      ...(ready > 0 || result.preview.deletions.length > 0
+        ? { detail: "等待用户批准后写回" }
+        : { applied: 0, detail: "没有需要交付的差异" }),
+    };
+  } else {
+    run.delivery = {
+      previewPath: "",
+      pending: 0,
+      deletions: 0,
+      status: "blocked",
+      detail: result.reason ?? "no deliverable",
+    };
+  }
+  await saveProjectState(state);
+
+  return {
+    runId,
+    graphId: graph.graphId,
+    revision: graph.revision,
+    daemonCount: 1,
+    pendingRequests: run.pendingRequests,
+    status: run.status,
+    ...(run.reason ? { reason: run.reason } : {}),
+  };
+}
+
+/**
+ * 用用户选定的 Agent 跑一次真实会话。
+ *
+ * 每次运行把同屏视图写入运行目录，`run watch` 可以重新打开；
+ * 权限请求落到待答列表，`run decide` 写决定文件，本进程轮询后回传。
+ */
+async function runSelectedAgent(
+  state: ProjectState,
+  graph: TaskGraph,
+  runId: string,
+  options: RunTaskOptions & { seed?: Seed },
+): Promise<{
+  runId: string;
+  graphId: string;
+  revision: number;
+  daemonCount: 1;
+  pendingRequests: ProjectRunState["pendingRequests"];
+  status: ProjectRunState["status"];
+  reason?: string;
+}> {
+  const agent = state.agent!;
+  const node = graph.nodes[0];
+  if (!node) throw new Error("task graph has no node to run");
+  const runRoot = externalRunRoot(state, runId);
+  const decideFile = decisionFile(state.dataDir, runId);
+  await rm(decideFile, { force: true });
+  await mkdir(runRoot, { recursive: true });
+
+  const run: ProjectRunState = {
+    runId,
+    graphId: graph.graphId,
+    revision: graph.revision,
+    status: "running",
+    pendingRequests: [],
+    createdAt: new Date().toISOString(),
+    mode: "live",
+    // 运行中也能 watch：每次事件都重写这个文件。
+    viewPath: path.join(runRoot, "view.json"),
+    ...(options.baseFrom ? { baseFrom: options.baseFrom } : {}),
+    ...(options.seed?.prerequisites.length ? { prerequisites: options.seed.prerequisites } : {}),
+  };
+  state.runs[runId] = run;
+  await saveProjectState(state);
+  await options.onStarted?.(run);
+
+  const result = await runSoloAgent({
+    root: state.root,
+    runRoot,
+    seedFiles: options.seed?.seedFiles,
+    agent,
+    goal: graph.objective || node.title,
+    instruction: node.instruction,
+    nodeId: node.id,
+    role: node.role,
+    decide: () => waitForSoloDecision(decideFile, 180_000),
+    onView: (view) => {
+      saveSoloView(runRoot, view).catch(() => {});
+    },
+    onPending: async (pending) => {
+      run.pendingRequests = pending.map((item) => ({
+        request: item.request,
+        text: item.text,
+        command: item.command,
+      }));
+      // 决定后队列会变空：此时不该继续显示“等待用户”。
+      run.status = pending.length > 0 ? "awaiting_user" : "running";
+      await saveProjectState(state);
+      await options.onPending?.(pending);
+    },
+  });
+
+  await saveSoloView(runRoot, result.view);
+  run.status =
+    result.status === "completed"
+      ? "completed"
+      : result.status === "blocked"
+        ? "blocked"
+        : "failed";
+  if (result.reason) run.reason = result.reason;
+  else delete run.reason;
+  // 会话已结束：待答列表只记录仍在等的请求；已决定的不会留下。
+  run.pendingRequests = [];
+  run.viewPath = path.join(runRoot, "view.json");
+
+  // 只做预览：把差异列出来等用户批准，绝不自动写回用户目录。
+  // 基线一律相对用户目录：带上尚未写回的前置交付，才能让用户一次选全。
+  const preview = await previewSoloChanges({
+    baseRoot: state.root,
+    workspace: result.workspace,
+    userRoot: state.root,
+  });
+  const previewFile = path.join(runRoot, "preview.json");
+  await writeFile(previewFile, `${JSON.stringify(preview, null, 2)}\n`, "utf8");
+  const ready = preview.items.filter((item) => item.status === "ready").length;
+  const completable = result.status === "completed";
+  run.delivery = {
+    previewPath: previewFile,
+    pending: completable ? ready : 0,
+    deletions: preview.deletions.length,
+    status: !completable
+      ? "blocked"
+      : ready > 0 || preview.deletions.length > 0
+        ? "pending"
+        : "applied",
+    ...(!completable
+      ? { detail: "会话未完成，产物不可交付" }
+      : ready > 0 || preview.deletions.length > 0
+        ? { detail: "等待用户批准后写回" }
+        : { applied: 0, detail: "没有需要交付的差异" }),
+  };
+  run.fenceEvidence = result.fenceEvidence;
+  await saveProjectState(state);
+
+  return {
+    runId,
+    graphId: graph.graphId,
+    revision: graph.revision,
+    daemonCount: 1,
+    pendingRequests: run.pendingRequests,
+    status: run.status,
+    ...(run.reason ? { reason: run.reason } : {}),
+  };
+}
+
+export async function decideRun(
+  state: ProjectState,
+  runId: string,
+  decision: "approve" | "deny",
+): Promise<{ ok: true; runId: string; decision: string; file: string }> {
+  const run = state.runs[runId];
+  if (!run) throw new Error(`unknown run: ${runId}`);
+  // 单会话运行逐次消费许可：队列里追加一条，第二次请求必须再决定。
+  if (run.mode === "live") {
+    const { appendSoloDecision } = await import("../app/solo-run.js");
+    const file = await appendSoloDecision(
+      decisionFile(state.dataDir, runId),
+      decision,
+    );
+    return { ok: true, runId, decision, file };
+  }
+  const file = await patchDecisionFile(state.dataDir, runId, {
+    permit: decision,
+  });
+  return { ok: true, runId, decision, file };
+}
+
+export async function answerRun(
+  state: ProjectState,
+  runId: string,
+  text: string,
+): Promise<{ ok: true; runId: string; answer: string; file: string }> {
+  if (!state.runs[runId]) throw new Error(`unknown run: ${runId}`);
+  const file = await patchDecisionFile(state.dataDir, runId, { answer: text });
+  return { ok: true, runId, answer: text, file };
+}
+
+export async function watchRun(
+  state: ProjectState,
+  runId: string,
+): Promise<{
+  runId: string;
+  graphId: string;
+  revision: number;
+  daemonCount: 1;
+  daemonInstanceId: string;
+  pendingRequests: ProjectRunState["pendingRequests"];
+  status: ProjectRunState["status"];
+  reason?: string;
+  mode?: "live" | "synthetic";
+  /** 重开时的同屏内容（若该运行有真实会话）。 */
+  view?: { lines: string[]; panes: number };
+  /** 交付状态；`run deliver` 用同一份。 */
+  delivery?: ProjectRunState["delivery"];
+  /** 多节点运行的宿主验收记录。 */
+  verification?: ProjectRunState["verification"];
+  team?: TeamRunResult;
+}> {
+  const run = state.runs[runId];
+  if (!run) throw new Error(`unknown run: ${runId}`);
+  let view: { lines: string[]; panes: number } | undefined;
+  if (run.viewPath) {
+    try {
+      const parsed = JSON.parse(await readFile(run.viewPath, "utf8")) as ViewState;
+      view = { lines: renderSoloView(parsed), panes: parsed.panes.length };
+    } catch {
+      view = undefined;
+    }
+  }
+  return {
+    runId: run.runId,
+    graphId: run.graphId,
+    revision: run.revision,
+    daemonCount: 1,
+    daemonInstanceId: state.daemon.instanceId,
+    pendingRequests: run.pendingRequests,
+    status: run.status,
+    ...(run.reason ? { reason: run.reason } : {}),
+    ...(run.mode ? { mode: run.mode } : {}),
+    ...(run.delivery ? { delivery: run.delivery } : {}),
+    ...(run.verification ? { verification: run.verification } : {}),
+    ...(view ? { view } : {}),
+    team: (run as ProjectRunState & { team?: TeamRunResult }).team,
+  };
+}

@@ -1,0 +1,143 @@
+#!/usr/bin/env node
+/**
+ * T26 机械自检（随包附带，不能替代附录 A 的真实场景证据）。
+ *
+ * 检查：清单哈希、包内 Node/MinGit、任务模板、Agent 发现、应用数据位置。
+ * 用法（在包根）：
+ *   node t26-selfcheck.mjs [--zip <zip>] [--project <empty dir>]
+ */
+
+import { createHash } from "node:crypto";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+const argv = process.argv.slice(2);
+const option = (name, fallback) => {
+  const index = argv.indexOf(name);
+  return index >= 0 && index + 1 < argv.length ? argv[index + 1] : fallback;
+};
+
+const packageRoot = path.dirname(path.resolve(process.argv[1]));
+const zipPath = path.resolve(option("--zip", path.join(packageRoot, "..", "boss-0.1.0-internal.zip")));
+const project =
+  option("--project") ??
+  (await mkdtemp(path.join(os.tmpdir(), "boss-t26-probe-")));
+await mkdir(project, { recursive: true });
+
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+const checks = [];
+const add = (name, pass, detail) => checks.push({ name, pass, detail });
+
+// 1. 清单与文件哈希（只检查包内文件，清单本身除外）。
+const manifestPath = path.join(packageRoot, "manifest.json");
+if (existsSync(manifestPath)) {
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  let mismatched = [];
+  for (const entry of manifest.files) {
+    const file = path.join(packageRoot, entry.path);
+    try {
+      const data = await readFile(file);
+      if (data.length !== entry.bytes || sha256(data) !== entry.sha256) {
+        mismatched.push(entry.path);
+      }
+    } catch {
+      mismatched.push(entry.path);
+    }
+  }
+  add("manifest_hashes", mismatched.length === 0, {
+    files: manifest.files.length,
+    mismatched,
+    signed: manifest.signed,
+  });
+} else {
+  add("manifest_hashes", false, "manifest.json missing");
+}
+
+// 2. 包内 Node 与 MinGit。
+const nodeExe = path.join(packageRoot, "node", "node.exe");
+add(
+  "private_node",
+  existsSync(nodeExe) &&
+    execFileSync(nodeExe, ["--version"], { encoding: "utf8" }).trim() ===
+      process.version,
+  { path: nodeExe, version: process.version },
+);
+const gitExe = path.join(packageRoot, "mingit", "cmd", "git.exe");
+add(
+  "bundled_git",
+  existsSync(gitExe) &&
+    execFileSync(gitExe, ["--version"], { encoding: "utf8" }).includes("git version"),
+  { path: gitExe },
+);
+
+// 3. 模板与 Agent 发现（真实入口）。
+const boss = path.join(packageRoot, "boss.cmd");
+const runBoss = (args) =>
+  spawnSync("cmd", ["/d", "/s", "/c", boss, ...args], {
+    cwd: project,
+    encoding: "utf8",
+    timeout: 180_000,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      BOSS_DATA_DIR: "",
+      LOCALAPPDATA: path.join(project, "..", `selfcheck-appdata-${process.pid}`),
+    },
+  });
+const created = runBoss([
+  "task",
+  "create",
+  "--template",
+  "single-edit",
+  "--goal",
+  "自检",
+  "--json",
+]);
+let graphOk = false;
+try {
+  graphOk = JSON.parse(created.stdout.trim()).ok === true;
+} catch {
+  graphOk = false;
+}
+add("task_templates", graphOk, {
+  exitCode: created.status,
+  stderr: created.stderr.slice(0, 400),
+});
+
+const listed = runBoss(["agent", "list", "--json"]);
+let launchable = 0;
+try {
+  const parsed = JSON.parse(listed.stdout.trim());
+  launchable = parsed.agents.filter((agent) => agent.launchable).length;
+} catch {
+  launchable = 0;
+}
+add("agent_discovery", listed.status === 0 && launchable > 0, {
+  launchable,
+  exitCode: listed.status,
+});
+
+// 4. 应用数据不落在项目里。
+const projectEntries = await readdir(project);
+add("project_dir_clean", !projectEntries.includes(".boss"), {
+  entries: projectEntries,
+});
+
+const report = {
+  generatedAt: new Date().toISOString(),
+  packageRoot,
+  zipPath,
+  zipSha256: existsSync(zipPath) ? sha256(await readFile(zipPath)) : null,
+  node: process.version,
+  platform: `${process.platform}-${process.arch}`,
+  checks,
+  passed: checks.every((check) => check.pass),
+  note: "机械自检不是附录 A 的真实场景证据；发布判定仍以 release audit 的 live 证据为准。",
+};
+const out = path.join(packageRoot, "selfcheck-report.json");
+await writeFile(out, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+console.log(JSON.stringify({ passed: report.passed, out, checks }, null, 2));
+process.exit(report.passed ? 0 : 1);

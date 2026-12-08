@@ -1,0 +1,3 @@
+{"direction":"server","method":"item/agentMessage/delta","params":{"threadId":"thr_A","turnId":"turn_A","itemId":"item_A","delta":"第一段"}}
+{"direction":"server","method":"item/commandExecution/requestApproval","id":7,"params":{"threadId":"thr_A","turnId":"turn_A","itemId":"item_A","command":"node --check test/csv.test.cjs","cwd":"C:/work","availableDecisions":["accept","decline"]}}
+{"direction":"server","method":"turn/completed","params":{"threadId":"thr_A","turn":{"id":"turn_A","status":"completed"}}}

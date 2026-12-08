@@ -1,0 +1,32 @@
+{
+  "note": "T26 独立 Windows 环境验收清单模板。build.zipSha256 必须与 T25 实际分发 ZIP 一致；每项 evidence 只接受 live 且非 testOnly 且哈希一致的记录。",
+  "build": {
+    "zipSha256": "",
+    "version": "0.1.0",
+    "signed": false
+  },
+  "environment": {
+    "windowsVersion": "",
+    "hasSystemGit": null,
+    "userProfile": "",
+    "note": "标准用户、干净档案；两个快照分别为有/无系统 Git"
+  },
+  "rows": [
+    { "id": 1, "title": "首次启动与小任务", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 2, "title": "按需分屏", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 3, "title": "请求经 Lead 往返", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 4, "title": "交付可核对", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 5, "title": "执行中修正", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 6, "title": "验收后续办", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 7, "title": "中断、取消与恢复", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 8, "title": "Lead 选取与交接", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 9, "title": "新电脑首次配置", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 10, "title": "Lead 坚持独做", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 11, "title": "随包 Git 与工作区", "required": true, "status": "blocked", "evidence": [], "note": "无系统 Git 快照实跑" },
+    { "id": 12, "title": "管理指定成员", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 13, "title": "从愿望到可验收任务", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 14, "title": "两套 Git 共存", "required": true, "status": "blocked", "evidence": [], "note": "有系统 Git 快照实跑" },
+    { "id": 15, "title": "普通文件夹按任务选择", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
+    { "id": 16, "title": "成员提交与用户分支", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" }
+  ]
+}

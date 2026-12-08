@@ -1,0 +1,235 @@
+/** 首次运行向导（双击入口）。 */
+import { mkdir } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline/promises";
+import { agentLabel, discoverAgents, selectAgent, summarize, } from "./agents.js";
+import { discoverModels } from "./model-catalog.js";
+import { loadProjectState, rememberWorkspace } from "./settings.js";
+import { confirmTask, createTask, decideRun, deliverRun, runTask, watchRun, } from "./tasks.js";
+const ask = async (rl, question, fallback = "") => {
+    const answer = (await rl.question(question)).trim();
+    return answer || fallback;
+};
+const printAgents = (agents) => {
+    agents.forEach((entry, index) => {
+        const mark = entry.launchable ? "✓" : "·";
+        const summary = summarize(entry.candidate);
+        console.log(`  ${index + 1}. ${mark} ${summary.product}` +
+            `${summary.version ? ` ${summary.version}` : ""}` +
+            ` — ${summary.entry ?? "(无入口)"} [${entry.candidate.id}]` +
+            `${summary.reason ? `（${summary.reason}）` : ""}`);
+    });
+};
+/** 从模型目录中选模型；返回 null 表示用工具默认。 */
+const chooseModel = async (product, executable, prompt) => {
+    if (!executable)
+        return null;
+    const catalog = await discoverModels({ product, executable });
+    if (catalog.length === 0) {
+        console.log("");
+        console.log("该 Agent 未提供可枚举的模型列表。");
+        const manual = await prompt("输入完整模型 ID（直接回车使用工具默认）：", "");
+        return manual || null;
+    }
+    console.log("");
+    console.log(`${product} 可用模型（来自工具自身配置）：`);
+    for (;;) {
+        catalog.forEach((provider, index) => {
+            console.log(`  ${index + 1}. ${provider.name} (${provider.id}) — ${provider.models.length} 个模型`);
+        });
+        const providerPick = await prompt(`选择供应商 [1-${catalog.length}]（0 使用工具默认，m 手动输入）：`, "1");
+        if (providerPick === "0")
+            return null;
+        if (providerPick.toLowerCase() === "m") {
+            const manual = await prompt("输入完整模型 ID（可带 #强度）：", "");
+            return manual || null;
+        }
+        const providerIndex = Math.min(Math.max(Number(providerPick) || 1, 1), catalog.length) - 1;
+        const provider = catalog[providerIndex];
+        console.log("");
+        console.log(`${provider.name} 的模型：`);
+        provider.models.forEach((model, index) => {
+            const strength = model.variants.length > 0
+                ? `  强度：${model.variants.join("/")}`
+                : model.reasoning.length > 0
+                    ? `  强度：${model.reasoning.join("/")}`
+                    : "";
+            console.log(`  ${index + 1}. ${model.name}  [${model.id}]${strength}`);
+        });
+        const modelPick = await prompt(`选择模型 [1-${provider.models.length}]（0 返回供应商，m 手动输入）：`, "1");
+        if (modelPick === "0")
+            continue;
+        if (modelPick.toLowerCase() === "m") {
+            const manual = await prompt("输入完整模型 ID（可带 #强度）：", "");
+            return manual || null;
+        }
+        const modelIndex = Math.min(Math.max(Number(modelPick) || 1, 1), provider.models.length) - 1;
+        const model = provider.models[modelIndex];
+        const variants = model.variants.length > 0 ? model.variants : model.reasoning;
+        if (variants.length === 0)
+            return model.id;
+        console.log("");
+        variants.forEach((variant, index) => {
+            console.log(`  ${index + 1}. ${variant}`);
+        });
+        const defaultVariant = variants.includes("high") ? "high" : variants[0];
+        const variantPick = await prompt(`选择思考强度 [1-${variants.length}]（默认 ${defaultVariant}）：`, defaultVariant);
+        const variant = variants.includes(variantPick)
+            ? variantPick
+            : variants[Math.min(Math.max(Number(variantPick) || 1, 1), variants.length) - 1];
+        return `${model.id}#${variant}`;
+    }
+};
+/** 从一句目标创建、确认、运行并交付；向导和主界面共用。 */
+export async function runGoalWizard(state, goal, prompt, autoApprove = false, template = "single-edit") {
+    console.log("");
+    console.log("创建任务…");
+    const task = await createTask(state, template, goal);
+    await confirmTask(state, task.graphId);
+    console.log(`任务 ${task.graphId} 已确认，开始运行…`);
+    let activeRunId = "";
+    const run = await runTask(state, task.graphId, {
+        onStarted: (started) => {
+            activeRunId = started.runId;
+            console.log(`运行 ${started.runId} 已启动`);
+        },
+        onPending: async (pending) => {
+            const item = pending[pending.length - 1];
+            if (!item)
+                return;
+            console.log("");
+            console.log(`成员请求：${item.text}`);
+            if (item.command)
+                console.log(`  命令：${item.command}`);
+            const approved = autoApprove ||
+                /^y(es)?$/i.test(await prompt("批准这次操作？[y/N]：", "n"));
+            if (activeRunId) {
+                await decideRun(state, activeRunId, approved ? "approve" : "deny");
+            }
+        },
+    });
+    console.log("");
+    console.log(`运行结束：${run.status}${run.reason ? `（${run.reason}）` : ""}`);
+    const viewed = await watchRun(state, run.runId);
+    if (viewed.view) {
+        console.log("");
+        console.log(viewed.view.lines.join(String.fromCharCode(10)));
+    }
+    if (viewed.delivery && viewed.delivery.status === "pending") {
+        const result = await deliverRun(state, run.runId, {
+            decision: autoApprove ||
+                /^y(es)?$/i.test(await prompt("把改动写回工作目录？[y/N]：", "n"))
+                ? "approve"
+                : "deny",
+        });
+        console.log(`交付：${result.delivery?.status ?? "unknown"}`);
+    }
+}
+export async function runSetup(options = {}) {
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    try {
+        console.log("");
+        console.log("==============================================");
+        console.log("  B-O-S-S 首次运行向导");
+        console.log("==============================================");
+        console.log("");
+        const prompt = async (question, fallback) => options.yes ? fallback : ask(rl, question, fallback);
+        console.log("正在扫描本机 Agent…");
+        const candidates = await discoverAgents();
+        const entries = candidates
+            .filter((candidate) => candidate.kind !== "unknown")
+            .map((candidate) => ({ candidate, launchable: summarize(candidate).launchable }));
+        const launchable = entries.filter((entry) => entry.launchable);
+        if (launchable.length === 0) {
+            console.log("没有找到可启动的 Agent。请先安装并登录 OpenCode 或 DeepSeek Harness，再运行本向导。");
+            if (!options.yes)
+                await ask(rl, "按回车退出…");
+            return;
+        }
+        printAgents(launchable);
+        console.log("");
+        const pick = Number(await prompt(`选择成员 Agent [1-${launchable.length}]（默认 1）：`, "1"));
+        const byId = options.agentId
+            ? launchable.find((entry) => entry.candidate.id === options.agentId)
+            : undefined;
+        const member = byId ?? launchable[Math.min(Math.max(pick, 1), launchable.length) - 1];
+        if (!member)
+            return;
+        const memberSummary = summarize(member.candidate);
+        console.log("");
+        console.log("已选成员：");
+        console.log(`  产品：${memberSummary.product}${memberSummary.version ? ` ${memberSummary.version}` : ""}`);
+        console.log(`  入口：${memberSummary.entry ?? "(无入口)"}`);
+        console.log(`  候选：${member.candidate.id}`);
+        const model = options.model ??
+            (await chooseModel(member.candidate.product, memberSummary.entry ?? "", prompt));
+        const workspace = options.workspace
+            ? options.workspace
+            : await prompt(`工作目录（默认 ${path.join(os.homedir(), "Documents", "B-O-S-S Workspace")}）：`, path.join(os.homedir(), "Documents", "B-O-S-S Workspace"));
+        await mkdir(workspace, { recursive: true });
+        const state = await loadProjectState(workspace);
+        await rememberWorkspace(workspace);
+        const chosenMember = await selectAgent(state, member.candidate.id, {
+            candidates,
+            model: model || null,
+        });
+        console.log(`成员：${agentLabel(chosenMember)}`);
+        const leads = launchable.filter((entry) => /dsh|deepseek/i.test(entry.candidate.product));
+        let leadNote = "未选择只读 Lead（单人体任务不需要）";
+        if (options.leadId) {
+            const leadEntry = launchable.find((entry) => entry.candidate.id === options.leadId);
+            if (leadEntry) {
+                await selectAgent(state, leadEntry.candidate.id, { candidates, role: "lead" });
+                leadNote = `Lead：${agentLabel(state.leadAgent ?? null)}`;
+            }
+        }
+        else if (leads.length > 0 && !options.yes) {
+            leads.forEach((entry, index) => {
+                const summary = summarize(entry.candidate);
+                console.log(`  L${index + 1}. ${summary.product}` +
+                    `${summary.version ? ` ${summary.version}` : ""}` +
+                    ` — ${summary.entry ?? "(无入口)"} [${entry.candidate.id}]`);
+            });
+            const leadPick = await ask(rl, "选择只读 Lead（输 0 跳过，默认 1）：", "1");
+            if (leadPick !== "0") {
+                const index = Math.min(Math.max(Number(leadPick) || 1, 1), leads.length) - 1;
+                const lead = leads[index];
+                if (lead) {
+                    await selectAgent(state, lead.candidate.id, {
+                        candidates,
+                        role: "lead",
+                    });
+                    leadNote = `Lead：${agentLabel(state.leadAgent ?? null)}`;
+                }
+            }
+        }
+        console.log(leadNote);
+        const goal = options.goal
+            ? options.goal
+            : await prompt("第一个任务要做什么？（默认：在 hello.txt 写入 Hello）", "在 hello.txt 写入 Hello，并给出可审阅的差异");
+        await runGoalWizard(state, goal, prompt, options.autoApprove === true);
+        console.log("");
+        console.log("完成。以后可以双击桌面「B-O-S-S」快捷方式打开主界面。");
+        console.log(`工作目录：${workspace}`);
+        if (!options.yes)
+            await ask(rl, "按回车退出…");
+    }
+    catch (error) {
+        // 双击入口没有父终端可保留输出：出错时先打印原因并停住，避免窗口一闪而过。
+        console.error("");
+        console.error(`启动失败：${error instanceof Error ? error.message : String(error)}`);
+        if (!options.yes) {
+            try {
+                await ask(rl, "按回车退出…");
+            }
+            catch {
+                // stdin 已关闭（自动化/管道）：直接退出。
+            }
+        }
+    }
+    finally {
+        rl.close();
+    }
+}
+//# sourceMappingURL=setup.js.map

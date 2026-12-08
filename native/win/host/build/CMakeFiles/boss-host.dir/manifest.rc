@@ -1,0 +1,2 @@
+#pragma code_page(65001)
+1 /* CREATEPROCESS_MANIFEST_RESOURCE_ID */ 24 /* RT_MANIFEST */ "D:/DSH WorkSpace/B-O-S-S/native/win/host/build/CMakeFiles/boss-host.dir/embed.manifest"
