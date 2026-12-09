@@ -5,8 +5,9 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
+
+import { testTmpRoot } from "./tmp-root.mjs";
 
 const resultLine = (name, expected, actual, extra = {}) =>
   `RESULT_JSON:${JSON.stringify({ case: name, expected, actual, ...extra })}`;
@@ -29,7 +30,7 @@ test("internal_package_manifest_matches", async () => {
   }
   // 打包产物写到测试自己的临时目录：`dist-package/` 是仓库路径，每跑一次
   // 就往里留一个约 91MB 的 ZIP，会污染工作树（`T25-mingit` 也是这么改的）。
-  const outDir = await mkdtemp(path.join(os.tmpdir(), "boss-t25-out-"));
+  const outDir = await mkdtemp(path.join(testTmpRoot(), "boss-t25-out-"));
   const out = path.join(outDir, `t25-${Date.now()}.zip`);
   const raw = execFileSync(
     process.execPath,
@@ -41,7 +42,7 @@ test("internal_package_manifest_matches", async () => {
   assert.equal(summary.optional.node, "bundled");
   assert.ok(summary.files > 100);
 
-  const root = await mkdtemp(path.join(os.tmpdir(), "boss-t25-"));
+  const root = await mkdtemp(path.join(testTmpRoot(), "boss-t25-"));
   const extract = path.join(root, "unpacked");
   await mkdir(extract, { recursive: true });
   execFileSync("powershell", [
