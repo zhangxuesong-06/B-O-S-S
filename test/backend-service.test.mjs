@@ -282,7 +282,9 @@ const snapshot = (overrides = {}) => {
       graphRevision: 1,
       revision: 1,
       status: "running",
+      mode: "team",
       createdAt: now(),
+      verification: null,
     },
     runs: [{ runId: "run_1", graphId: "tg_1", revision: 1, status: "running" }],
     nodes: [
@@ -1769,3 +1771,129 @@ test("a_receipt_from_the_ledger_passes_snapshot_validation", () => {
 });
 
 
+test("bootstrap_commands_may_omit_projectId_but_nothing_else_may", () => {
+  // 项目尚未绑定时只有这两条引导命令可以发；省略是唯一表达，空字符串不是。
+  const open = command({ type: "project.open", payload: { root: "D:/work/demo" } });
+  delete open.projectId;
+  const checkedOpen = assertBackendCommand(open, context());
+  assert.equal(checkedOpen.type, "project.open");
+  assert.equal("projectId" in checkedOpen, false, "an unbound command carries no projectId");
+
+  const refresh = command({ type: "agent.refresh", payload: {} });
+  delete refresh.projectId;
+  assert.equal(assertBackendCommand(refresh, context()).type, "agent.refresh");
+
+  // 空字符串不是"未绑定"：它与真实但为空的标识无法区分。
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendCommand({ ...command({ type: "project.open", payload: { root: "D:/w" } }), projectId: "" }, context()),
+    ),
+    { code: "ERR_REQUIRED_FIELD", path: "projectId" },
+  );
+
+  // 其余命令仍然必须带 projectId。
+  const task = command({ type: "task.create", payload: { template: "single-edit", goal: "x" } });
+  delete task.projectId;
+  assert.deepEqual(rejection(() => assertBackendCommand(task, context())), {
+    code: "ERR_REQUIRED_FIELD",
+    path: "projectId",
+  });
+});
+
+test("a_failed_pane_is_expressible_and_is_not_collapsed_into_done", () => {
+  // 失败必须能与成功区分：旧类型只有 done，失败只能伪装成成功。
+  for (const status of ["failed", "blocked", "done"]) {
+    const pane = { ...snapshot().panes.find((item) => item.paneId === "pane_impl"), status };
+    const snap = assertBackendSnapshot(
+      snapshot({
+        panes: snapshot().panes.map((item) => (item.paneId === "pane_impl" ? pane : item)),
+      }),
+    );
+    assert.equal(snap.panes.find((item) => item.paneId === "pane_impl").status, status);
+  }
+  // 未知状态仍然被拒。
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendSnapshot(
+        snapshot({
+          panes: snapshot().panes.map((item) =>
+            item.paneId === "pane_impl" ? { ...item, status: "succeeded" } : item,
+          ),
+        }),
+      ),
+    ),
+    { code: "ERR_TYPE", path: "panes[1].status" },
+  );
+});
+
+test("an_unowned_request_can_still_be_decided", () => {
+  // Lead 转发或仅结果运行里的请求不属于任何窗格，但用户仍必须能处理它。
+  const unowned = snapshot({
+    requests: snapshot().requests.map((item) => ({ ...item, paneId: null })),
+  });
+  const decided = assertBackendCommand(
+    command({ type: "request.approve", payload: { runId: "run_1", request: permitA } }),
+    { snapshot: unowned },
+  );
+  assert.equal(decided.type, "request.approve");
+
+  // 归属与连接代次照样核对：重连后的旧请求不得复活。
+  const stale = snapshot({
+    requests: snapshot().requests.map((item) => ({ ...item, paneId: null })),
+    sessions: snapshot().sessions.map((item) =>
+      item.sessionId === permitA.sessionId ? { ...item, connectionEpoch: 9 } : item,
+    ),
+  });
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendCommand(
+        command({ type: "request.approve", payload: { runId: "run_1", request: permitA } }),
+        { snapshot: stale },
+      ),
+    ),
+    { code: "ERR_CONNECTION_EPOCH", path: "payload.request.connectionEpoch" },
+  );
+});
+
+test("a_run_carries_its_mode_and_verification_result", () => {
+  const withVerification = snapshot({
+    run: {
+      ...snapshot().run,
+      mode: "team",
+      verification: {
+        command: "node test/csv.test.cjs",
+        exitCode: 0,
+        stdout: "ok",
+        stderr: "",
+        attempts: 1,
+      },
+    },
+  });
+  const checked = assertBackendSnapshot(withVerification);
+  assert.equal(checked.run.mode, "team");
+  assert.equal(checked.run.verification.exitCode, 0);
+  assert.equal(checked.run.verification.command, "node test/csv.test.cjs");
+
+  // 未知 mode 被拒。
+  assert.deepEqual(
+    rejection(() => assertBackendSnapshot({ ...withVerification, run: { ...withVerification.run, mode: "batch" } })),
+    { code: "ERR_TYPE", path: "run.mode" },
+  );
+});
+
+test("a_completed_receipt_can_carry_result_data", () => {
+  const ledger = new CommandReceiptLedger({ now });
+  const accepted = executeCommand(
+    command({ type: "agent.refresh", payload: {}, commandId: "cmd_refresh" }),
+    context(),
+    ledger,
+  );
+  assert.equal(accepted.receipt.status, "accepted");
+  const completed = ledger.settle(accepted.receipt.commandId, "completed", null, null, {
+    candidates: 2,
+  });
+  assert.equal(completed.status, "completed");
+  assert.deepEqual(completed.result, { candidates: 2 });
+  const snap = assertBackendSnapshot(snapshot({ receipts: ledger.list() }));
+  assert.deepEqual(snap.receipts[0].result, { candidates: 2 });
+});
