@@ -38,6 +38,68 @@
 
 ## 工作记录
 
+### 2026-12-09 — 前后端架构 Task 1–3（后端）
+
+分支 `backend/contracts-snapshot-events`，17 个提交，基线 `main@6bb15a0`。全部工作在独立工作树
+`D:\DSH WorkSpace\B-O-S-S-backend` 内完成，未改动共享树。
+
+**Task 1 公共契约。** `src/core/contracts.ts` 相对基线全部是新增；`src/backend/contracts.ts` 是运行时校验器
+（约 2200 行），`ContractError { code, path }` 带稳定错误码。经过三轮独立审查，修掉 9 处缺陷，其中几处会让真实
+用户动作直接失效：
+
+- 交付选择的三种形态被折叠：显式空数组（用户什么都没选）被当成"全部就绪"写回全部文件。
+- `runScriptedTeam` / `runLiveTeam` / `runSoloAgent` 持久化固定运行标识，前端拿到请求引用后校验失败，成员的
+  请求进不了管理区。
+- 终端命令的身份取自客户端自报的 `payload.operator`，信封的 `client` 从未被读——任何客户端都能冒名顶替租约持有者。
+- `attempt.retry` 没有按 `resume` 证据设限；`readOnly` 与 `approvalOperations` 校验了却不生效。
+
+**Task 2 应用服务。** `src/backend/service.ts` 是唯一接收 `BackendCommand` 的地方：去重与校验留在契约层，服务把
+校验过的命令翻译成既有领域调用，永远返回回执——拒绝、失败、完成，从不抛异常（客户端把异常记成 `unknown`，
+用户就看不到原因）。
+
+这一步真正修掉的缺陷是**决定没有地址**。图运行里每个节点共用同一个决定文件，`waitForSoloDecision` 取共享队列
+的首项：两个成员同时等许可时，用户批准乙、甲却拿到批准。改为按 `requestKey` 寻址，`decideRun` / `answerRun` 增加
+可选 `RequestRef`，不传时保持旧队列行为（`run decide <runId>` 与 T14 依赖它）。
+
+自查又发现四处：
+
+- **同一条决定被发放给两个成员**——读-改-写没有互斥，两个轮询者各自读到同一份内容、各自取走同一条队列项。
+  实测一条决定 + 两个等待者，两边都拿到 `approve`。加按文件路径的互斥后只剩一个拿到，另一个超时。去掉锁能复现。
+- **三条命令返回 `completed` 却什么都没改**：`task.update` 只回读版本号、`artifact.preview` 把 viewPath 当产物
+  预览、`verification.run` 只读已有结果。改为 `failed` 并说明原因，移出 `IMPLEMENTED_COMMANDS`。
+- **终端命令被标成 `rejected` 但已经受理过**：契约里 `rejected` 意味着不占用 commandId，这会让账本自相矛盾，
+  也会让客户端重试被当成重放。改为 `failed`。
+- `waitForSoloDecision` 的注释写"给出 key 时绝不从队列里取"，实现却回退到队列。回退是必要的，改注释说清代价。
+
+**Task 3 快照与事件流。** `read-model.ts` 把 `project.json` 与 `view.json` 物化成 `BackendSnapshot`。从状态文件读
+而不是 SQLite：CLI 路径上从未打开过 SQLite，把快照唯一来源设成 SQLite 会让 CLI 什么也拿不到。
+
+前端指出的阻塞项在这里解决：`UiPane.status` 只有五档、契约有七档。视图里窗格仍是 `running` 而运行已失败时，
+读模型给 `failed`；被宿主挡住给 `blocked`。能力不从"有窗格"推断——调用方没给证据时补一条空证据条目，只给
+observe / stop / revoke。
+
+`event-stream.ts` 提供序号连续、可按 `afterSeq` 重放、按 `eventId` 去重的事件流。缓冲溢出时标记不完整，而不是
+静默丢事件。`BACKEND_EVENT_KINDS` 导出 20 个种类，与前端清单逐字一致，`assertBackendEvent` 拒绝未知种类——
+前端遇到不认识的种类会静默丢弃，后端多发一个名字等于那条事件从未发生。
+
+写读模型测试时被自己的校验器抓出三处真实缺陷：`delivery.pending` 必须等于 `items` 里 ready 的条数（只给计数不给
+清单会被拒）、声明了 `paneId` 的请求必须同时嵌在该窗格的 `pendingApprovals` 里（否则用户在两处看到不同东西）、
+运行选择测试误以为覆盖了 `runId` 其实没有。
+
+**验证。** 后端全套 208 项：195 通过 / 0 失败 / 13 跳过（跳过的是需要真实 Agent 或原生宿主的用例）。
+跨端验证 6/6：后端读模型产出的快照与事件，用**前端的真实校验器**（`validateSnapshot` / `validateEvent` /
+`isKnownEventKind`）检查全部通过。
+
+**已知未完成，不假装做了：**
+
+- `run.start` 是阻塞调用：`runTask` 要等整个运行结束才返回回执，客户端拿不到"runId 已生成、运行在后台继续"的
+  即时响应。需要把运行改成后台任务，属编排层改动。
+- 需要活着的成员会话或运行句柄的命令（`run.pause/resume/cancel/retry`、`attempt.stop/retry`、
+  `member.send/input.enable/revoke`）返回 `failed` 并说明原因。契约能校验"谁能停什么"，但没有可调用的执行入口。
+- `task.update`（无改图入口）、`artifact.preview`（运行不记产物清单）、`verification.run`（验收由运行本身执行）
+  同上。
+- 终端（Task 7）未做：`terminal.*` 一律如实返回不可用。
+
 ### 2026-12-08 — 重新明确前后端边界与终端接入路线
 
 已写入两份架构资料：
