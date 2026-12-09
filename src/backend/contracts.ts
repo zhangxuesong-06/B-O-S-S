@@ -1510,11 +1510,24 @@ const checkMemberInput: PayloadCheck<"member.input.enable"> = (payload, scope) =
   return { ...target, enabled };
 };
 
-/** 停止一次尝试、重试一次尝试、撤权：与窗格来源无关的管理动作。 */
+/**
+ * 停止一次尝试、重试一次尝试、撤权：与窗格来源无关的管理动作。
+ *
+ * 三者都按完整尝试定位，但只有重试需要能力：能否重试取决于该配置是否
+ * 已被证实可以恢复会话（`resume` 证据）。停止与撤权是收紧权限，任何
+ * 窗格都允许，不受证据约束。这里按**当前**授权与证据重算，不采信窗格
+ * 上一次性算出的能力列表——否则旧画面就能绕过证据。
+ */
 const checkAttemptControl: SharedPayloadCheck<"attempt.stop" | "attempt.retry" | "member.revoke"> = (
   payload,
   scope,
-) => attemptTarget(payload, scope);
+) => {
+  const target = attemptTarget(payload, scope);
+  if (scope.type === "attempt.retry") {
+    requirePaneCapability(target.paneId, "retry", scope);
+  }
+  return target;
+};
 
 /** 终端定位：runId + paneId，窗格必须是终端窗格。 */
 const terminalTarget = (payload: Record<string, unknown>, scope: CheckScope): { runId: string; paneId: string; sessionId: string } => {
