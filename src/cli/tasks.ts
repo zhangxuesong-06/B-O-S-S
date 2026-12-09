@@ -124,6 +124,13 @@ export async function confirmTask(
 export interface RunTaskOptions {
   onStarted?: (run: ProjectRunState) => void | Promise<void>;
   onPending?: (pending: SoloPending[]) => void | Promise<void>;
+  /**
+   * 节点状态变化。
+   *
+   * 只在多节点图运行时发生；单会话运行只有一个窗格，它的状态变化走
+   * `onPending` 与运行自身的 status。后端据此发出 `node.status` 事件。
+   */
+  onNode?: (nodeId: string, status: string) => void | Promise<void>;
   baseFrom?: string;
   seed?: {
     seedFiles: Array<{ relativePath: string; sourcePath: string }>;
@@ -588,12 +595,15 @@ async function runGraphTask(
       await saveProjectState(state);
       await options.onPending?.(pending);
     },
-    onNode: async (_nodeId, status) => {
+    onNode: async (nodeId, status) => {
       if (status.startsWith("running")) {
         run.status = "running";
         run.pendingRequests = [];
         await saveProjectState(state);
       }
+      // 状态变化本身要传出去：后端据此发 node.status 事件，客户端才不用
+      // 轮询快照才知道某个节点动了。
+      await options.onNode?.(nodeId, status);
     },
   });
 

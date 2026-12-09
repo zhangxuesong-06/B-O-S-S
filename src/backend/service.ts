@@ -43,6 +43,7 @@ import {
   type CommandReceipt,
 } from "./contracts.js";
 import { TERMINAL_COMMANDS, unavailableWithoutTerminalHost } from "./commands.js";
+import { EventStream, requestEvent, runEvent } from "./event-stream.js";
 import { buildSnapshot, readDeliveryItems, readRunView } from "./read-model.js";
 
 /** 一次派发的结果：给客户端的可见数据，写进回执的 `result`。 */
@@ -133,6 +134,13 @@ export interface ServiceOptions extends Partial<ServiceDeps> {
   root: string;
   /** 该项目状态的保存目录。 */
   dataDir?: string;
+  /**
+   * 事件流。
+   *
+   * 给出时，运行期间的节点状态变化与待批请求会作为事件推进去；不给出时
+   * 服务仍然工作，只是客户端只能靠重取快照看到变化。
+   */
+  events?: EventStream;
 }
 
 /**
@@ -147,6 +155,7 @@ export class BackendService {
   readonly #root: string;
   readonly #dataDir: string | undefined;
   readonly #ledger: CommandReceiptLedger;
+  readonly #events: EventStream | undefined;
   /** 派发是串行的：同一时刻只执行一条命令，避免两个决定交错写状态文件。 */
   #queue: Promise<unknown> = Promise.resolve();
 
@@ -155,6 +164,12 @@ export class BackendService {
     this.#root = options.root;
     this.#dataDir = options.dataDir;
     this.#ledger = new CommandReceiptLedger({ now: this.#deps.now });
+    this.#events = options.events;
+  }
+
+  /** 事件流；没有配置时为 undefined。 */
+  get events(): EventStream | undefined {
+    return this.#events;
   }
 
   /** 当前全部回执，供客户端重连后补齐。 */
@@ -349,8 +364,57 @@ export class BackendService {
         );
       }
       case "run.start": {
+        const projectId = state.projectId;
+        const events = this.#events;
+        // `runTask` 自己生成 runId，回调里拿不到；用最近登记的那一次运行
+        // 的编号。回调只在这次运行期间触发，所以取到的就是它。
+        const currentRunId = (): string => {
+          const runs = Object.values(state.runs);
+          return runs.reduce<string>(
+            (best, item) => (best === "" || item.createdAt >= (state.runs[best]?.createdAt ?? "") ? item.runId : best),
+            "",
+          );
+        };
         const started = await runTask(state, text("graphId"), {
           ...(typeof payload.baseFrom === "string" ? { baseFrom: payload.baseFrom } : {}),
+          // 运行期间的状态变化作为事件推出去：客户端不必轮询快照才知道
+          // 某个节点动了、或者有请求在等它。没有事件流时这些回调为空，
+          // 服务照常工作。
+          onStarted: (run) => {
+            events?.appendOne(
+              runEvent("run.started", projectId, {
+                runId: run.runId,
+                graphId: run.graphId,
+                revision: run.revision,
+                status: run.status,
+              }),
+            );
+          },
+          onNode: (nodeId, status) => {
+            events?.appendOne(
+              runEvent("node.status", projectId, {
+                runId: currentRunId(),
+                nodeId,
+                status,
+              }),
+            );
+          },
+          onPending: (pending) => {
+            for (const item of pending) {
+              events?.appendOne(
+                requestEvent(
+                  "request.created",
+                  item.request,
+                  {
+                    kind: item.request.kind,
+                    text: item.text,
+                    command: item.command,
+                  },
+                  { paneId: `pane_${item.request.nodeId}` },
+                ),
+              );
+            }
+          },
         });
         return {
           result: {
@@ -566,8 +630,11 @@ export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
 export const createService = (options: {
   root: string;
   dataDir?: string;
-  /** 事件流；给出时快照的 lastSeq 与它一致，客户端才能正确续订。 */
-  events?: { lastSeq: number };
+  /**
+   * 事件流；给出时运行期间的节点状态与待批请求会作为事件推出去，且快照的
+   * `lastSeq` 与它一致，客户端才能正确续订。
+   */
+  events?: EventStream;
   configs?: () => Promise<import("../core/contracts.js").CapabilitySet[]>;
   now?: () => string;
 }): BackendService =>
@@ -575,6 +642,7 @@ export const createService = (options: {
     root: options.root,
     ...(options.dataDir ? { dataDir: options.dataDir } : {}),
     ...(options.now ? { now: options.now } : {}),
+    ...(options.events ? { events: options.events } : {}),
     snapshot: snapshotSource({
       root: options.root,
       ...(options.dataDir ? { dataDir: options.dataDir } : {}),
