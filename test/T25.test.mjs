@@ -27,7 +27,10 @@ test("internal_package_manifest_matches", async () => {
     );
     return;
   }
-  const out = path.resolve("dist-package", `t25-${Date.now()}.zip`);
+  // 打包产物写到测试自己的临时目录：`dist-package/` 是仓库路径，每跑一次
+  // 就往里留一个约 91MB 的 ZIP，会污染工作树（`T25-mingit` 也是这么改的）。
+  const outDir = await mkdtemp(path.join(os.tmpdir(), "boss-t25-out-"));
+  const out = path.join(outDir, `t25-${Date.now()}.zip`);
   const raw = execFileSync(
     process.execPath,
     ["tools/package-internal.mjs", "--out", out, "--node", process.execPath],
@@ -81,6 +84,6 @@ test("internal_package_manifest_matches", async () => {
     cliRuns: true,
   });
   await rm(root, { recursive: true, force: true });
-  await rm(out, { force: true });
+  await rm(outDir, { recursive: true, force: true });
   console.log(resultLine("internal_package_manifest_matches", actual, actual));
 });

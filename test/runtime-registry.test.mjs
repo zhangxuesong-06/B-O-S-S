@@ -259,3 +259,98 @@ test("re_registering_the_same_config_replaces_the_old_evidence", () => {
   assert.equal(registry.get("cfg_test").mode, "observe");
   assert.equal(registry.list().length, 1);
 });
+
+test("attaching_ports_registers_the_mode_from_the_same_evidence", async () => {
+  // 端口与模式必须来自同一份证据。否则会出现"注册表说能发消息、端口却
+  // 发不出去"——而界面已经显示了输入框。
+  const { attachLivePorts } = await import("../dist/app/live-bindings.js");
+
+  const acpConfig = config();
+  const cliConfig = config({
+    id: "cfg_cli",
+    candidateId: "cand_cli",
+    transport: "command",
+    identityHash: "hash_cli",
+  });
+
+  const registry = new RuntimeRegistry();
+  const ports = attachLivePorts(
+    [acpConfig, cliConfig],
+    {
+      // 一个双向入口
+      cfg_test: caps(["conversation.read", "conversation.send", "permission.native"]),
+      // 一个只有单向输出的入口
+      cfg_cli: { configId: "cfg_cli", capabilities: { "conversation.read": evidence() } },
+    },
+    {
+      registry,
+      productOf: (item) => (item.id === "cfg_test" ? "OpenCode" : "Plain CLI"),
+      portFactory: () => ({
+        async probe() { return { configId: "x", capabilities: {} }; },
+        async start() { throw new Error("not used"); },
+        async send() { throw new Error("not used"); },
+        events() { return (async function* () {})(); },
+        async cancel() { throw new Error("not used"); },
+        async resume() { throw new Error("not used"); },
+        async stop() { throw new Error("not used"); },
+        async collect() { throw new Error("not used"); },
+      }),
+    },
+  );
+
+  // 端口都造出来了
+  assert.equal(ports.size, 2);
+  // 模式按各自的证据登记，不是按 transport 猜的
+  assert.equal(registry.get("cfg_test").mode, "structured");
+  assert.equal(registry.get("cfg_test").product, "OpenCode");
+  assert.equal(registry.get("cfg_cli").mode, "observe");
+  assert.equal(registry.get("cfg_cli").product, "Plain CLI");
+});
+
+test("without_a_registry_ports_are_still_created", async () => {
+  // 不给注册表时行为不变：端口照常创建，只是没人知道模式。
+  const { attachLivePorts } = await import("../dist/app/live-bindings.js");
+  const ports = attachLivePorts(
+    [config()],
+    { cfg_test: caps(["conversation.read"]) },
+    {
+      portFactory: () => ({
+        async probe() { return { configId: "x", capabilities: {} }; },
+        async start() { throw new Error("not used"); },
+        async send() { throw new Error("not used"); },
+        events() { return (async function* () {})(); },
+        async cancel() { throw new Error("not used"); },
+        async resume() { throw new Error("not used"); },
+        async stop() { throw new Error("not used"); },
+        async collect() { throw new Error("not used"); },
+      }),
+    },
+  );
+  assert.equal(ports.size, 1);
+});
+
+test("a_config_without_evidence_is_not_registered", async () => {
+  // 没有证据就不该登记——登记了会给它一个凭空的 result 模式，而"没有证据"
+  // 与"确认只有结果"是两件事。
+  const { attachLivePorts } = await import("../dist/app/live-bindings.js");
+  const registry = new RuntimeRegistry();
+  attachLivePorts(
+    [config()],
+    {},
+    {
+      registry,
+      portFactory: () => ({
+        async probe() { return { configId: "x", capabilities: {} }; },
+        async start() { throw new Error("not used"); },
+        async send() { throw new Error("not used"); },
+        events() { return (async function* () {})(); },
+        async cancel() { throw new Error("not used"); },
+        async resume() { throw new Error("not used"); },
+        async stop() { throw new Error("not used"); },
+        async collect() { throw new Error("not used"); },
+      }),
+    },
+  );
+  assert.equal(registry.get("cfg_test"), undefined);
+  assert.deepEqual(registry.list(), []);
+});
