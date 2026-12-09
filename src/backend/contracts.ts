@@ -5,32 +5,55 @@
  * `ContractError(code, path)` 拒绝。全部校验都在命令到达任何 Agent 之前
  * 完成，不做 I/O；应用服务（Task 2）负责组合它们。
  *
- * 唯一的例外是文件末尾的 `CommandReceiptLedger`：它只保存回执与已受理
- * 命令的指纹，用来识别重放，自己不执行任何命令。
+ * 有状态的只有两处，且都不产生副作用：`capabilitiesFor` 是窗格能力的唯一
+ * 计算规则；`CommandReceiptLedger` 只保存回执与已受理命令的指纹，用来
+ * 识别重放。`executeCommand` 把一次命令从去重、校验到回执串成一步，
+ * 拒绝以回执（status = rejected）返回，而不是抛异常。
  *
  * 类型定义在 `../core/contracts.ts`，本文件末尾原样再导出；运行时常量
  * 与校验器只在这里。
  */
 
 import {
+  CAPABILITY_NAMES,
   BACKEND_COMMAND_NAMES,
   BACKEND_CONTRACT_VERSION,
-  type ArtifactRef,
+  FRONTEND_CAPABILITIES,
+  type AgentRef,
+  type ArtifactSnapshot,
+  type AttemptTarget,
+  type AuditSummary,
   type BackendCommand,
+  type BackendCommandEnvelope,
   type BackendCommandName,
   type BackendEvent,
+  type BackendPayloads,
   type BackendSnapshot,
+  type CapabilityName,
+  type CapabilitySet,
   type CommandReceipt,
   type CommandReceiptStatus,
+  type DeliverySnapshot,
+  type EventSource,
   type FrontendCapability,
+  type GraphEdgeSnapshot,
+  type GraphNodeSnapshot,
+  type NodeAuthorisation,
+  type NodeSnapshot,
+  type PaneEntry,
   type PaneSnapshot,
   type PaneSource,
-  type PendingRequest,
+  type PendingApproval,
+  type ProjectSnapshot,
   type RequestRef,
+  type RequestSnapshot,
   type Route,
+  type RunListItem,
   type RunSnapshot,
+  type ScreenBuffer,
   type SessionSnapshot,
   type TakeoverLease,
+  type TaskGraphSnapshot,
   type TerminalSession,
 } from "../core/contracts.js";
 import {
@@ -135,48 +158,21 @@ const oneOf = <T extends string>(
   return text as T;
 };
 
+const stringList = (value: unknown, path: string): string[] =>
+  requiredArray(value, path).map((item, index) =>
+    requiredString(item, `${path}[${index}]`),
+  );
+
 const PANE_SOURCES = ["structured", "result-only", "terminal"] as const;
-const EVENT_SOURCES = [
-  "structured",
-  "result-only",
-  "terminal",
-  "backend",
-] as const;
-const CAPABILITIES = [
-  "observe",
-  "send",
-  "answer",
-  "approve",
-  "deny",
-  "stop",
-  "revoke",
-  "takeover",
-] as const;
-const ATTACH_STATES = ["observe", "takeover", "manual-takeover"] as const;
+const EVENT_SOURCES = ["structured", "result-only", "terminal", "backend"] as const;
+const ATTACH_STATES = ["detached", "observing", "taken-over"] as const;
+const TERMINAL_ATTACH_STATES = ["observe", "takeover", "manual-takeover"] as const;
 const PANE_STATUSES = [
   "running",
   "waiting",
   "awaiting_user",
   "awaiting_permission",
   "done",
-  "failed",
-  "blocked",
-] as const;
-const ENTRY_KINDS = [
-  "message",
-  "tool",
-  "result",
-  "summary",
-  "heartbeat",
-  "denial",
-] as const;
-const RUN_STATUSES = [
-  "starting",
-  "running",
-  "paused",
-  "completed",
-  "failed",
-  "blocked",
 ] as const;
 const NODE_STATUSES = [
   "pending",
@@ -186,29 +182,32 @@ const NODE_STATUSES = [
   "paused",
   "blocked",
 ] as const;
-const SESSION_STATES = [
+const RUN_STATUSES = [
   "starting",
   "running",
-  "waiting",
-  "closed",
-  "unknown",
-] as const;
-const GRAPH_STATES = ["draft", "confirmed"] as const;
-const DELIVERY_STATUSES = [
-  "pending",
-  "applied",
-  "denied",
-  "conflict",
+  "paused",
+  "completed",
+  "failed",
   "blocked",
 ] as const;
-const RECEIPT_STATUSES = [
-  "accepted",
-  "completed",
-  "rejected",
-  "failed",
+const GRAPH_STATES = ["draft", "confirmed"] as const;
+const WORKSPACE_MODES = ["git", "files", "plain"] as const;
+const EDGE_KINDS = ["depends_on", "provides"] as const;
+const SESSION_STATES = ["starting", "running", "waiting", "closed", "unknown"] as const;
+const REQUEST_STATUSES = ["pending", "decided", "expired"] as const;
+const ENTRY_KINDS = [
+  "message",
+  "tool",
+  "result",
+  "summary",
+  "heartbeat",
+  "denial",
 ] as const;
-
+const DELIVERY_STATUSES = ["pending", "applied", "denied", "conflict", "blocked"] as const;
+const RECEIPT_STATUSES = ["accepted", "completed", "rejected", "failed"] as const;
 const COMMAND_NAMES: ReadonlySet<string> = new Set(BACKEND_COMMAND_NAMES);
+
+const CAPABILITY_STATES = ["unknown", "verified", "failed"] as const;
 
 /* ------------------------------------------------------------------ */
 /* 路由与请求引用                                                       */
@@ -267,170 +266,339 @@ export function assertRequestRefBinding(
 }
 
 /* ------------------------------------------------------------------ */
-/* 快照校验                                                             */
+/* 窗格能力                                                             */
 /* ------------------------------------------------------------------ */
 
-const assertPendingRequest = (
-  value: unknown,
-  path: string,
-): PendingRequest => {
+/**
+ * 某项能力是否已被真实证据证实。只有 `verified` 算数：`unknown` 与
+ * `failed` 都不得呈现为可用，也不得由产品名、模型名或 TUI 画面推断。
+ */
+const isVerified = (config: CapabilitySet, name: CapabilityName): boolean =>
+  config.capabilities[name]?.state === "verified";
+
+/** 窗格能力的输入：证据与节点授权，加上窗格自己的来源。 */
+export interface CapabilityInputs {
+  /** 该窗格所用的启动配置及其能力证据。 */
+  config: CapabilitySet;
+  /** 该节点在本次运行中的授权。 */
+  auth: NodeAuthorisation;
+  /** 输入现在是否已开启。它不改变能力，只是随窗格下发的事实。 */
+  inputEnabled: boolean;
+  /** 窗格来源；省略时按结构化窗格计算。 */
+  source?: PaneSource;
+}
+
+/**
+ * 窗格能力的唯一计算规则（Task 8）。它回答的是“这一个窗格允许用户对它
+ * 发出哪些动作”，依据是两样不会随时变化的真实输入：配置的能力证据、
+ * 节点的授权。前端只显示，不推断。
+ *
+ * 能力是**相对稳定的事实**，不随“此刻有没有待决请求”闪现：
+ *
+ * - 任何窗格都能观察、停止、撤权。
+ * - `send` 表示“**允许开启输入**”，不是“输入已开启”。它要求配置已证实
+ *   能收普通消息，且节点策略允许成员输入。输入现在是否已开启是另一个
+ *   事实（`inputEnabled`），不靠增删 `send` 表达——否则输入关闭时前端永远
+ *   无法生成“开启输入”的命令。
+ * - `approve` / `answer` 表示“这个窗格可以决定许可 / 回答澄清”，只取决于
+ *   证据与授权：配置必须已证实原生许可（approve）或澄清答复（answer），
+ *   且节点策略允许。许可能力仍是 unknown 的配置，永远不会被提供批准。
+ *   **此刻有没有东西可决定，由管理区的待决请求列表表达**，不由能力表达：
+ *   请求是经事件到达的，能力若随之增删，前端在收到事件、拿到新快照之前
+ *   会显示一条无法批准的请求。
+ * - `retry` 表示“这个节点可以再起一次尝试”，要求配置已证实能恢复会话
+ *   （`resume`）。它和 stop 一样是编排动作，不是内容通道，所以结果型窗格
+ *   也有：失败的成员正需要从它的结果窗格里重试。没有这条能力，前端的
+ *   重试按钮永远生成不出 `attempt.retry`。
+ * - 只有终端窗格才有 `takeover`；终端窗格永远不被提供 approve/answer/send：
+ *   画面文字不能变成结构化许可或消息。
+ */
+export function capabilitiesFor(inputs: CapabilityInputs): FrontendCapability[] {
+  const source = inputs.source ?? "structured";
+  const { config, auth } = inputs;
+  const caps: FrontendCapability[] = ["observe", "stop", "revoke"];
+  if (source === "terminal") {
+    caps.push("takeover");
+    return caps;
+  }
+  if (source !== "structured" && source !== "result-only") return caps;
+  // 重试是编排动作：只要配置能恢复会话就允许，与窗格有没有消息通道无关。
+  if (isVerified(config, "resume")) {
+    caps.push("retry");
+  }
+  if (source !== "structured") return caps;
+  if (isVerified(config, "conversation.send") && auth.allowMemberInput) {
+    caps.push("send");
+  }
+  if (auth.allowAnswer && isVerified(config, "conversation.reply")) {
+    caps.push("answer");
+  }
+  if (isVerified(config, "permission.native")) {
+    caps.push("approve");
+  }
+  return caps;
+}
+
+/* ------------------------------------------------------------------ */
+/* 快照：结构与互相引用                                                 */
+/* ------------------------------------------------------------------ */
+
+const stringField = (record: Record<string, unknown>, field: string, path: string): string =>
+  requiredString(record[field], `${path}.${field}`);
+
+/** 必须是一个已登记的命令名。 */
+const commandNameField = (record: Record<string, unknown>, path: string): BackendCommandName => {
+  const name = requiredString(record.type, `${path}.type`);
+  if (!COMMAND_NAMES.has(name)) {
+    fail("ERR_COMMAND_TYPE", `${path}.type`, "unknown command type");
+  }
+  return name as BackendCommandName;
+};
+
+const assertProject = (value: unknown, path: string): ProjectSnapshot => {
   const record = requiredRecord(value, path);
   return {
-    request: assertRequestRef(record.request, `${path}.request`),
-    paneId: requiredString(record.paneId, `${path}.paneId`),
-    title: requiredString(record.title, `${path}.title`),
-    command: nullableString(record.command, `${path}.command`),
-    scope: nullableString(record.scope, `${path}.scope`),
+    projectId: stringField(record, "projectId", path),
+    root: stringField(record, "root", path),
+    dataDir: stringField(record, "dataDir", path),
   };
 };
 
-/**
- * 窗格能力的唯一计算规则（Task 8）。后端用它得出 PaneSnapshot.capabilities，
- * 前端只显示、不推断；快照校验据此拒绝自相矛盾的能力声明。
- *
- * - 任何窗格都能观察、停止、撤权；
- * - 结构化窗格可以回答与决定待处理请求；开启输入后才能发消息；
- * - 结果型窗格只在命令结束时给出结果，没有消息与请求通道；
- * - 终端窗格可以申请接管；能否输入由接管租约决定，不在这里授予。
- */
-export function capabilitiesFor(
-  source: PaneSource,
-  inputEnabled: boolean,
-): FrontendCapability[] {
-  const base: FrontendCapability[] = ["observe", "stop", "revoke"];
-  if (source === "structured") {
-    base.push("answer", "approve", "deny");
-    if (inputEnabled) base.push("send");
+const assertAgentRef = (value: unknown, path: string): AgentRef | null => {
+  if (value === null) return null;
+  const record = requiredRecord(value, path);
+  return {
+    agentId: stringField(record, "agentId", path),
+    product: stringField(record, "product", path),
+    version: nullableString(record.version, `${path}.version`),
+    model: nullableString(record.model, `${path}.model`),
+    executable: stringField(record, "executable", path),
+  };
+};
+
+/** 能力证据：状态取值受限；给出时必须结构完整。 */
+const assertCapabilitySet = (value: unknown, path: string): CapabilitySet => {
+  const record = requiredRecord(value, path);
+  const raw = record.capabilities;
+  if (raw === undefined) fail("ERR_REQUIRED_FIELD", `${path}.capabilities`, "is required");
+  const entries = requiredRecord(raw, `${path}.capabilities`);
+  const capabilities: CapabilitySet["capabilities"] = {};
+  for (const [name, item] of Object.entries(entries)) {
+    if (!(CAPABILITY_NAMES as readonly string[]).includes(name)) {
+      fail("ERR_TYPE", `${path}.capabilities.${name}`, "is not a known capability name");
+    }
+    const entry = requiredRecord(item, `${path}.capabilities.${name}`);
+    const evidence = {
+      state: oneOf(entry.state, `${path}.capabilities.${name}.state`, "ERR_TYPE", CAPABILITY_STATES),
+      source: requiredString(entry.source, `${path}.capabilities.${name}.source`),
+      version: nullableString(entry.version, `${path}.capabilities.${name}.version`),
+      profile: nullableString(entry.profile, `${path}.capabilities.${name}.profile`),
+      checkedAt: requiredTime(entry.checkedAt, `${path}.capabilities.${name}.checkedAt`),
+    };
+    capabilities[name as CapabilityName] = evidence;
   }
-  if (source === "terminal") base.push("takeover");
-  return base;
-}
+  return { configId: requiredString(record.configId, `${path}.configId`), capabilities };
+};
+
+const assertGraph = (value: unknown, path: string): TaskGraphSnapshot | null => {
+  if (value === null) return null;
+  const record = requiredRecord(value, path);
+  const workspace = requiredRecord(record.workspace, `${path}.workspace`);
+  const graph: TaskGraphSnapshot = {
+    graphId: stringField(record, "graphId", path),
+    revision: requiredInteger(record.revision, `${path}.revision`, 1),
+    objective: stringField(record, "objective", path),
+    state: oneOf(record.state, `${path}.state`, "ERR_TYPE", GRAPH_STATES),
+    hash: nullableString(record.hash, `${path}.hash`),
+    workspace: {
+      root: requiredString(workspace.root, `${path}.workspace.root`),
+      mode: oneOf(workspace.mode, `${path}.workspace.mode`, "ERR_TYPE", WORKSPACE_MODES),
+    },
+    nodes: requiredArray(record.nodes, `${path}.nodes`).map((item, index) => {
+      const at = `${path}.nodes[${index}]`;
+      const node = requiredRecord(item, at);
+      return {
+        nodeId: stringField(node, "nodeId", at),
+        title: stringField(node, "title", at),
+        role: stringField(node, "role", at),
+        readScopes: stringList(node.readScopes, `${at}.readScopes`),
+        writeScopes: stringList(node.writeScopes, `${at}.writeScopes`),
+      };
+    }),
+    edges: requiredArray(record.edges, `${path}.edges`).map((item, index) => {
+      const at = `${path}.edges[${index}]`;
+      const edge = requiredRecord(item, at);
+      return {
+        from: stringField(edge, "from", at),
+        to: stringField(edge, "to", at),
+        kind: oneOf(edge.kind, `${at}.kind`, "ERR_TYPE", EDGE_KINDS),
+      };
+    }),
+  };
+  // 关系图必须能画出来：节点编号唯一，每条边的两端都是图里真实存在的节点。
+  const seen = new Set<string>();
+  graph.nodes.forEach((node, index) => {
+    if (seen.has(node.nodeId)) fail("ERR_TYPE", `${path}.nodes[${index}].nodeId`, "node id must be unique in the graph");
+    seen.add(node.nodeId);
+  });
+  graph.edges.forEach((edge, index) => {
+    if (!seen.has(edge.from)) fail("ERR_PANE_OWNERSHIP", `${path}.edges[${index}].from`, "edge starts at an unknown node");
+    if (!seen.has(edge.to)) fail("ERR_PANE_OWNERSHIP", `${path}.edges[${index}].to`, "edge ends at an unknown node");
+  });
+  return graph;
+};
+
+const assertRunListItem = (value: unknown, path: string): RunListItem => {
+  const record = requiredRecord(value, path);
+  return {
+    runId: stringField(record, "runId", path),
+    graphId: stringField(record, "graphId", path),
+    revision: requiredInteger(record.revision, `${path}.revision`, 1),
+    status: oneOf(record.status, `${path}.status`, "ERR_TYPE", RUN_STATUSES),
+  };
+};
+
+const assertRun = (value: unknown, path: string): RunSnapshot | null => {
+  if (value === null) return null;
+  const record = requiredRecord(value, path);
+  const run: RunSnapshot = {
+    runId: stringField(record, "runId", path),
+    graphId: stringField(record, "graphId", path),
+    graphRevision: requiredInteger(record.graphRevision, `${path}.graphRevision`, 1),
+    revision: requiredInteger(record.revision, `${path}.revision`, 1),
+    status: oneOf(record.status, `${path}.status`, "ERR_TYPE", RUN_STATUSES),
+    createdAt: requiredTime(record.createdAt, `${path}.createdAt`),
+  };
+  // 修订号不会小于它所依据的图修订号。
+  if (run.revision < run.graphRevision) {
+    fail("ERR_RANGE", `${path}.revision`, "must be >= graphRevision");
+  }
+  return run;
+};
+
+const assertNodeState = (value: unknown, path: string): NodeSnapshot => {
+  const record = requiredRecord(value, path);
+  return {
+    nodeId: stringField(record, "nodeId", path),
+    title: stringField(record, "title", path),
+    role: stringField(record, "role", path),
+    status: oneOf(record.status, `${path}.status`, "ERR_TYPE", NODE_STATUSES),
+    dependsOn: stringList(record.dependsOn, `${path}.dependsOn`),
+    attemptIds: stringList(record.attemptIds, `${path}.attemptIds`),
+    artifactIds: stringList(record.artifactIds, `${path}.artifactIds`),
+    paneIds: stringList(record.paneIds, `${path}.paneIds`),
+    readScopes: stringList(record.readScopes, `${path}.readScopes`),
+    writeScopes: stringList(record.writeScopes, `${path}.writeScopes`),
+  };
+};
+
+const assertAuthorisation = (value: unknown, path: string): NodeAuthorisation => {
+  const record = requiredRecord(value, path);
+  return {
+    nodeId: stringField(record, "nodeId", path),
+    configId: stringField(record, "configId", path),
+    permissionProfile: stringField(record, "permissionProfile", path),
+    readOnly: requiredBoolean(record.readOnly, `${path}.readOnly`),
+    allowMemberInput: requiredBoolean(record.allowMemberInput, `${path}.allowMemberInput`),
+    allowAnswer: requiredBoolean(record.allowAnswer, `${path}.allowAnswer`),
+    approvalOperations: stringList(record.approvalOperations, `${path}.approvalOperations`),
+  };
+};
+
+const assertPaneEntry = (value: unknown, path: string): PaneEntry => {
+  const item = requiredRecord(value, path);
+  return {
+    id: requiredString(item.id, `${path}.id`),
+    kind: oneOf(item.kind, `${path}.kind`, "ERR_TYPE", ENTRY_KINDS),
+    text: requiredString(item.text, `${path}.text`),
+    time: requiredTime(item.time, `${path}.time`),
+    source: requiredString(item.source, `${path}.source`),
+    progress: requiredBoolean(item.progress, `${path}.progress`),
+  };
+};
+
+const assertPendingApproval = (value: unknown, path: string): PendingApproval => {
+  const record = requiredRecord(value, path);
+  const approval: PendingApproval = {
+    ref: assertRequestRef(record.ref, `${path}.ref`),
+    title: requiredString(record.title, `${path}.title`),
+  };
+  if (record.command !== undefined) approval.command = nullableString(record.command, `${path}.command`);
+  if (record.scope !== undefined) approval.scope = nullableString(record.scope, `${path}.scope`);
+  return approval;
+};
+
+const assertScreen = (value: unknown, path: string): ScreenBuffer | null => {
+  if (value === null) return null;
+  const record = requiredRecord(value, path);
+  const screen: ScreenBuffer = {
+    columns: requiredInteger(record.columns, `${path}.columns`, 1),
+    rows: requiredInteger(record.rows, `${path}.rows`, 1),
+    lines: requiredArray(record.lines, `${path}.lines`).map((line, index) => {
+      if (typeof line !== "string") fail("ERR_TYPE", `${path}.lines[${index}]`, "must be a string");
+      return line;
+    }),
+    alternateScreen: requiredBoolean(record.alternateScreen, `${path}.alternateScreen`),
+  };
+  if (screen.lines.length > screen.rows) {
+    fail("ERR_RANGE", `${path}.lines`, "cannot exceed rows");
+  }
+  return screen;
+};
 
 const assertPane = (value: unknown, path: string): PaneSnapshot => {
   const record = requiredRecord(value, path);
-  const route = assertRoute(record.route, `${path}.route`);
-  const source = oneOf(
-    record.source,
-    `${path}.source`,
-    "ERR_PANE_SOURCE",
-    PANE_SOURCES,
+  const source = oneOf(record.source, `${path}.source`, "ERR_PANE_SOURCE", PANE_SOURCES);
+  const capabilities = requiredArray(record.capabilities, `${path}.capabilities`).map((item, index) =>
+    oneOf(item, `${path}.capabilities[${index}]`, "ERR_TYPE", FRONTEND_CAPABILITIES),
   );
-  const runId = requiredString(record.runId, `${path}.runId`);
-  const nodeId = requiredString(record.nodeId, `${path}.nodeId`);
-  const attemptId = requiredString(record.attemptId, `${path}.attemptId`);
-  const sessionId = requiredString(record.sessionId, `${path}.sessionId`);
-  // 窗格冗余给出的四段标识必须与它自己的路由一致，否则归属有歧义。
-  if (runId !== route.runId) {
-    fail("ERR_PANE_OWNERSHIP", `${path}.runId`, "must repeat the pane route runId exactly");
-  }
-  if (nodeId !== route.nodeId) {
-    fail("ERR_PANE_OWNERSHIP", `${path}.nodeId`, "must repeat the pane route nodeId exactly");
-  }
-  if (attemptId !== route.attemptId) {
-    fail("ERR_PANE_OWNERSHIP", `${path}.attemptId`, "must repeat the pane route attemptId exactly");
-  }
-  if (sessionId !== route.sessionId) {
-    fail("ERR_PANE_OWNERSHIP", `${path}.sessionId`, "must repeat the pane route sessionId exactly");
-  }
-
-  let terminal: PaneSnapshot["terminal"] = null;
-  if (record.terminal !== null && record.terminal !== undefined) {
-    const state = requiredRecord(record.terminal, `${path}.terminal`);
-    terminal = {
-      attachState: oneOf(
-        state.attachState,
-        `${path}.terminal.attachState`,
-        "ERR_TYPE",
-        ATTACH_STATES,
-      ),
-      leasedBy: nullableString(state.leasedBy, `${path}.terminal.leasedBy`),
-    };
-  }
-
-  const inputEnabled = requiredBoolean(record.inputEnabled, `${path}.inputEnabled`);
-  const capabilities = requiredArray(
-    record.capabilities,
-    `${path}.capabilities`,
-  ).map((item, index) =>
-    oneOf(item, `${path}.capabilities[${index}]`, "ERR_TYPE", CAPABILITIES),
-  );
-  // 能力由后端按来源与输入开关算出，快照不得声明与之不符的能力：
-  // 例如结构化窗格声称可以接管终端，或结果型窗格声称可以批准。
-  const allowed = capabilitiesFor(source, inputEnabled);
-  for (const item of capabilities) {
-    if (!allowed.includes(item)) {
-      fail(
-        "ERR_PANE_CAPABILITY",
-        `${path}.capabilities`,
-        `${item} is not available on a ${source} pane`,
-      );
-    }
-  }
-
+  const attach = oneOf(record.attach, `${path}.attach`, "ERR_TYPE", ATTACH_STATES);
   return {
-    id: requiredString(record.id, `${path}.id`),
+    paneId: stringField(record, "paneId", path),
+    runId: stringField(record, "runId", path),
+    nodeId: stringField(record, "nodeId", path),
+    attemptId: stringField(record, "attemptId", path),
+    sessionId: stringField(record, "sessionId", path),
+    agentId: stringField(record, "agentId", path),
+    role: stringField(record, "role", path),
+    product: stringField(record, "product", path),
     source,
-    route,
-    runId,
-    nodeId,
-    attemptId,
-    sessionId,
-    agentId: requiredString(record.agentId, `${path}.agentId`),
-    role: requiredString(record.role, `${path}.role`),
     status: oneOf(record.status, `${path}.status`, "ERR_TYPE", PANE_STATUSES),
-    entries: requiredArray(record.entries, `${path}.entries`).map(
-      (entry, index) => {
-        const at = `${path}.entries[${index}]`;
-        const item = requiredRecord(entry, at);
-        return {
-          id: requiredString(item.id, `${at}.id`),
-          kind: oneOf(item.kind, `${at}.kind`, "ERR_TYPE", ENTRY_KINDS),
-          text: requiredString(item.text, `${at}.text`),
-          time: requiredTime(item.time, `${at}.time`),
-          source: requiredString(item.source, `${at}.source`),
-          progress: requiredBoolean(item.progress, `${at}.progress`),
-        };
-      },
-    ),
-    pendingRequests: requiredArray(
-      record.pendingRequests,
-      `${path}.pendingRequests`,
-    ).map((item, index) =>
-      assertPendingRequest(item, `${path}.pendingRequests[${index}]`),
-    ),
-    inputEnabled,
+    attach,
     capabilities,
-    terminal,
-    resultText: nullableString(record.resultText, `${path}.resultText`),
+    inputEnabled: requiredBoolean(record.inputEnabled, `${path}.inputEnabled`),
+    entries: requiredArray(record.entries, `${path}.entries`).map((item, index) =>
+      assertPaneEntry(item, `${path}.entries[${index}]`),
+    ),
+    pendingApprovals: requiredArray(record.pendingApprovals, `${path}.pendingApprovals`).map((item, index) =>
+      assertPendingApproval(item, `${path}.pendingApprovals[${index}]`),
+    ),
+    lastProgressAt: nullableString(record.lastProgressAt, `${path}.lastProgressAt`),
+    screen: assertScreen(record.screen, `${path}.screen`),
+    manualTakeover: requiredBoolean(record.manualTakeover, `${path}.manualTakeover`),
+    operator: nullableString(record.operator, `${path}.operator`),
   };
 };
 
 const assertSession = (value: unknown, path: string): SessionSnapshot => {
   const record = requiredRecord(value, path);
   return {
-    sessionId: requiredString(record.sessionId, `${path}.sessionId`),
+    sessionId: stringField(record, "sessionId", path),
     route: assertRoute(record.route, `${path}.route`),
-    configId: requiredString(record.configId, `${path}.configId`),
-    agentId: requiredString(record.agentId, `${path}.agentId`),
-    role: requiredString(record.role, `${path}.role`),
+    configId: stringField(record, "configId", path),
+    agentId: stringField(record, "agentId", path),
+    role: stringField(record, "role", path),
     source: oneOf(record.source, `${path}.source`, "ERR_PANE_SOURCE", PANE_SOURCES),
-    connectionEpoch: requiredInteger(
-      record.connectionEpoch,
-      `${path}.connectionEpoch`,
-      0,
-    ),
+    connectionEpoch: requiredInteger(record.connectionEpoch, `${path}.connectionEpoch`, 0),
     state: oneOf(record.state, `${path}.state`, "ERR_TYPE", SESSION_STATES),
     inputEnabled: requiredBoolean(record.inputEnabled, `${path}.inputEnabled`),
   };
 };
 
-const assertTerminalSession = (
-  value: unknown,
-  path: string,
-): TerminalSession => {
+const assertTerminalSession = (value: unknown, path: string): TerminalSession => {
   const record = requiredRecord(value, path);
   const route = assertRoute(record.route, `${path}.route`);
-  const sessionId = requiredString(record.sessionId, `${path}.sessionId`);
+  const sessionId = stringField(record, "sessionId", path);
   if (sessionId !== route.sessionId) {
     fail(
       "ERR_PANE_OWNERSHIP",
@@ -441,16 +609,91 @@ const assertTerminalSession = (
   return {
     sessionId,
     route,
-    configId: requiredString(record.configId, `${path}.configId`),
+    configId: stringField(record, "configId", path),
     columns: requiredInteger(record.columns, `${path}.columns`, 1),
     rows: requiredInteger(record.rows, `${path}.rows`, 1),
     attachState: oneOf(
       record.attachState,
       `${path}.attachState`,
       "ERR_TYPE",
-      ATTACH_STATES,
+      TERMINAL_ATTACH_STATES,
     ),
     leasedBy: nullableString(record.leasedBy, `${path}.leasedBy`),
+  };
+};
+
+const assertRequest = (value: unknown, path: string): RequestSnapshot => {
+  const record = requiredRecord(value, path);
+  const request: RequestSnapshot = {
+    request: assertRequestRef(record.request, `${path}.request`),
+    paneId: nullableString(record.paneId, `${path}.paneId`),
+    kind: oneOf(record.kind, `${path}.kind`, "ERR_REQUEST_KIND", ["ask", "permit"] as const),
+    text: stringField(record, "text", path),
+    command: nullableString(record.command, `${path}.command`),
+    scope: nullableString(record.scope, `${path}.scope`),
+    status: oneOf(record.status, `${path}.status`, "ERR_TYPE", REQUEST_STATUSES),
+  };
+  // 管理区条目的种类必须与它引用的请求一致。
+  if (request.kind !== request.request.kind) {
+    fail(
+      "ERR_REQUEST_KIND",
+      `${path}.kind`,
+      "must equal the kind of the request ref",
+    );
+  }
+  return request;
+};
+
+const assertArtifact = (value: unknown, path: string): ArtifactSnapshot => {
+  const record = requiredRecord(value, path);
+  return {
+    artifactId: stringField(record, "artifactId", path),
+    nodeId: stringField(record, "nodeId", path),
+    attemptId: stringField(record, "attemptId", path),
+    path: stringField(record, "path", path),
+    sha256: stringField(record, "sha256", path),
+    verified: requiredBoolean(record.verified, `${path}.verified`),
+  };
+};
+
+const assertDelivery = (value: unknown, path: string): DeliverySnapshot | null => {
+  if (value === null) return null;
+  const record = requiredRecord(value, path);
+  const delivery: DeliverySnapshot = {
+    status: oneOf(record.status, `${path}.status`, "ERR_TYPE", DELIVERY_STATUSES),
+    pending: requiredInteger(record.pending, `${path}.pending`, 0),
+    deletions: requiredInteger(record.deletions, `${path}.deletions`, 0),
+    items: requiredArray(record.items, `${path}.items`).map((item, index) => {
+      const at = `${path}.items[${index}]`;
+      const entry = requiredRecord(item, at);
+      return {
+        path: requiredString(entry.path, `${at}.path`),
+        mode: oneOf(entry.mode, `${at}.mode`, "ERR_TYPE", ["create", "replace"] as const),
+        status: oneOf(entry.status, `${at}.status`, "ERR_TYPE", ["ready", "conflict"] as const),
+      };
+    }),
+  };
+  if (record.detail !== undefined) {
+    delivery.detail = requiredString(record.detail, `${path}.detail`);
+  }
+  // 待写回数必须与清单一致：前端据此显示“还有几个文件”。
+  if (delivery.pending !== delivery.items.length) {
+    fail("ERR_RANGE", `${path}.pending`, "must equal the number of items");
+  }
+  return delivery;
+};
+
+const assertAudit = (value: unknown, path: string): AuditSummary => {
+  const record = requiredRecord(value, path);
+  // stops 允许 null：后端没有记录停止次数时它就是 null，不得伪造为 0。
+  const stops =
+    record.stops === null
+      ? null
+      : requiredInteger(record.stops, `${path}.stops`, 0);
+  return {
+    denials: requiredInteger(record.denials, `${path}.denials`, 0),
+    decisions: requiredInteger(record.decisions, `${path}.decisions`, 0),
+    stops,
   };
 };
 
@@ -475,10 +718,13 @@ const assertLease = (value: unknown, path: string): TakeoverLease => {
 const assertReceipt = (value: unknown, path: string): CommandReceipt => {
   const record = requiredRecord(value, path);
   const receipt: CommandReceipt = {
-    commandId: requiredString(record.commandId, `${path}.commandId`),
+    commandId: stringField(record, "commandId", path),
+    type: commandNameField(record, path),
     acceptedAt: requiredTime(record.acceptedAt, `${path}.acceptedAt`),
     completedAt:
-      record.completedAt === null ? null : requiredTime(record.completedAt, `${path}.completedAt`),
+      record.completedAt === null
+        ? null
+        : requiredTime(record.completedAt, `${path}.completedAt`),
     status: oneOf(record.status, `${path}.status`, "ERR_TYPE", RECEIPT_STATUSES),
     detail: nullableString(record.detail, `${path}.detail`),
     code: nullableString(record.code, `${path}.code`),
@@ -494,132 +740,53 @@ const assertReceipt = (value: unknown, path: string): CommandReceipt => {
   if (settled && receipt.completedAt === null) {
     fail("ERR_RECEIPT_STATE", `${path}.completedAt`, "a settled receipt requires completedAt");
   }
+  // 拒绝或失败的回执必须带稳定错误码，供客户端区分原因。
+  if ((receipt.status === "rejected" || receipt.status === "failed") && receipt.code === null) {
+    fail("ERR_RECEIPT_STATE", `${path}.code`, "a rejected or failed receipt requires a code");
+  }
   return receipt;
 };
 
-const assertStringList = (value: unknown, path: string): string[] =>
-  requiredArray(value, path).map((item, index) =>
-    requiredString(item, `${path}[${index}]`),
-  );
-
-const assertArtifact = (value: unknown, path: string): ArtifactRef => {
-  const record = requiredRecord(value, path);
-  const artifact: ArtifactRef = {
-    id: requiredString(record.id, `${path}.id`),
-    runId: requiredString(record.runId, `${path}.runId`),
-    nodeId: requiredString(record.nodeId, `${path}.nodeId`),
-    attemptId: requiredString(record.attemptId, `${path}.attemptId`),
-    parentArtifactIds: assertStringList(
-      record.parentArtifactIds,
-      `${path}.parentArtifactIds`,
-    ),
-    sha256: requiredString(record.sha256, `${path}.sha256`),
-    purposePath: requiredString(record.purposePath, `${path}.purposePath`),
-    storagePath: requiredString(record.storagePath, `${path}.storagePath`),
-    acceptanceEvidence: assertStringList(
-      record.acceptanceEvidence,
-      `${path}.acceptanceEvidence`,
-    ),
-    verified: requiredBoolean(record.verified, `${path}.verified`),
-  };
-  // 可选字段：给出时必须类型正确；mode 为 replace 时才有替换前指纹。
-  if (record.mode !== undefined) {
-    artifact.mode = oneOf(record.mode, `${path}.mode`, "ERR_TYPE", [
-      "create",
-      "replace",
-    ] as const);
-  }
-  if (record.expectedBeforeSha256 !== undefined) {
-    artifact.expectedBeforeSha256 = nullableString(
-      record.expectedBeforeSha256,
-      `${path}.expectedBeforeSha256`,
-    );
-  }
-  return artifact;
-};
-
-const assertRun = (value: unknown, path: string): RunSnapshot => {
-  const record = requiredRecord(value, path);
-  const runId = requiredString(record.runId, `${path}.runId`);
-  const run: RunSnapshot = {
-    runId,
-    graphId: requiredString(record.graphId, `${path}.graphId`),
-    graphRevision: requiredInteger(record.graphRevision, `${path}.graphRevision`, 1),
-    revision: requiredInteger(record.revision, `${path}.revision`, 1),
-    status: oneOf(record.status, `${path}.status`, "ERR_TYPE", RUN_STATUSES),
-    panes: requiredArray(record.panes, `${path}.panes`).map((item, index) =>
-      assertPane(item, `${path}.panes[${index}]`),
-    ),
-    nodes: requiredArray(record.nodes, `${path}.nodes`).map((item, index) => {
-      const at = `${path}.nodes[${index}]`;
-      const node = requiredRecord(item, at);
-      return {
-        nodeId: requiredString(node.nodeId, `${at}.nodeId`),
-        attemptId: requiredString(node.attemptId, `${at}.attemptId`),
-        revision: requiredInteger(node.revision, `${at}.revision`, 1),
-        status: oneOf(node.status, `${at}.status`, "ERR_TYPE", NODE_STATUSES),
-        paneIds: assertStringList(node.paneIds, `${at}.paneIds`),
-        artifactIds: assertStringList(node.artifactIds, `${at}.artifactIds`),
-      };
-    }),
-    artifacts: requiredArray(record.artifacts, `${path}.artifacts`).map((item, index) =>
-      assertArtifact(item, `${path}.artifacts[${index}]`),
-    ),
-  };
-  // 产物必须属于本次运行：别的运行的产物不能混进这份快照。
-  for (const [index, artifact] of run.artifacts.entries()) {
-    if (artifact.runId !== runId) {
-      fail(
-        "ERR_PANE_OWNERSHIP",
-        `${path}.artifacts[${index}].runId`,
-        "artifact belongs to another run",
-      );
-    }
-  }
-  return run;
-};
-
 /**
- * 快照结构校验。逐字段收紧，再核对互相引用：窗格、会话、终端会话与
- * 待处理请求之间不得出现悬空引用或自相矛盾的来源。
+ * 快照结构校验。逐字段收紧，再核对互相引用，最后用能力规则复核每个窗格：
+ * 窗格声明的 capabilities 必须恰好等于后端按证据、授权与当前请求算出的
+ * 结果，前端看到的“可以做什么”因此永远有真实依据。
  */
 export function assertBackendSnapshot(value: unknown): BackendSnapshot {
   const record = requiredRecord(value, "$");
-  const contractVersion = requiredInteger(
-    record.contractVersion,
-    "contractVersion",
-    0,
-  );
+  const contractVersion = requiredInteger(record.contractVersion, "contractVersion", 0);
   if (contractVersion !== BACKEND_CONTRACT_VERSION) {
-    fail(
-      "ERR_CONTRACT_VERSION",
-      "contractVersion",
-      `must be ${BACKEND_CONTRACT_VERSION}`,
-    );
+    fail("ERR_CONTRACT_VERSION", "contractVersion", `must be ${BACKEND_CONTRACT_VERSION}`);
   }
   const projectId = requiredString(record.projectId, "projectId");
+  const agents = requiredRecord(record.agents, "agents");
   const snapshot: BackendSnapshot = {
     contractVersion,
     projectId,
     revision: requiredInteger(record.revision, "revision", 0),
     lastSeq: requiredInteger(record.lastSeq, "lastSeq", 0),
     generatedAt: requiredTime(record.generatedAt, "generatedAt"),
-    graph:
-      record.graph === null
-        ? null
-        : (() => {
-            const graph = requiredRecord(record.graph, "graph");
-            return {
-              graphId: requiredString(graph.graphId, "graph.graphId"),
-              revision: requiredInteger(graph.revision, "graph.revision", 1),
-              state: oneOf(graph.state, "graph.state", "ERR_TYPE", GRAPH_STATES),
-              hash: nullableString(graph.hash, "graph.hash"),
-              objective: requiredString(graph.objective, "graph.objective"),
-              nodeIds: assertStringList(graph.nodeIds, "graph.nodeIds"),
-            };
-          })(),
+    project: assertProject(record.project, "project"),
+    agents: {
+      member: assertAgentRef(agents.member, "agents.member"),
+      lead: assertAgentRef(agents.lead, "agents.lead"),
+    },
+    configs: requiredArray(record.configs, "configs").map((item, index) =>
+      assertCapabilitySet(item, `configs[${index}]`),
+    ),
+    graph: assertGraph(record.graph, "graph"),
+    run: assertRun(record.run, "run"),
     runs: requiredArray(record.runs, "runs").map((item, index) =>
-      assertRun(item, `runs[${index}]`),
+      assertRunListItem(item, `runs[${index}]`),
+    ),
+    nodes: requiredArray(record.nodes, "nodes").map((item, index) =>
+      assertNodeState(item, `nodes[${index}]`),
+    ),
+    authorisations: requiredArray(record.authorisations, "authorisations").map((item, index) =>
+      assertAuthorisation(item, `authorisations[${index}]`),
+    ),
+    panes: requiredArray(record.panes, "panes").map((item, index) =>
+      assertPane(item, `panes[${index}]`),
     ),
     sessions: requiredArray(record.sessions, "sessions").map((item, index) =>
       assertSession(item, `sessions[${index}]`),
@@ -627,54 +794,14 @@ export function assertBackendSnapshot(value: unknown): BackendSnapshot {
     terminals: requiredArray(record.terminals, "terminals").map((item, index) =>
       assertTerminalSession(item, `terminals[${index}]`),
     ),
-    pendingRequests: requiredArray(
-      record.pendingRequests,
-      "pendingRequests",
-    ).map((item, index) =>
-      assertPendingRequest(item, `pendingRequests[${index}]`),
+    requests: requiredArray(record.requests, "requests").map((item, index) =>
+      assertRequest(item, `requests[${index}]`),
     ),
-    delivery:
-      record.delivery === null
-        ? null
-        : (() => {
-            const delivery = requiredRecord(record.delivery, "delivery");
-            return {
-              status: oneOf(
-                delivery.status,
-                "delivery.status",
-                "ERR_TYPE",
-                DELIVERY_STATUSES,
-              ),
-              pending: requiredInteger(delivery.pending, "delivery.pending", 0),
-              deletions: requiredInteger(delivery.deletions, "delivery.deletions", 0),
-              detail: nullableString(delivery.detail, "delivery.detail") ?? undefined,
-              items: requiredArray(delivery.items, "delivery.items").map(
-                (item, itemIndex) => {
-                  const at = `delivery.items[${itemIndex}]`;
-                  const entry = requiredRecord(item, at);
-                  return {
-                    path: requiredString(entry.path, `${at}.path`),
-                    mode: oneOf(entry.mode, `${at}.mode`, "ERR_TYPE", [
-                      "create",
-                      "replace",
-                    ] as const),
-                    status: oneOf(entry.status, `${at}.status`, "ERR_TYPE", [
-                      "ready",
-                      "conflict",
-                    ] as const),
-                  };
-                },
-              ),
-            };
-          })(),
-    audit: (() => {
-      const audit = requiredRecord(record.audit, "audit");
-      return {
-        denials: requiredInteger(audit.denials, "audit.denials", 0),
-        decisions: requiredInteger(audit.decisions, "audit.decisions", 0),
-        stops: requiredInteger(audit.stops, "audit.stops", 0),
-      };
-    })(),
+    artifacts: requiredArray(record.artifacts, "artifacts").map((item, index) =>
+      assertArtifact(item, `artifacts[${index}]`),
+    ),
+    delivery: assertDelivery(record.delivery, "delivery"),
+    audit: assertAudit(record.audit, "audit"),
     receipts: requiredArray(record.receipts, "receipts").map((item, index) =>
       assertReceipt(item, `receipts[${index}]`),
     ),
@@ -683,211 +810,307 @@ export function assertBackendSnapshot(value: unknown): BackendSnapshot {
     ),
   };
 
-  /* ---- 互相引用核对 ---- */
-
-  const runIds = new Set<string>();
-  snapshot.runs.forEach((run, index) => {
-    if (runIds.has(run.runId)) {
-      fail("ERR_TYPE", `runs[${index}].runId`, "run id must be unique in a snapshot");
-    }
-    runIds.add(run.runId);
-  });
-
-  const sessionById = new Map<string, SessionSnapshot>();
-  snapshot.sessions.forEach((session, index) => {
-    if (sessionById.has(session.sessionId)) {
-      fail("ERR_TYPE", `sessions[${index}].sessionId`, "session id must be unique in a snapshot");
-    }
-    if (session.route.projectId !== projectId) {
-      fail(
-        "ERR_PROJECT_MISMATCH",
-        `sessions[${index}].route.projectId`,
-        "session belongs to another project",
-      );
-    }
-    sessionById.set(session.sessionId, session);
-  });
-
-  // 窗格：必须引用一个真实会话，且来源与该会话一致。
-  const paneIds = new Set<string>();
-  for (const [runIndex, run] of snapshot.runs.entries()) {
-    for (const [paneIndex, pane] of run.panes.entries()) {
-      const at = `runs[${runIndex}].panes[${paneIndex}]`;
-      if (paneIds.has(pane.id)) {
-        fail("ERR_TYPE", `${at}.id`, "pane id must be unique in a snapshot");
-      }
-      paneIds.add(pane.id);
-      const session = sessionById.get(pane.sessionId);
-      if (!session) {
-        fail("ERR_UNKNOWN_SESSION", `${at}.sessionId`, "pane references an unknown session");
-      }
-      if (pane.source !== session.source) {
-        fail(
-          "ERR_PANE_OWNERSHIP",
-          `${at}.source`,
-          "pane source must match its session source",
-        );
-      }
-      if (!sameRoute(pane.route, session.route)) {
-        fail(
-          "ERR_PANE_OWNERSHIP",
-          `${at}.route`,
-          "pane route must repeat its session route exactly",
-        );
-      }
-      // 只有终端窗格才带接入状态；其他来源带了就是自相矛盾。
-      const expectsTerminal = pane.source === "terminal";
-      if (expectsTerminal && pane.terminal === null) {
-        fail("ERR_PANE_OWNERSHIP", `${at}.terminal`, "a terminal pane requires terminal state");
-      }
-      if (!expectsTerminal && pane.terminal !== null) {
-        fail("ERR_PANE_OWNERSHIP", `${at}.terminal`, "only terminal panes carry terminal state");
-      }
-      // 结果型窗格才有最终文本。
-      if (pane.source !== "result-only" && pane.resultText !== null) {
-        fail("ERR_PANE_OWNERSHIP", `${at}.resultText`, "only result-only panes carry resultText");
-      }
-    }
+  if (snapshot.project.projectId !== projectId) {
+    fail("ERR_PROJECT_MISMATCH", "project.projectId", "must repeat the top-level projectId");
   }
 
-  // 终端会话：必须对应一个来源为 terminal 的窗格，接入状态与窗格一致。
-  for (const [index, terminal] of snapshot.terminals.entries()) {
-    const at = `terminals[${index}]`;
-    const session = sessionById.get(terminal.sessionId);
-    if (!session || session.source !== "terminal") {
-      fail("ERR_UNKNOWN_SESSION", `${at}.sessionId`, "terminal references an unknown terminal session");
-    }
-    const owner = snapshot.runs
-      .flatMap((run) => run.panes)
-      .find((pane) => pane.sessionId === terminal.sessionId);
-    if (!owner || owner.source !== "terminal") {
-      fail("ERR_PANE_OWNERSHIP", `${at}.sessionId`, "no terminal pane owns this terminal session");
-    }
-    if (owner.terminal?.attachState !== terminal.attachState) {
-      fail(
-        "ERR_PANE_OWNERSHIP",
-        `${at}.attachState`,
-        "terminal attachState must match its owning pane",
-      );
-    }
-  }
-
-  // 待处理请求：只能挂在拥有该请求会话的窗格上，且必须是结构化窗格。
-  for (const [index, pending] of snapshot.pendingRequests.entries()) {
-    const at = `pendingRequests[${index}]`;
-    const pane = snapshot.runs
-      .flatMap((run) => run.panes)
-      .find((item) => item.id === pending.paneId);
-    if (!pane) {
-      fail("ERR_PANE_OWNERSHIP", `${at}.paneId`, "pending request references an unknown pane");
-    }
-    if (pane.source !== "structured") {
-      // 终端画面上的提示只能是人工接管，绝不能变成结构化请求。
-      fail(
-        "ERR_PANE_SOURCE",
-        `${at}.paneId`,
-        "pending requests belong to structured panes only",
-      );
-    }
-    if (!sameRoute(pane.route, pending.request)) {
-      fail(
-        "ERR_REQUEST_SCOPE",
-        `${at}.request`,
-        "must repeat the owning pane route exactly",
-      );
-    }
-  }
-
-  // 窗格里内嵌的待处理请求必须与顶层列表一致：同一个请求键只出现一次。
-  const allPanes = snapshot.runs.flatMap((run) => run.panes);
-  const embeddedKeys = new Set<string>();
-  for (const pane of allPanes) {
-    for (const pending of pane.pendingRequests) {
-      if (pane.source !== "structured") {
-        fail(
-          "ERR_PANE_SOURCE",
-          `${pane.id}.pendingRequests`,
-          "pane pending requests belong to structured panes only",
-        );
-      }
-      if (!sameRoute(pane.route, pending.request)) {
-        fail(
-          "ERR_REQUEST_SCOPE",
-          `${pane.id}.pendingRequests`,
-          "must repeat the owning pane route exactly",
-        );
-      }
-      if (pending.paneId !== pane.id) {
-        fail("ERR_PANE_OWNERSHIP", `${pane.id}.pendingRequests`, "must name its owning pane");
-      }
-      const key = requestKey(pending.request);
-      if (embeddedKeys.has(key)) {
-        fail("ERR_REQUEST_SCOPE", `${pane.id}.pendingRequests`, "request is pending in two panes");
-      }
-      embeddedKeys.add(key);
-    }
-  }
-  for (const [index, pending] of snapshot.pendingRequests.entries()) {
-    if (!embeddedKeys.has(requestKey(pending.request))) {
-      fail(
-        "ERR_REQUEST_SCOPE",
-        `pendingRequests[${index}]`,
-        "must also be listed by its owning pane",
-      );
-    }
-  }
-
-  // 节点引用的窗格必须存在；窗格必须属于它所在的运行。
-  snapshot.runs.forEach((run, runIndex) => {
-    run.nodes.forEach((node, nodeIndex) => {
-      node.paneIds.forEach((paneId, paneIndex) => {
-        if (!paneIds.has(paneId)) {
-          fail(
-            "ERR_PANE_OWNERSHIP",
-            `runs[${runIndex}].nodes[${nodeIndex}].paneIds[${paneIndex}]`,
-            "node references an unknown pane",
-          );
-        }
-      });
-    });
-    run.panes.forEach((pane, paneIndex) => {
-      if (pane.runId !== run.runId) {
-        fail(
-          "ERR_PANE_OWNERSHIP",
-          `runs[${runIndex}].panes[${paneIndex}].runId`,
-          "pane belongs to another run",
-        );
-      }
-    });
-  });
-
-  // 租约只能指向一个真实的终端会话。
-  const terminalIds = new Set(
-    snapshot.terminals.map((terminal) => terminal.sessionId),
-  );
-  snapshot.leases.forEach((lease, index) => {
-    if (!terminalIds.has(lease.sessionId)) {
-      fail(
-        "ERR_UNKNOWN_SESSION",
-        `leases[${index}].sessionId`,
-        "lease references an unknown terminal session",
-      );
-    }
-  });
-
+  crossReference(snapshot);
   return snapshot;
 }
 
+/* ---- 互相引用核对 ---- */
+
+const uniqueIndex = <T>(
+  items: readonly T[],
+  keyOf: (item: T) => string,
+  path: string,
+  field: string,
+  message: string,
+): Map<string, T> => {
+  const index = new Map<string, T>();
+  items.forEach((item, i) => {
+    const key = keyOf(item);
+    if (index.has(key)) fail("ERR_TYPE", `${path}[${i}].${field}`, message);
+    index.set(key, item);
+  });
+  return index;
+};
+
+const crossReference = (snapshot: BackendSnapshot): void => {
+  const { run, graph } = snapshot;
+
+  const paneIds = uniqueIndex(snapshot.panes, (pane) => pane.paneId, "panes", "paneId", "pane id must be unique in a snapshot");
+  const sessions = uniqueIndex(snapshot.sessions, (session) => session.sessionId, "sessions", "sessionId", "session id must be unique in a snapshot");
+  const nodes = uniqueIndex(snapshot.nodes, (node) => node.nodeId, "nodes", "nodeId", "node id must be unique in a snapshot");
+  const auths = uniqueIndex(snapshot.authorisations, (auth) => auth.nodeId, "authorisations", "nodeId", "authorisation must be unique per node");
+  const configs = uniqueIndex(snapshot.configs, (config) => config.configId, "configs", "configId", "config id must be unique in a snapshot");
+  uniqueIndex(snapshot.runs, (item) => item.runId, "runs", "runId", "run id must be unique in a snapshot");
+  const terminals = uniqueIndex(snapshot.terminals, (terminal) => terminal.sessionId, "terminals", "sessionId", "terminal session id must be unique in a snapshot");
+
+  snapshot.sessions.forEach((session, index) => {
+    if (session.route.projectId !== snapshot.projectId) {
+      fail("ERR_PROJECT_MISMATCH", `sessions[${index}].route.projectId`, "session belongs to another project");
+    }
+  });
+
+  /* ---- 运行：没有运行时不得带任何属于运行的东西 ---- */
+  if (run === null) {
+    if (snapshot.panes.length > 0) fail("ERR_PANE_OWNERSHIP", "panes[0]", "a snapshot without a run must not carry panes");
+    if (snapshot.nodes.length > 0) fail("ERR_PANE_OWNERSHIP", "nodes[0]", "a snapshot without a run must not carry nodes");
+    if (snapshot.requests.length > 0) fail("ERR_REQUEST_SCOPE", "requests[0]", "a snapshot without a run must not carry requests");
+    if (snapshot.terminals.length > 0) fail("ERR_PANE_OWNERSHIP", "terminals[0]", "a snapshot without a run must not carry terminals");
+    return;
+  }
+  // 选中的运行必须在全部运行的列表里。
+  if (!snapshot.runs.some((item) => item.runId === run.runId)) {
+    fail("ERR_UNKNOWN_RUN", "run.runId", "the selected run is not in the runs list");
+  }
+
+  /* ---- 节点、授权与任务图 ---- */
+  if (graph !== null) {
+    if (run.graphId !== graph.graphId) {
+      fail("ERR_PANE_OWNERSHIP", "run.graphId", "must equal the snapshot graph id");
+    }
+    if (graph.state !== "confirmed") {
+      fail("ERR_PANE_OWNERSHIP", "graph.state", "a run can only be drawn from a confirmed graph");
+    }
+    const graphNodes = new Set(graph.nodes.map((node) => node.nodeId));
+    snapshot.nodes.forEach((node, index) => {
+      if (!graphNodes.has(node.nodeId)) {
+        fail("ERR_UNKNOWN_NODE", `nodes[${index}].nodeId`, "run node is not in the graph");
+      }
+      const definition = graph.nodes.find((item) => item.nodeId === node.nodeId);
+      // 运行态节点的读写范围不得大于任务图给它的范围：后端不能凭快照扩大授权。
+      if (definition && (definition.readScopes.join("\u0000") !== node.readScopes.join("\u0000") || definition.writeScopes.join("\u0000") !== node.writeScopes.join("\u0000"))) {
+        fail("ERR_PANE_OWNERSHIP", `nodes[${index}]`, "node scopes must equal the graph definition");
+      }
+      for (const dependency of node.dependsOn) {
+        if (!graphNodes.has(dependency)) {
+          fail("ERR_UNKNOWN_NODE", `nodes[${index}].dependsOn`, "depends on a node that is not in the graph");
+        }
+      }
+    });
+  }
+
+  /* ---- 窗格：会话、节点、授权、配置，以及能力规则 ---- */
+  snapshot.panes.forEach((pane, index) => {
+    const at = `panes[${index}]`;
+    if (pane.runId !== run.runId) {
+      fail("ERR_PANE_OWNERSHIP", `${at}.runId`, `pane belongs to run ${pane.runId}, snapshot is ${run.runId}`);
+    }
+    const session = sessions.get(pane.sessionId);
+    if (!session) fail("ERR_UNKNOWN_SESSION", `${at}.sessionId`, "pane references an unknown session");
+    if (session.source !== pane.source) {
+      fail("ERR_PANE_OWNERSHIP", `${at}.source`, "pane source must match its session source");
+    }
+    if (session.route.runId !== run.runId || session.route.nodeId !== pane.nodeId || session.route.attemptId !== pane.attemptId) {
+      fail("ERR_PANE_OWNERSHIP", `${at}.sessionId`, "pane identity must repeat its session route");
+    }
+    if (session.agentId !== pane.agentId) {
+      fail("ERR_PANE_OWNERSHIP", `${at}.agentId`, "pane agent must match its session agent");
+    }
+    if (session.inputEnabled !== pane.inputEnabled) {
+      fail("ERR_PANE_OWNERSHIP", `${at}.inputEnabled`, "pane input state must match its session");
+    }
+    const node = nodes.get(pane.nodeId);
+    if (!node) {
+      fail("ERR_UNKNOWN_NODE", `${at}.nodeId`, "pane belongs to a node that is not part of this run");
+    }
+    if (!node.attemptIds.includes(pane.attemptId)) {
+      fail("ERR_PANE_OWNERSHIP", `${at}.attemptId`, "pane attempt is not one of its node's attempts");
+    }
+    if (!node.paneIds.includes(pane.paneId)) {
+      fail("ERR_PANE_OWNERSHIP", `${at}.paneId`, "pane is not listed by its node");
+    }
+
+    // 能力规则：窗格声明的能力必须恰好等于后端按真实依据算出的结果。
+    const auth = auths.get(pane.nodeId);
+    if (!auth) {
+      fail("ERR_PANE_OWNERSHIP", `${at}.nodeId`, "pane node has no authorisation");
+    }
+    const config = configs.get(auth.configId);
+    if (!config) fail("ERR_UNKNOWN_CONFIG", `${at}.nodeId`, "pane node authorisation references an unknown config");
+    // 能力只看证据与授权，不看此刻有没有待决请求（见 capabilitiesFor 的说明）。
+    const expected = capabilitiesFor({ config, auth, inputEnabled: pane.inputEnabled, source: pane.source });
+    const declared = [...pane.capabilities].sort().join("\u0000");
+    if (declared !== [...expected].sort().join("\u0000")) {
+      fail(
+        "ERR_PANE_CAPABILITY",
+        `${at}.capabilities`,
+        `must equal the backend rule [${expected.join(", ")}]; got [${pane.capabilities.join(", ")}]`,
+      );
+    }
+    // 输入已开启的窗格必须先允许开启输入，否则前端无法把它关回去。
+    if (pane.inputEnabled && !pane.capabilities.includes("send")) {
+      fail("ERR_PANE_CAPABILITY", `${at}.inputEnabled`, "input is enabled on a pane that may not enable input");
+    }
+  });
+
+  /* ---- 终端：窗格、终端会话与接入状态三处必须一致 ---- */
+  snapshot.panes.forEach((pane, index) => {
+    const at = `panes[${index}]`;
+    const isTerminal = pane.source === "terminal";
+    if (isTerminal !== (pane.attach !== "detached")) {
+      fail("ERR_PANE_OWNERSHIP", `${at}.attach`, "only terminal panes are observing or taken-over");
+    }
+    if (!isTerminal && pane.screen !== null) {
+      fail("ERR_PANE_OWNERSHIP", `${at}.screen`, "only terminal panes carry a screen");
+    }
+    if (pane.manualTakeover && !isTerminal) {
+      fail("ERR_PANE_OWNERSHIP", `${at}.manualTakeover`, "only terminal panes can require manual takeover");
+    }
+    const terminal = terminals.get(pane.sessionId);
+    if (isTerminal && !terminal) {
+      fail("ERR_UNKNOWN_SESSION", `${at}.sessionId`, "terminal pane has no terminal session");
+    }
+    if (!isTerminal && terminal) {
+      fail("ERR_PANE_OWNERSHIP", `${at}.source`, "a terminal session is shown by a non-terminal pane");
+    }
+    if (terminal) {
+      const expectedAttach = terminal.leasedBy === null ? "observing" : "taken-over";
+      if (pane.attach !== expectedAttach) {
+        fail("ERR_PANE_OWNERSHIP", `${at}.attach`, `must be ${expectedAttach} for a terminal session`);
+      }
+      if (pane.operator !== terminal.leasedBy) {
+        fail("ERR_PANE_OWNERSHIP", `${at}.operator`, "must equal the terminal session's lease holder");
+      }
+      if (pane.manualTakeover !== (terminal.attachState === "manual-takeover")) {
+        fail("ERR_PANE_OWNERSHIP", `${at}.manualTakeover`, "must reflect the terminal attachState");
+      }
+      if (pane.screen && (pane.screen.columns !== terminal.columns || pane.screen.rows !== terminal.rows)) {
+        fail("ERR_PANE_OWNERSHIP", `${at}.screen`, "screen size must equal the terminal size");
+      }
+    }
+  });
+  snapshot.terminals.forEach((terminal, index) => {
+    const session = sessions.get(terminal.sessionId);
+    if (!session || session.source !== "terminal") {
+      fail("ERR_UNKNOWN_SESSION", `terminals[${index}].sessionId`, "terminal references an unknown terminal session");
+    }
+    if (session && !sameRoute(session.route, terminal.route)) {
+      fail("ERR_PANE_OWNERSHIP", `terminals[${index}].route`, "terminal route must repeat its session route");
+    }
+    if (terminal.leasedBy !== null && terminal.attachState === "observe") {
+      fail("ERR_PANE_OWNERSHIP", `terminals[${index}].attachState`, "a leased terminal is not in observe state");
+    }
+  });
+
+  /* ---- 请求：归属窗格、路由一致、内外两份列表一致 ---- */
+  const embedded = new Map<string, string>();
+  snapshot.panes.forEach((pane, index) => {
+    pane.pendingApprovals.forEach((approval, approvalIndex) => {
+      const at = `panes[${index}].pendingApprovals[${approvalIndex}]`;
+      if (pane.source !== "structured") {
+        // 终端画面上的提示只能是人工接管，绝不能变成结构化请求。
+        fail("ERR_PANE_SOURCE", at, "pending approvals belong to structured panes only");
+      }
+      const ref = approval.ref;
+      if (ref.runId !== pane.runId || ref.nodeId !== pane.nodeId || ref.attemptId !== pane.attemptId || ref.sessionId !== pane.sessionId) {
+        fail("ERR_REQUEST_SCOPE", `${at}.ref`, "must repeat the owning pane identity");
+      }
+      const key = requestKey(ref);
+      if (embedded.has(key)) fail("ERR_REQUEST_SCOPE", at, "request is pending in two panes");
+      embedded.set(key, pane.paneId);
+    });
+  });
+  snapshot.requests.forEach((request, index) => {
+    const at = `requests[${index}]`;
+    const ref = request.request;
+    if (ref.projectId !== snapshot.projectId) {
+      fail("ERR_PROJECT_MISMATCH", `${at}.request.projectId`, "request belongs to another project");
+    }
+    if (ref.runId !== run.runId) {
+      fail("ERR_REQUEST_SCOPE", `${at}.request.runId`, `request belongs to run ${ref.runId}, snapshot is ${run.runId}`);
+    }
+    const key = requestKey(ref);
+    const owner = embedded.get(key);
+    if (request.paneId === null) {
+      // 不属于任何窗格的请求（Lead 转发、仅结果运行）不得同时嵌在某个窗格里。
+      if (owner !== undefined) fail("ERR_REQUEST_SCOPE", `${at}.paneId`, "request is embedded in a pane but listed with paneId null");
+      return;
+    }
+    const pane = paneIds.get(request.paneId);
+    if (!pane) fail("ERR_PANE_OWNERSHIP", `${at}.paneId`, "request references an unknown pane");
+    if (owner !== request.paneId) {
+      fail("ERR_REQUEST_SCOPE", `${at}.paneId`, "request must be embedded in the pane that owns it");
+    }
+    if (pane.source !== "structured") {
+      fail("ERR_PANE_SOURCE", `${at}.paneId`, "requests belong to structured panes only");
+    }
+    if (ref.nodeId !== pane.nodeId || ref.attemptId !== pane.attemptId || ref.sessionId !== pane.sessionId) {
+      fail("ERR_REQUEST_SCOPE", `${at}.request`, "must repeat the owning pane identity");
+    }
+    // 请求必须挂在该会话当前的一次尝试上：旧尝试上的请求已经失效。
+    const session = sessions.get(ref.sessionId);
+    if (!session) fail("ERR_UNKNOWN_SESSION", `${at}.request.sessionId`, "request references an unknown session");
+    if (session && session.connectionEpoch !== ref.connectionEpoch) {
+      fail("ERR_CONNECTION_EPOCH", `${at}.request.connectionEpoch`, "request is from a previous connection");
+    }
+  });
+
+  /* ---- 产物与租约 ---- */
+  snapshot.artifacts.forEach((artifact, index) => {
+    const node = nodes.get(artifact.nodeId);
+    if (!node) fail("ERR_UNKNOWN_NODE", `artifacts[${index}].nodeId`, "artifact belongs to a node that is not part of this run");
+    if (node && !node.artifactIds.includes(artifact.artifactId)) {
+      fail("ERR_PANE_OWNERSHIP", `artifacts[${index}].artifactId`, "artifact is not listed by its node");
+    }
+    if (node && !node.attemptIds.includes(artifact.attemptId)) {
+      fail("ERR_PANE_OWNERSHIP", `artifacts[${index}].attemptId`, "artifact attempt is not one of its node's attempts");
+    }
+  });
+  snapshot.leases.forEach((lease, index) => {
+    const terminal = terminals.get(lease.sessionId);
+    if (!terminal) {
+      fail("ERR_UNKNOWN_SESSION", `leases[${index}].sessionId`, "lease references an unknown terminal session");
+    }
+    // 生效的租约必须与终端会话、窗格三处的持有者一致。
+    if (lease.releasedAt === null && terminal && terminal.leasedBy !== lease.owner) {
+      fail("ERR_PANE_OWNERSHIP", `leases[${index}].owner`, "an active lease must be the terminal session's holder");
+    }
+  });
+  snapshot.terminals.forEach((terminal, index) => {
+    if (terminal.leasedBy === null) return;
+    const held = snapshot.leases.some(
+      (lease) => lease.sessionId === terminal.sessionId && lease.owner === terminal.leasedBy && lease.releasedAt === null,
+    );
+    if (!held) {
+      fail("ERR_TAKEOVER_NOT_OWNER", `terminals[${index}].leasedBy`, "terminal claims a lease holder with no active lease");
+    }
+  });
+};
+
 /* ------------------------------------------------------------------ */
-/* 事件校验                                                             */
+/* 事件                                                                 */
 /* ------------------------------------------------------------------ */
 
 const requiresRequestRef = (kind: string): boolean =>
   kind.startsWith("request.") || kind.startsWith("permission.");
 
+/** 只属于整个运行或项目的事件：前端不把它们归到任何一个窗格。 */
+const RUN_SCOPED_KINDS: ReadonlySet<string> = new Set([
+  "run.started",
+  "run.status",
+  "run.finished",
+  "snapshot.invalidated",
+  "node.status",
+  "task.confirmed",
+]);
+
 /**
- * 事件校验。先沿用 PublicEvent 的信封规则（来源、序号、时间、路由与
- * 请求引用的作用域），再要求带来源标记。
+ * 事件校验。先沿用 PublicEvent 的信封规则（来源、序号、时间、路由与请求
+ * 引用的作用域），再要求带来源标记，并保证事件能被放进正确的窗格。
+ *
+ * 请求事件的原调用引用**只**放在 **payload.requestRef**，这是后端与事件
+ * 信封校验（assertEnvelope）共同使用的唯一字段名：
+ *
+ * - 只带 payload.request 的事件通不过信封校验；
+ * - 同时带 payload.request 的事件在这里被拒绝。两个名字并存，读错字段的
+ *   那一方会静默丢掉请求，而这正是“成员的请求到不了管理区”的原因。
+ *
+ * **前端必须读 `payload.requestRef`。**
+ *
+ * 窗格事件必须带 payload.paneId：前端按它归并，没有就找不到窗格。
  *
  * 终端事件不得携带结构化请求引用：画面文字不能伪装成许可。无法解析的
  * 终端提示只体现为 manual-takeover 状态，不进入请求列表。
@@ -903,19 +1126,36 @@ export function assertBackendEvent(value: unknown): BackendEvent {
       "a terminal event cannot carry a structured request; an unparsed prompt is manual takeover only",
     );
   }
+  // 原调用引用只有一个字段名。payload.request 不是它的别名。
+  if ("request" in event.payload) {
+    fail(
+      "ERR_REQUEST_FIELD",
+      "payload.request",
+      "the original call reference travels in payload.requestRef only; payload.request is not accepted",
+    );
+  }
+  // 窗格事件必须指明归属的窗格，否则前端无处安放。
+  if (!RUN_SCOPED_KINDS.has(event.kind)) {
+    requiredString(event.payload.paneId, "payload.paneId");
+  }
+  // attempt 通道的事件，payload 里若给出会话，必须就是事件路由的那个会话。
+  if (
+    event.channel.kind === "attempt" &&
+    event.payload.sessionId !== undefined &&
+    event.payload.sessionId !== event.channel.route.sessionId
+  ) {
+    fail(
+      "ERR_REQUEST_SCOPE",
+      "payload.sessionId",
+      "must repeat the event channel route sessionId",
+    );
+  }
   return { ...event, source };
 }
 
 /* ------------------------------------------------------------------ */
-/* 窗格归属                                                             */
+/* 归属                                                                 */
 /* ------------------------------------------------------------------ */
-
-/** 命令使用的通道：终端通道、结构化消息通道，或两者皆可。 */
-const usesTerminalChannel = (type: string): boolean =>
-  type.startsWith("terminal.");
-
-const usesMessageChannel = (type: string): boolean =>
-  type === "member.send";
 
 /** 窗格归属校验的结果：命中的窗格及其来源。 */
 export interface PaneOwnership {
@@ -924,50 +1164,33 @@ export interface PaneOwnership {
 }
 
 /**
- * 窗格归属。一个会话的命令只能进入拥有它的那个窗格，且窗格来源必须
- * 支持该命令使用的通道：
+ * 窗格归属。命令只能作用于快照里真实存在的窗格，且窗格来源必须支持该命令：
  *
  * - terminal.* 只能作用于 terminal 窗格；
- * - member.send 只能进入 structured 窗格；
+ * - member.send 只能作用于 structured 窗格；
  * - result-only 窗格既不接消息也不接终端输入。
  *
- * 只按通道设限：停止、撤权、开启输入等管理动作与窗格来源无关，任何
- * 来源的窗格都可以被停止或撤权。
- *
- * 一个会话被多个窗格声明时归属有歧义，同样拒绝，不挑其中一个。
+ * 只按通道设限：停止、重试、撤权、开启输入是管理动作，与窗格来源无关。
  */
 export function assertPaneOwnership(
-  sessionId: unknown,
+  paneId: unknown,
   type: string,
   snapshot: BackendSnapshot,
-  path = "payload.sessionId",
+  path = "payload.paneId",
 ): PaneOwnership {
-  const id = requiredString(sessionId, path);
-  const owners = snapshot.runs.flatMap((run) => run.panes)
-    .filter((pane) => pane.sessionId === id);
-  const pane = owners[0];
+  const id = requiredString(paneId, path);
+  const pane = snapshot.panes.find((item) => item.paneId === id);
   if (!pane) {
-    fail("ERR_UNKNOWN_SESSION", path, "no pane owns this session");
+    fail("ERR_PANE_OWNERSHIP", path, "no pane with this id in the snapshot");
   }
-  if (owners.length > 1) {
-    fail("ERR_PANE_OWNERSHIP", path, "more than one pane claims this session");
-  }
-  // 窗格自报的会话必须与它自己的路由一致，否则这份快照不可信。
-  if (pane.route.sessionId !== id) {
-    fail("ERR_PANE_OWNERSHIP", path, "pane session does not match its own route");
-  }
-  if (usesTerminalChannel(type) && pane.source !== "terminal") {
+  if (type.startsWith("terminal.") && pane.source !== "terminal") {
     fail("ERR_PANE_OWNERSHIP", path, `${type} requires a terminal pane`);
   }
-  if (usesMessageChannel(type) && pane.source !== "structured") {
+  if (type === "member.send" && pane.source !== "structured") {
     fail("ERR_PANE_OWNERSHIP", path, `${type} requires a structured pane`);
   }
-  return { paneId: pane.id, source: pane.source };
+  return { paneId: pane.paneId, source: pane.source };
 }
-
-/* ------------------------------------------------------------------ */
-/* 终端接管归属                                                         */
-/* ------------------------------------------------------------------ */
 
 /** 终端接管归属校验的结果：命中的租约。 */
 export interface TakeoverOwnership {
@@ -977,18 +1200,19 @@ export interface TakeoverOwnership {
 
 /**
  * 终端接管归属（§2.3）。只有当**同一个**客户端持有**这一个**会话的、
- * 未释放的接管租约时，向该终端会话写入才成立。别的客户端的租约、别的
- * 会话的租约、已释放的租约都不授权。
+ * 未释放的接管租约时，向该终端会话**写入输入**才成立。别的客户端的租约、
+ * 别的会话的租约、已释放的租约都不授权。观察与调整尺寸不经过这里。
  */
 export function assertTerminalTakeoverOwnership(
   sessionId: unknown,
   client: unknown,
   leases: readonly TakeoverLease[],
   terminals: readonly TerminalSession[],
-  path = "payload.sessionId",
+  path = "payload.paneId",
+  operatorPath = "payload.operator",
 ): TakeoverOwnership {
   const id = requiredString(sessionId, path);
-  const owner = requiredString(client, "client");
+  const owner = requiredString(client, operatorPath);
   if (!terminals.some((terminal) => terminal.sessionId === id)) {
     fail("ERR_UNKNOWN_SESSION", path, "no terminal session with this id");
   }
@@ -1000,13 +1224,13 @@ export function assertTerminalTakeoverOwnership(
     fail("ERR_TAKEOVER_REQUIRED", path, "no active takeover lease for this session");
   }
   if (!held.some((lease) => lease.owner === owner)) {
-    fail("ERR_TAKEOVER_NOT_OWNER", "client", "the takeover lease belongs to another client");
+    fail("ERR_TAKEOVER_NOT_OWNER", operatorPath, "the takeover lease belongs to another client");
   }
   return { sessionId: id, owner };
 }
 
 /* ------------------------------------------------------------------ */
-/* 命令校验                                                             */
+/* 命令                                                                 */
 /* ------------------------------------------------------------------ */
 
 /** 命令校验所依据的后端状态，由调用方提供。 */
@@ -1024,279 +1248,503 @@ interface CheckScope extends CommandContext {
   client: string | undefined;
 }
 
-/** 按 type 校验后的 payload。 */
-type PayloadCheck = (
+/**
+ * 某一种命令校验后的结果：信封字段加上该命令**已收紧**的 payload。
+ * 它与到达时的 `BackendCommand` 形状相同，区别只在 payload 已经逐项核对过
+ * ——前者是后端可以放心执行的东西。
+ */
+export type CheckedCommand<K extends BackendCommandName = BackendCommandName> = Omit<
+  BackendCommandEnvelope,
+  "type" | "payload"
+> & {
+  type: K;
+  payload: BackendPayloads[K];
+};
+
+/** 每种命令的 payload 校验：收紧并核对该命令自己的字段（它们都在 payload 里）。 */
+type PayloadCheck<K extends BackendCommandName> = (
   payload: Record<string, unknown>,
   scope: CheckScope,
-) => Record<string, unknown>;
-
-const runExists = (runId: string, snapshot: BackendSnapshot, path: string): void => {
-  if (!snapshot.runs.some((run) => run.runId === runId)) {
-    fail("ERR_UNKNOWN_RUN", path, "no run with this id");
-  }
-};
-
-/** 面向某个会话的命令：payload.route 给出完整路由。 */
-const sessionRoute = (
-  payload: Record<string, unknown>,
-  snapshot: BackendSnapshot,
-  sessionId: string,
-): Route => {
-  const route = assertRouteComplete(payload.route, "payload.route");
-  if (route.sessionId !== sessionId) {
-    fail(
-      "ERR_PANE_OWNERSHIP",
-      "payload.route.sessionId",
-      "must repeat the owning pane sessionId exactly",
-    );
-  }
-  const session = snapshot.sessions.find((item) => item.sessionId === sessionId);
-  if (!session || !sameRoute(session.route, route)) {
-    fail("ERR_PANE_OWNERSHIP", "payload.route", "no session owns this route");
-  }
-  runExists(route.runId, snapshot, "payload.route.runId");
-  return route;
-};
-
-/** 连接代次：命令携带的代次必须等于该会话当前的代次。 */
-const liveEpoch = (
-  payload: Record<string, unknown>,
-  snapshot: BackendSnapshot,
-  sessionId: string,
-): number => {
-  const epoch = requiredInteger(payload.connectionEpoch, "payload.connectionEpoch", 0);
-  const session = snapshot.sessions.find((item) => item.sessionId === sessionId);
-  if (!session) {
-    fail("ERR_UNKNOWN_SESSION", "payload.sessionId", "no session with this id");
-  }
-  if (session.connectionEpoch !== epoch) {
-    fail(
-      "ERR_CONNECTION_EPOCH",
-      "payload.connectionEpoch",
-      "must equal the session's current connectionEpoch",
-    );
-  }
-  return epoch;
-};
+) => BackendPayloads[K];
 
 /**
- * 成员会话命令共用的绑定：payload.route 是完整路由，窗格归属成立，路由与
- * 后端当前的会话逐字段一致，payload.connectionEpoch 是该会话的当前代次。
- * 返回收紧后的路由与代次，供各个 member.* 检查直接使用。
+ * 多个命令共用的一套校验。写成泛型：登记到映射表的每一行时，K 就地定为
+ * 那一个命令，返回类型随之收窄到它的 payload。如果共用检查的返回值对
+ * 其中某个命令不成立，TypeScript 在那一行报错。
  */
-const bindMemberSession = (
+type SharedPayloadCheck<K extends BackendCommandName> = <Each extends K>(
   payload: Record<string, unknown>,
   scope: CheckScope,
-  type: BackendCommandName,
-): { route: Route; epoch: number } => {
-  const route = assertRouteComplete(payload.route, "payload.route");
-  assertPaneOwnership(route.sessionId, type, scope.snapshot, "payload.route.sessionId");
-  sessionRoute(payload, scope.snapshot, route.sessionId);
-  return { route, epoch: liveEpoch(payload, scope.snapshot, route.sessionId) };
+) => BackendPayloads[Each];
+
+const runOf = (runId: string, snapshot: BackendSnapshot, path: string): RunSnapshot => {
+  const run = snapshot.run;
+  if (!run) fail("ERR_UNKNOWN_RUN", "payload.run", "no run is selected in this snapshot");
+  if (run.runId !== runId) {
+    fail("ERR_UNKNOWN_RUN", path, `no run ${runId} in this snapshot; the selected run is ${run.runId}`);
+  }
+  return run;
 };
 
-/** 只以运行为目标的命令：run.* 等。payload 只需指出一个真实存在的运行。 */
-const checkRunTarget: PayloadCheck = (payload, { snapshot }) => {
+/** 面向一次尝试的四段定位：运行、节点、尝试、窗格必须指向同一个窗格。 */
+const attemptTarget = (payload: Record<string, unknown>, scope: CheckScope): AttemptTarget => {
+  const target: AttemptTarget = {
+    runId: requiredString(payload.runId, "payload.runId"),
+    nodeId: requiredString(payload.nodeId, "payload.nodeId"),
+    attemptId: requiredString(payload.attemptId, "payload.attemptId"),
+    paneId: requiredString(payload.paneId, "payload.paneId"),
+  };
+  runOf(target.runId, scope.snapshot, "payload.runId");
+  // 先确认节点与尝试真实存在，再核对它们与窗格是否指向同一个窗格：
+  // 这样给出的拒绝原因是最具体的那一个。
+  const node = scope.snapshot.nodes.find((item) => item.nodeId === target.nodeId);
+  if (!node) fail("ERR_UNKNOWN_NODE", "payload.nodeId", `no node ${target.nodeId} in this run`);
+  if (!node.attemptIds.includes(target.attemptId)) {
+    fail("ERR_PANE_OWNERSHIP", "payload.attemptId", `node ${target.nodeId} has no attempt ${target.attemptId}`);
+  }
+  const pane = scope.snapshot.panes.find((item) => item.paneId === target.paneId);
+  if (!pane) fail("ERR_PANE_OWNERSHIP", "payload.paneId", "no pane with this id in the snapshot");
+  // 四段必须自洽：不能拿成员 B 的尝试去操作成员 A 的窗格。
+  if (pane.nodeId !== target.nodeId) {
+    fail("ERR_PANE_OWNERSHIP", "payload.nodeId", `pane ${target.paneId} belongs to node ${pane.nodeId}`);
+  }
+  if (pane.attemptId !== target.attemptId) {
+    fail("ERR_PANE_OWNERSHIP", "payload.attemptId", `pane ${target.paneId} shows attempt ${pane.attemptId}`);
+  }
+  return target;
+};
+
+/** 只以运行为目标的命令。 */
+const checkRunTarget: SharedPayloadCheck<"run.pause" | "run.resume" | "run.cancel" | "run.retry" | "verification.run" | "delivery.reject"> = (
+  payload,
+  scope,
+) => {
   const runId = requiredString(payload.runId, "payload.runId");
-  runExists(runId, snapshot, "payload.runId");
+  runOf(runId, scope.snapshot, "payload.runId");
   return { runId };
 };
 
 /**
- * 写入终端会话的命令：terminal.input、terminal.resize。必须同时满足
- * 窗格归属（目标是终端窗格）与接管归属（本客户端持有该会话的租约）。
+ * 把信封字段与该命令已收紧的 payload 合成一条可以执行的命令。
+ * 形状与到达时相同（信封 + payload），只是 payload 已经逐项核对过。
  */
-const checkTerminalWrite: PayloadCheck = (payload, scope) => {
-  const sessionId = requiredString(payload.sessionId, "payload.sessionId");
-  assertPaneOwnership(sessionId, scope.type, scope.snapshot);
-  assertTerminalTakeoverOwnership(
-    sessionId,
-    scope.client,
-    scope.leases ?? [],
-    scope.snapshot.terminals,
-  );
-  if (scope.type === "terminal.input") {
-    // 空输入没有意义，拒绝在到达 Agent 之前。
-    return { sessionId, data: requiredString(payload.data, "payload.data") };
-  }
-  const columns = requiredInteger(payload.columns, "payload.columns", 1);
-  const rows = requiredInteger(payload.rows, "payload.rows", 1);
-  return { sessionId, columns, rows };
+const buildChecked = <K extends BackendCommandName>(
+  type: K,
+  commandId: string,
+  projectId: string,
+  payload: BackendPayloads[K],
+  extras: { expectedRevision?: number; client?: string },
+): CheckedCommand<K> => {
+  const command: CheckedCommand<K> = { commandId, type, projectId, payload };
+  if (extras.expectedRevision !== undefined) command.expectedRevision = extras.expectedRevision;
+  if (extras.client !== undefined) command.client = extras.client;
+  return command;
 };
 
 /**
- * 接入、分离与申请接管：目标是某个真实终端会话。申请接管本身不要求
- * 事先持有租约（它正是取得租约的命令）；后端在受理时再决定是否授予。
+ * 命令执行时重新核对能力（不只是建快照时）。快照可能已经过期：用户看到
+ * 的是旧画面，所以每一条需要能力的命令都要按**当前**的配置证据与节点授权
+ * 再判一次。能力不看此刻有没有待决请求；请求是否待决由各自的命令校验
+ * （ERR_REQUEST_NOT_PENDING）负责，两者不混用。
  */
-const checkTerminalAttach: PayloadCheck = (payload, scope) => {
-  const sessionId = requiredString(payload.sessionId, "payload.sessionId");
-  assertPaneOwnership(sessionId, scope.type, scope.snapshot);
-  return { sessionId };
-};
-
-/**
- * 开启输入与撤权：面向某个成员会话，与窗格来源无关（终端窗格、结果型
- * 窗格同样可以被撤权）。payload.enabled 只在 member.input.enable 上出现。
- */
-const checkMemberControl: PayloadCheck = (payload, scope) => {
-  const { route, epoch } = bindMemberSession(payload, scope, scope.type);
-  if (scope.type === "member.input.enable") {
-    return { route, connectionEpoch: epoch, enabled: requiredBoolean(payload.enabled, "payload.enabled") };
-  }
-  return { route, connectionEpoch: epoch };
-};
-
-/** member.send：在成员会话绑定之上，还要求窗格已开启输入且文本非空。 */
-const checkMemberSend: PayloadCheck = (payload, scope) => {
-  const { route, epoch } = bindMemberSession(payload, scope, "member.send");
-  const ownership = assertPaneOwnership(
-    route.sessionId,
-    "member.send",
-    scope.snapshot,
-    "payload.route.sessionId",
-  );
-  const pane = scope.snapshot.runs
-    .flatMap((run) => run.panes)
-    .find((item) => item.id === ownership.paneId);
-  // 成员输入默认关闭：没有先 member.input.enable 就不能发消息。
-  if (!pane || !pane.inputEnabled) {
+const requireCapability = (
+  pane: PaneSnapshot,
+  capability: FrontendCapability,
+  scope: CheckScope,
+): void => {
+  // 当前授权与证据：以快照此刻的内容为准，而不是窗格上一次算出的能力。
+  const auth = scope.snapshot.authorisations.find((item) => item.nodeId === pane.nodeId);
+  const config = scope.snapshot.configs.find((item) => item.configId === auth?.configId);
+  const allowed =
+    auth && config
+      ? capabilitiesFor({ config, auth, inputEnabled: pane.inputEnabled, source: pane.source })
+      : [];
+  if (!allowed.includes(capability)) {
     fail(
-      "ERR_MEMBER_INPUT_DISABLED",
-      "payload.route.sessionId",
-      "member input is disabled for this pane",
+      "ERR_CAPABILITY_REQUIRED", "payload.paneId",
+      `${capability} is not available on pane ${pane.paneId}`,
     );
   }
-  return {
-    route,
-    connectionEpoch: epoch,
-    text: requiredString(payload.text, "payload.text"),
-  };
+};
+
+/** 取得命令所作用的窗格，并要求它提供某个动作。 */
+const requirePaneCapability = (
+  paneId: string,
+  capability: FrontendCapability,
+  scope: CheckScope,
+): PaneSnapshot => {
+  const pane = scope.snapshot.panes.find((item) => item.paneId === paneId);
+  if (!pane) fail("ERR_PANE_OWNERSHIP", "payload.paneId", "no pane with this id in the snapshot");
+  requireCapability(pane, capability, scope);
+  return pane;
 };
 
 /**
  * 用户决定：request.answer、request.approve、request.deny（§5.4）。
  *
- * 决定必须携带完整 RequestRef 与当前连接代次。请求引用要与拥有它的窗格
- * 路由逐字段一致，必须是仍在待处理列表里的请求，且种类要匹配命令：
- * 许可只能批准或拒绝，澄清只能回答。后端据此在决定到达 Agent 之前拒绝
- * 过期、错会话、错尝试和重连后的旧请求。
+ * 决定携带完整 RequestRef。后端在它到达 Agent 之前核对：
+ * - 引用与拥有它的窗格逐段一致（错会话、错尝试的引用回不到原调用）；
+ * - 请求此刻确实仍在待处理列表里（已决定、已过期的不行）；
+ * - 种类与命令匹配：许可用 approve / deny，澄清用 answer；
+ * - 窗格此刻确实提供这个动作（配置已证实相应能力、节点允许）；
+ * - 引用里的连接代次等于会话当前代次：重连后的旧请求不得复活。
+ *
+ * 返回的 payload 原样保留同一个 RequestRef，答案因此能回到原调用。
  */
-const checkRequestDecision: PayloadCheck = (payload, scope) => {
+const checkRequestDecision: (
+  payload: Record<string, unknown>,
+  scope: CheckScope,
+) => BackendPayloads["request.answer"] | BackendPayloads["request.approve"] | BackendPayloads["request.deny"] = (
+  payload,
+  scope,
+) => {
   const ref = assertRequestRef(payload.request, "payload.request");
-  const sessionPath = "payload.request.sessionId";
-  const ownership = assertPaneOwnership(ref.sessionId, scope.type, scope.snapshot, sessionPath);
-  const pane = scope.snapshot.runs
-    .flatMap((run) => run.panes)
-    .find((item) => item.id === ownership.paneId);
-  if (!pane) {
-    fail("ERR_PANE_OWNERSHIP", sessionPath, "no pane owns this session");
+  const runId = requiredString(payload.runId, "payload.runId");
+  runOf(runId, scope.snapshot, "payload.runId");
+  if (ref.runId !== runId) {
+    fail("ERR_REQUEST_SCOPE", "payload.request.runId", "must equal payload.runId");
   }
-  // 引用必须逐字段重复拥有它的窗格路由：错会话、错尝试的引用回不到原调用。
-  const epoch = requiredInteger(payload.connectionEpoch, "payload.connectionEpoch", 0);
-  // 先核对命令自带的代次是否就是会话的当前代次。命令基于旧画面时，出错的
-  // 是命令这一侧；只有命令本身是新鲜的，才把不一致归到请求引用上。
-  const session = scope.snapshot.sessions.find(
-    (item) => item.sessionId === ref.sessionId,
-  );
-  if (!session) {
-    fail("ERR_UNKNOWN_SESSION", sessionPath, "no session with this id");
+  if (ref.projectId !== scope.snapshot.projectId) {
+    fail("ERR_PROJECT_MISMATCH", "payload.request.projectId", "request belongs to another project");
   }
-  if (session.connectionEpoch !== epoch) {
-    fail(
-      "ERR_CONNECTION_EPOCH",
-      "payload.connectionEpoch",
-      "must equal the session's current connectionEpoch",
-    );
-  }
-  assertRequestRefBinding(
-    ref,
-    pane.route,
-    epoch,
-    "payload.request",
-    "payload.connectionEpoch",
-  );
 
-  // 请求必须仍在待处理列表里：已决定、已过期或不存在的请求不能再次决定。
-  const key = requestKey(ref);
-  const pending = scope.snapshot.pendingRequests.find(
-    (item) => requestKey(item.request) === key,
+  const pending = scope.snapshot.requests.find(
+    (item) => requestKey(item.request) === requestKey(ref),
   );
   if (!pending) {
-    fail("ERR_REQUEST_NOT_PENDING", "payload.request", "request is not pending");
+    fail("ERR_REQUEST_NOT_PENDING", "payload.request", "no request with this ref in the snapshot");
+  }
+  if (pending.status !== "pending") {
+    fail("ERR_REQUEST_NOT_PENDING", "payload.request", `request is ${pending.status}`);
+  }
+  // 待处理条目保存的是登记时的引用；命令必须逐字段重复它。
+  if (requestKey(pending.request) !== requestKey(ref) || pending.request.connectionEpoch !== ref.connectionEpoch) {
+    fail("ERR_REQUEST_SCOPE", "payload.request", "must repeat the pending request exactly");
   }
 
-  // 种类匹配：许可用 approve/deny，澄清用 answer。
-  const expects = scope.type === "request.answer" ? "ask" : "permit";
+  const expects: RequestRef["kind"] = scope.type === "request.answer" ? "ask" : "permit";
   if (ref.kind !== expects) {
     fail(
-      "ERR_REQUEST_KIND",
-      "payload.request.kind",
+      "ERR_REQUEST_KIND", "payload.request.kind",
       scope.type === "request.answer"
         ? "request.answer decides an 'ask' request"
         : `${scope.type} decides a 'permit' request`,
     );
   }
-  if (scope.type === "request.answer") {
-    return {
-      request: ref,
-      connectionEpoch: epoch,
-      text: requiredString(payload.text, "payload.text"),
-    };
+
+  // 引用必须属于一个真实窗格，并且是它当前这次尝试上的请求。
+  const pane = pending.paneId === null
+    ? undefined
+    : scope.snapshot.panes.find((item) => item.paneId === pending.paneId);
+  if (!pane) {
+    fail("ERR_PANE_OWNERSHIP", "payload.request", "request does not belong to a pane");
   }
-  return { request: ref, connectionEpoch: epoch };
+  if (
+    ref.nodeId !== pane.nodeId ||
+    ref.attemptId !== pane.attemptId ||
+    ref.sessionId !== pane.sessionId
+  ) {
+    fail("ERR_REQUEST_SCOPE", "payload.request", "must repeat the owning pane identity");
+  }
+  const session = scope.snapshot.sessions.find((item) => item.sessionId === ref.sessionId);
+  if (!session) fail("ERR_UNKNOWN_SESSION", "payload.request.sessionId", "request references an unknown session");
+  // 重连后的旧请求不得复活。
+  if (session.connectionEpoch !== ref.connectionEpoch) {
+    fail(
+      "ERR_CONNECTION_EPOCH", "payload.request.connectionEpoch",
+      "request is from a previous connection",
+    );
+  }
+
+  // 执行时重新核对能力：快照可能已过期。
+  requireCapability(pane, scope.type === "request.answer" ? "answer" : "approve", scope);
+
+  if (scope.type === "request.answer") {
+    return { runId, request: ref, text: requiredString(payload.text, "payload.text") };
+  }
+  return { runId, request: ref };
 };
 
-/** 只需一个非空 payload 的命令；后端应用服务负责解释其内容。 */
-const checkOpaque: PayloadCheck = (payload) => ({ ...payload });
+/**
+ * 三种决定命令各自的那一种返回值。`checkRequestDecision` 的返回形状取决于
+ * 命令名（answer 多一个 text），所以在命令名已经确定的地方把它收窄：
+ * 形状与命令不符时是后端自身的缺陷，直接报错，不悄悄丢字段。
+ */
+const asDecision = <K extends "request.answer" | "request.approve" | "request.deny">(
+  decision: ReturnType<typeof checkRequestDecision>,
+  type: K,
+): BackendPayloads[K] => {
+  const wantsText = "text" in decision;
+  if (wantsText !== (type === "request.answer")) {
+    fail("ERR_REQUEST_KIND", "payload.request.kind", `${type} produced a decision of the wrong shape`);
+  }
+  return decision as BackendPayloads[K];
+};
 
-/** 命令名到 payload 校验的映射。未列出的命令名在更早一步就被拒绝。 */
-const PAYLOAD_CHECKS: Record<BackendCommandName, PayloadCheck> = {
-  "project.open": checkOpaque,
-  "agent.refresh": checkOpaque,
-  "agent.select": checkOpaque,
-  "task.create": checkOpaque,
-  "task.update": checkOpaque,
-  "task.confirm": checkOpaque,
-  "run.start": checkOpaque,
+const checkAnswer: PayloadCheck<"request.answer"> = (payload, scope) =>
+  asDecision(checkRequestDecision(payload, scope), "request.answer");
+const checkApprove: PayloadCheck<"request.approve"> = (payload, scope) =>
+  asDecision(checkRequestDecision(payload, scope), "request.approve");
+const checkDeny: PayloadCheck<"request.deny"> = (payload, scope) =>
+  asDecision(checkRequestDecision(payload, scope), "request.deny");
+
+/** 成员消息：窗格必须允许开启输入，且输入现在已开启。 */
+const checkMemberSend: PayloadCheck<"member.send"> = (payload, scope) => {
+  const target = attemptTarget(payload, scope);
+  // 两个事实分开核对：能力里有 send（允许开启输入），并且 inputEnabled（现在可以发）。
+  const pane = requirePaneCapability(target.paneId, "send", scope);
+  if (!pane.inputEnabled) {
+    fail("ERR_MEMBER_INPUT_DISABLED", "payload.paneId", "member input is disabled on this pane");
+  }
+  return { ...target, text: requiredString(payload.text, "payload.text") };
+};
+
+/**
+ * 开启输入：能力里必须有 send（允许开启），enabled 必须是布尔值。
+ * 关闭输入总是允许的——收紧权限不需要任何能力。
+ */
+const checkMemberInput: PayloadCheck<"member.input.enable"> = (payload, scope) => {
+  const target = attemptTarget(payload, scope);
+  const enabled = requiredBoolean(payload.enabled, "payload.enabled");
+  if (enabled) requirePaneCapability(target.paneId, "send", scope);
+  return { ...target, enabled };
+};
+
+/** 停止一次尝试、重试一次尝试、撤权：与窗格来源无关的管理动作。 */
+const checkAttemptControl: SharedPayloadCheck<"attempt.stop" | "attempt.retry" | "member.revoke"> = (
+  payload,
+  scope,
+) => attemptTarget(payload, scope);
+
+/** 终端定位：runId + paneId，窗格必须是终端窗格。 */
+const terminalTarget = (payload: Record<string, unknown>, scope: CheckScope): { runId: string; paneId: string; sessionId: string } => {
+  const runId = requiredString(payload.runId, "payload.runId");
+  const paneId = requiredString(payload.paneId, "payload.paneId");
+  runOf(runId, scope.snapshot, "payload.runId");
+  assertPaneOwnership(paneId, scope.type, scope.snapshot);
+  const pane = scope.snapshot.panes.find((item) => item.paneId === paneId);
+  if (!pane || pane.runId !== runId) {
+    fail("ERR_PANE_OWNERSHIP", "payload.paneId", `pane ${paneId} does not belong to run ${runId}`);
+  }
+  return { runId, paneId, sessionId: pane.sessionId };
+};
+
+const withOperator = (payload: Record<string, unknown>): string =>
+  requiredString(payload.operator, "payload.operator");
+
+/** 接入与分离：观察，不需要租约。 */
+const checkTerminalAttach: SharedPayloadCheck<"terminal.attach" | "terminal.detach"> = (payload, scope) => {
+  const target = terminalTarget(payload, scope);
+  return { runId: target.runId, paneId: target.paneId };
+};
+
+/** 申请接管：它是取得租约的命令，所以不要求事先持有。 */
+const checkTerminalTakeover: PayloadCheck<"terminal.takeover"> = (payload, scope) => {
+  const target = terminalTarget(payload, scope);
+  return { runId: target.runId, paneId: target.paneId, operator: withOperator(payload) };
+};
+
+/**
+ * 释放接管：只有当前持有者可以释放自己的租约。没有租约、或租约属于
+ * 别的客户端时拒绝——否则任何人都能把别人的接管踢掉。
+ */
+const checkTerminalRelease: PayloadCheck<"terminal.release"> = (payload, scope) => {
+  const target = terminalTarget(payload, scope);
+  const operator = withOperator(payload);
+  const held = (scope.leases ?? []).filter(
+    (lease) => lease.sessionId === target.sessionId && lease.releasedAt === null,
+  );
+  if (held.length === 0) {
+    fail("ERR_TAKEOVER_REQUIRED", "payload.paneId", "no active takeover lease to release");
+  }
+  if (!held.some((lease) => lease.owner === operator)) {
+    fail("ERR_TAKEOVER_NOT_OWNER", "payload.operator", "the takeover lease belongs to another client");
+  }
+  return { runId: target.runId, paneId: target.paneId, operator };
+};
+
+/** 向终端会话写入输入：唯一需要持有租约的终端命令。 */
+const checkTerminalInput: PayloadCheck<"terminal.input"> = (payload, scope) => {
+  const target = terminalTarget(payload, scope);
+  const operator = withOperator(payload);
+  assertTerminalTakeoverOwnership(
+    target.sessionId,
+    operator,
+    scope.leases ?? [],
+    scope.snapshot.terminals,
+  );
+  return {
+    runId: target.runId,
+    paneId: target.paneId,
+    operator,
+    data: requiredString(payload.data, "payload.data"),
+  };
+};
+
+/**
+ * 调整尺寸：观察者也会做这件事（终端窗格随布局变大变小），不需要租约。
+ * 只有向会话写入输入才要求持有租约。
+ */
+const checkTerminalResize: PayloadCheck<"terminal.resize"> = (payload, scope) => {
+  const target = terminalTarget(payload, scope);
+  return {
+    runId: target.runId,
+    paneId: target.paneId,
+    columns: requiredInteger(payload.columns, "payload.columns", 1),
+    rows: requiredInteger(payload.rows, "payload.rows", 1),
+  };
+};
+
+/**
+ * 交付批准。`selectedPaths` 的三种形态是三种不同的意图：
+ * - 省略：交付全部就绪文件；
+ * - 非空数组：只交付列出的文件，顺序原样保留；
+ * - 空数组：不交付任何文件。
+ * 校验后必须保持这三者互不折叠。
+ */
+const checkDeliveryApprove: PayloadCheck<"delivery.approve"> = (payload, scope) => {
+  const runId = requiredString(payload.runId, "payload.runId");
+  runOf(runId, scope.snapshot, "payload.runId");
+  if (!("selectedPaths" in payload) || payload.selectedPaths === undefined) {
+    return { runId };
+  }
+  const selectedPaths = stringList(payload.selectedPaths, "payload.selectedPaths");
+  const paths = new Set<string>();
+  for (const path of selectedPaths) {
+    if (paths.has(path)) {
+      fail("ERR_TYPE", "payload.selectedPaths", "selected paths must be unique");
+    }
+    paths.add(path);
+  }
+  return { runId, selectedPaths };
+};
+
+const nonEmpty = (value: unknown, path: string): string => requiredString(value, path);
+
+const agentRole = (payload: Record<string, unknown>): "member" | "lead" =>
+  oneOf(payload.role, "payload.role", "ERR_TYPE", ["member", "lead"] as const);
+
+const nullableModel = (payload: Record<string, unknown>): string | null =>
+  nullableString(payload.model, "payload.model");
+
+/** 后端应用服务负责解释内容的命令：这里只核对已列出的字段。 */
+const checkProjectOpen: PayloadCheck<"project.open"> = (payload) => ({
+  root: nonEmpty(payload.root, "payload.root"),
+});
+const checkAgentRefresh: PayloadCheck<"agent.refresh"> = () => ({});
+const checkAgentSelect: PayloadCheck<"agent.select"> = (payload) => ({
+  candidateId: nonEmpty(payload.candidateId, "payload.candidateId"),
+  model: nullableModel(payload),
+  role: agentRole(payload),
+});
+const checkAgentAdd: PayloadCheck<"agent.add"> = (payload) => ({
+  executable: nonEmpty(payload.executable, "payload.executable"),
+  product: nullableString(payload.product, "payload.product"),
+  model: nullableModel(payload),
+  role: agentRole(payload),
+});
+const checkAgentModels: PayloadCheck<"agent.models"> = (payload) => ({
+  candidateId: nonEmpty(payload.candidateId, "payload.candidateId"),
+});
+const checkTaskCreate: PayloadCheck<"task.create"> = (payload) => ({
+  template: oneOf(payload.template, "payload.template", "ERR_TYPE", [
+    "single-edit",
+    "literature",
+    "change-and-verify",
+  ] as const),
+  goal: nonEmpty(payload.goal, "payload.goal"),
+});
+const checkGraphRevision: SharedPayloadCheck<"task.update" | "task.confirm"> = (payload) => ({
+  graphId: nonEmpty(payload.graphId, "payload.graphId"),
+  revision: requiredInteger(payload.revision, "payload.revision", 1),
+});
+const checkRunStart: PayloadCheck<"run.start"> = (payload) => {
+  const out: BackendPayloads["run.start"] = {
+    graphId: nonEmpty(payload.graphId, "payload.graphId"),
+    baseFrom: nullableString(payload.baseFrom, "payload.baseFrom"),
+  };
+  if (payload.awaitDecisions !== undefined) {
+    out.awaitDecisions = requiredBoolean(payload.awaitDecisions, "payload.awaitDecisions");
+  }
+  return out;
+};
+const checkArtifactPreview: PayloadCheck<"artifact.preview"> = (payload) => ({
+  runId: nonEmpty(payload.runId, "payload.runId"),
+  artifactId: nonEmpty(payload.artifactId, "payload.artifactId"),
+});
+const checkPreferencesExport: PayloadCheck<"preferences.export"> = (payload) => ({
+  out: nonEmpty(payload.out, "payload.out"),
+});
+const checkPreferencesImport: PayloadCheck<"preferences.import"> = (payload) => ({
+  file: nonEmpty(payload.file, "payload.file"),
+});
+const checkReleaseAudit: PayloadCheck<"release.audit"> = (payload) => ({
+  acceptance: nonEmpty(payload.acceptance, "payload.acceptance"),
+  zip: nullableString(payload.zip, "payload.zip"),
+  out: nullableString(payload.out, "payload.out"),
+});
+const checkWorkspaceInit: PayloadCheck<"workspace.init"> = (payload) => ({
+  root: nonEmpty(payload.root, "payload.root"),
+  branch: nonEmpty(payload.branch, "payload.branch"),
+  include: stringList(payload.include, "payload.include"),
+  approve: requiredBoolean(payload.approve, "payload.approve"),
+});
+
+/** 命令名到 payload 校验的映射。未登记的命令名在更早一步就被拒绝。 */
+const PAYLOAD_CHECKS: { [K in BackendCommandName]: PayloadCheck<K> } = {
+  "project.open": checkProjectOpen,
+  "agent.refresh": checkAgentRefresh,
+  "agent.select": checkAgentSelect,
+  "agent.add": checkAgentAdd,
+  "agent.models": checkAgentModels,
+  "task.create": checkTaskCreate,
+  "task.update": checkGraphRevision,
+  "task.confirm": checkGraphRevision,
+  "run.start": checkRunStart,
   "run.pause": checkRunTarget,
   "run.resume": checkRunTarget,
   "run.cancel": checkRunTarget,
   "run.retry": checkRunTarget,
-  "request.answer": checkRequestDecision,
-  "request.approve": checkRequestDecision,
-  "request.deny": checkRequestDecision,
+  "attempt.stop": checkAttemptControl,
+  "attempt.retry": checkAttemptControl,
+  "request.answer": checkAnswer,
+  "request.approve": checkApprove,
+  "request.deny": checkDeny,
   "member.send": checkMemberSend,
-  "member.input.enable": checkMemberControl,
-  "member.revoke": checkMemberControl,
+  "member.input.enable": checkMemberInput,
+  "member.revoke": checkAttemptControl,
   "terminal.attach": checkTerminalAttach,
   "terminal.detach": checkTerminalAttach,
-  "terminal.takeover": checkTerminalAttach,
-  "terminal.input": checkTerminalWrite,
-  "terminal.resize": checkTerminalWrite,
-  "artifact.preview": checkRunTarget,
+  "terminal.takeover": checkTerminalTakeover,
+  "terminal.release": checkTerminalRelease,
+  "terminal.input": checkTerminalInput,
+  "terminal.resize": checkTerminalResize,
+  "artifact.preview": checkArtifactPreview,
   "verification.run": checkRunTarget,
-  "delivery.approve": checkRunTarget,
+  "delivery.approve": checkDeliveryApprove,
   "delivery.reject": checkRunTarget,
+  "preferences.export": checkPreferencesExport,
+  "preferences.import": checkPreferencesImport,
+  "release.audit": checkReleaseAudit,
+  "workspace.init": checkWorkspaceInit,
 };
 
 /**
  * 命令校验：在命令到达任何 Agent 之前把它拒绝掉。
  *
- * 依次检查信封字段、命令名、项目、修订号，再按命令名核对 payload 与
- * 后端当前状态（路由完整性、RequestRef 绑定、窗格归属、终端接管归属）。
- * 通过则返回收紧后的命令。
+ * 命令是信封形状：`commandId`、`type`、`projectId` 与 `payload`；该命令
+ * 自己的字段全部在 `payload` 里，形状由 `type` 决定（见 `BackendPayloads`）。
+ * 依次检查信封字段（commandId 必填）、命令名、项目、修订号，再按命令名核对
+ * payload 与后端当前状态：路由完整性、RequestRef 绑定、窗格归属、终端接管
+ * 归属，以及执行时的能力复核。通过则返回收紧后的命令。
  */
 export function assertBackendCommand(
   value: unknown,
   context: CommandContext,
-): BackendCommand {
+): CheckedCommand {
   const record = requiredRecord(value, "$");
   const commandId = requiredString(record.commandId, "commandId");
-  const typeText = requiredString(record.type, "type");
-  if (!COMMAND_NAMES.has(typeText)) {
-    fail("ERR_COMMAND_TYPE", "type", "unknown command type");
-  }
-  const type = typeText as BackendCommandName;
+  const type = commandNameField(record, "$");
   const projectId = requiredString(record.projectId, "projectId");
   const payload = requiredRecord(record.payload, "payload");
 
@@ -1310,10 +1758,7 @@ export function assertBackendCommand(
   if (projectId !== context.snapshot.projectId) {
     fail("ERR_PROJECT_MISMATCH", "projectId", "command targets another project");
   }
-  if (
-    expectedRevision !== undefined &&
-    expectedRevision !== context.snapshot.revision
-  ) {
+  if (expectedRevision !== undefined && expectedRevision !== context.snapshot.revision) {
     fail(
       "ERR_STALE_REVISION",
       "expectedRevision",
@@ -1321,27 +1766,20 @@ export function assertBackendCommand(
     );
   }
 
-  // 客户端身份：给出时必须是非空字符串。终端写入必须声明它，才能核对
-  // 接管租约的归属。
   const client =
     record.client === undefined || record.client === null
       ? undefined
       : requiredString(record.client, "client");
-  if ((type === "terminal.input" || type === "terminal.resize") && client === undefined) {
-    fail("ERR_REQUIRED_FIELD", "client", "terminal input requires a client identity");
-  }
 
-  const checked = PAYLOAD_CHECKS[type](payload, {
+  // 该命令自己的字段全在 payload 里，按命令名收紧并核对。
+  const checkedPayload = PAYLOAD_CHECKS[type](payload, {
     snapshot: context.snapshot,
     leases: context.leases,
     type,
     client,
   });
 
-  const command: BackendCommand = { commandId, type, projectId, payload: checked };
-  if (expectedRevision !== undefined) command.expectedRevision = expectedRevision;
-  if (client !== undefined) command.client = client;
-  return command;
+  return buildChecked(type, commandId, projectId, checkedPayload, { expectedRevision, client });
 }
 
 /* ------------------------------------------------------------------ */
@@ -1349,9 +1787,6 @@ export function assertBackendCommand(
 /* ------------------------------------------------------------------ */
 
 /** 键按字典序、无空白的 JSON：同一内容的不同键序得到同一指纹。 */
-const canonical = (value: unknown): string =>
-  JSON.stringify(sortKeys(value));
-
 const sortKeys = (value: unknown): unknown => {
   if (Array.isArray(value)) return value.map(sortKeys);
   if (!isRecord(value)) return value;
@@ -1361,6 +1796,8 @@ const sortKeys = (value: unknown): unknown => {
       .map((key) => [key, sortKeys(value[key])]),
   );
 };
+
+const canonical = (value: unknown): string => JSON.stringify(sortKeys(value));
 
 export interface LedgerOptions {
   /** 回执时间来源；默认取系统时间。测试注入以得到确定的时间。 */
@@ -1379,7 +1816,7 @@ export interface SubmitResult {
  * - 内容完全相同 → 重放，返回原回执，调用方不得再产生副作用；
  * - 内容不同 → `ERR_COMMAND_ID_REUSED`，原回执保持不变。
  *
- * 它只记录回执与已受理命令的指纹，不执行命令。时间来源可注入。
+ * 它只记录回执与已受理命令的指纹，不执行命令。
  */
 export class CommandReceiptLedger {
   #receipts = new Map<string, CommandReceipt>();
@@ -1402,13 +1839,18 @@ export class CommandReceiptLedger {
 
   /**
    * 登记一条**已通过校验**的命令并返回回执。重放时返回原回执。
-   * 命令是否合法由 assertBackendCommand 负责，本方法不做契约校验。
+   * 指纹取自命令**到达时**的样子，所以同一 commandId、同一内容就是重放，
+   * 与当前快照无关：用户重发一条已经生效的命令，不会因为快照前进而被拒。
+   *
+   * 这个 ID 之前只被**拒绝**过不算用过：被拒绝的命令不占用 commandId，
+   * 修正后重发会被当作新命令受理，并替换掉那张被拒绝的回执。
    */
-  submit(command: BackendCommand): SubmitResult {
-    const fingerprint = canonical(command);
-    const existing = this.#receipts.get(command.commandId);
-    if (existing) {
-      if (this.#fingerprints.get(command.commandId) !== fingerprint) {
+  submit(type: BackendCommandName, raw: unknown): SubmitResult {
+    const fingerprint = canonical(raw);
+    const commandId = ledgerCommandId(raw);
+    const existing = this.#receipts.get(commandId);
+    if (existing && existing.status !== "rejected") {
+      if (this.#fingerprints.get(commandId) !== fingerprint) {
         fail(
           "ERR_COMMAND_ID_REUSED",
           "commandId",
@@ -1417,17 +1859,76 @@ export class CommandReceiptLedger {
       }
       return { replayed: true, receipt: existing };
     }
+    const at = this.#now();
     const receipt: CommandReceipt = {
-      commandId: command.commandId,
-      acceptedAt: this.#now(),
+      commandId,
+      type,
+      acceptedAt: at,
       completedAt: null,
       status: "accepted",
       detail: null,
       code: null,
     };
-    this.#receipts.set(command.commandId, receipt);
-    this.#fingerprints.set(command.commandId, fingerprint);
+    this.#receipts.set(commandId, receipt);
+    this.#fingerprints.set(commandId, fingerprint);
     return { replayed: false, receipt };
+  }
+
+  /**
+   * 这个 commandId 是否已经被**受理**过（不是被拒绝）。被拒绝的命令不占用
+   * commandId，客户端修正后用同一个 ID 重发必须能被重新受理。
+   */
+  isAccepted(commandId: string): boolean {
+    const receipt = this.#receipts.get(commandId);
+    return receipt !== undefined && receipt.status !== "rejected";
+  }
+
+  /**
+   * 一张拒绝回执，**不**登记进账本。用于 commandId 被另一条命令重用的情况：
+   * 这条命令被拒绝，但原先用同一个 ID 受理的那条命令的回执必须保持不变。
+   */
+  refuse(
+    commandId: string,
+    type: BackendCommandName,
+    code: string,
+    detail: string,
+  ): CommandReceipt {
+    const at = this.#now();
+    return {
+      commandId,
+      type,
+      acceptedAt: at,
+      completedAt: at,
+      status: "rejected",
+      detail,
+      code,
+    };
+  }
+
+  /**
+   * 登记一条被拒绝的命令。被拒绝的命令不占用 commandId：客户端修正后用
+   * 同一个 ID 重发，必须能被重新受理。
+   */
+  reject(
+    commandId: string,
+    type: BackendCommandName,
+    code: string,
+    detail: string,
+  ): CommandReceipt {
+    const existing = this.#receipts.get(commandId);
+    // 同一个 ID 已经受理过：不覆盖已有回执，按重放返回它。
+    if (existing) return existing;
+    const receipt: CommandReceipt = {
+      commandId,
+      type,
+      acceptedAt: this.#now(),
+      completedAt: this.#now(),
+      status: "rejected",
+      detail,
+      code,
+    };
+    this.#receipts.set(commandId, receipt);
+    return receipt;
   }
 
   /**
@@ -1454,27 +1955,110 @@ export class CommandReceiptLedger {
   }
 }
 
+/** executeCommand 的结果。 */
+export interface ExecuteResult extends SubmitResult {
+  /** 校验通过、可以执行的命令；被拒绝时为 null。 */
+  command: CheckedCommand | null;
+}
+
+/**
+ * 一条命令从去重、校验到回执的全部步骤，供应用服务（Task 2）与 IPC 调用。
+ *
+ * 返回的永远是一张回执，**不抛异常**：契约拒绝以 `status: "rejected"` 与
+ * 稳定错误码返回。客户端（如前端 client）把抛出的异常一律记为
+ * `unknown`，所以拒绝必须走回执才能让用户看到原因。
+ *
+ * - 重放（同一 commandId、同一内容）→ 原回执，`replayed` 为 true，不执行；
+ * - 内容不同但 commandId 已用过 → rejected，`ERR_COMMAND_ID_REUSED`；
+ * - 校验不通过 → rejected，`command` 为 null；
+ * - 通过 → accepted，`command` 是收紧后可以执行的命令，调用方负责副作用，
+ *   完成后用 `settle` 结束回执。
+ */
+export function executeCommand(
+  value: unknown,
+  context: CommandContext,
+  ledger: CommandReceiptLedger,
+): ExecuteResult {
+  // commandId 与命令名是回执能回指原命令的前提，读不出来就只能抛出：
+  // 这时没有可返回给客户端的 commandId。
+  const commandId = requiredString(requiredRecord(value, "$").commandId, "commandId");
+  const type = commandNameField(requiredRecord(value, "$"), "$");
+
+  // 去重放在校验之前：已经受理过的命令按原样重放，与当前快照无关。
+  if (ledger.isAccepted(commandId)) {
+    try {
+      const replayed = ledger.submit(type, value);
+      return { ...replayed, command: null };
+    } catch (error) {
+      // 同一个 commandId 被另一条内容不同的命令重用。这也是一种拒绝，同样
+      // 以回执返回，但不登记进账本：原先那条已受理命令的回执保持不变。
+      if (!(error instanceof ContractError) || error.code !== "ERR_COMMAND_ID_REUSED") throw error;
+      return { replayed: false, receipt: ledger.refuse(commandId, type, error.code, error.message), command: null };
+    }
+  }
+
+  let checked: CheckedCommand;
+  try {
+    checked = assertBackendCommand(value, context);
+  } catch (error) {
+    if (!(error instanceof ContractError)) throw error;
+    const rejected = ledger.reject(commandId, type, error.code, error.message);
+    return { replayed: false, receipt: rejected, command: null };
+  }
+  // 指纹取命令到达时的样子；校验后的命令用于执行。
+  const accepted = ledger.submit(type, value);
+  return { ...accepted, command: accepted.replayed ? null : checked };
+}
+
+/** 从原始命令里读出 commandId；账本用它做键。 */
+const ledgerCommandId = (raw: unknown): string =>
+  requiredString(requiredRecord(raw, "$").commandId, "commandId");
+
+/* ------------------------------------------------------------------ */
+/* 再导出：前端只需要从这里导入一次                                     */
+/* ------------------------------------------------------------------ */
+
+export {
+  BACKEND_COMMAND_NAMES,
+  BACKEND_CONTRACT_VERSION,
+  FRONTEND_CAPABILITIES,
+} from "../core/contracts.js";
+
 export type {
-  ArtifactRef,
+  AgentRef,
+  ArtifactSnapshot,
+  AttemptTarget,
+  AuditSummary,
   BackendCommand,
+  BackendCommandEnvelope,
   BackendCommandName,
   BackendEvent,
+  BackendPayloads,
   BackendSnapshot,
   CommandReceipt,
   CommandReceiptStatus,
+  DeliverySnapshot,
   EventSource,
   FrontendCapability,
+  GraphEdgeSnapshot,
+  GraphNodeSnapshot,
+  NodeAuthorisation,
+  NodeSnapshot,
+  PaneAttach,
   PaneEntry,
   PaneSnapshot,
   PaneSource,
   PaneStatus,
-  PendingRequest,
+  PendingApproval,
+  ProjectSnapshot,
+  RequestSnapshot,
+  RunListItem,
   RunSnapshot,
+  RunStatus,
+  ScreenBuffer,
   SessionSnapshot,
   TakeoverLease,
+  TaskGraphSnapshot,
   TerminalAttachState,
-  TerminalPaneState,
   TerminalSession,
 } from "../core/contracts.js";
-
-export { BACKEND_COMMAND_NAMES, BACKEND_CONTRACT_VERSION };

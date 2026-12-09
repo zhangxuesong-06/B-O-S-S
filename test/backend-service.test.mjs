@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-// 前后端契约（前后端架构 Task 1）。
+// 前后端契约（前后端架构 Task 1，修订第 1 轮）。
 //
-// 这里测的是“命令在到达任何 Agent 之前被后端拒绝”以及“快照自洽可渲染”。
+// 快照按“选中的那一次运行”组织，字段名与语义对齐前端真实读取代码
+// （src/frontend/contracts.ts 的 validateSnapshot、src/ui/transcript.ts 的
+// applyBackendEvent 与 handleUiAction）。这里测的是：
+//   - 后端能在命令到达任何 Agent 之前拒绝它；
+//   - 前端只凭快照就能渲染任务图与窗格，不读数据库、不持有进程句柄。
 // 输入全部是内存里的命令、快照与租约表，不启动进程，不读写数据库。
 
 import {
@@ -18,10 +22,13 @@ import {
   assertRouteComplete,
   assertTerminalTakeoverOwnership,
   capabilitiesFor,
+  executeCommand,
 } from "../dist/backend/contracts.js";
-import { ContractError } from "../dist/core/validate.js";
+import { CAPABILITY_NAMES } from "../dist/core/contracts.js";
+import { ContractError, requestKey } from "../dist/core/validate.js";
 
 /** 以 ContractError(code, path) 拒绝，并返回错误；其它异常直接让测试失败。 */
+/** 以 ContractError(code, path) 拒绝，并返回 { code, path }；其它异常直接让测试失败。 */
 const rejection = (run) => {
   try {
     run();
@@ -34,1103 +41,1403 @@ const rejection = (run) => {
 
 const now = () => "2026-12-08T12:00:00.000Z";
 
-const route = {
-  projectId: "proj_1",
+/**
+ * 窗格能力的真实输入：配置证据、节点授权、输入状态，加上窗格来源。
+ * 能力不看“此刻有没有待决请求”，所以这里没有那个参数。
+ */
+const caps = (config, auth, inputEnabled, source) =>
+  capabilitiesFor({ config, auth, inputEnabled, ...(source ? { source } : {}) });
+
+const projectId = "proj_1";
+
+/* ---------- 路由与请求引用 ---------- */
+
+const leadRoute = {
+  projectId,
   runId: "run_1",
   revision: 1,
   nodeId: "cases",
-  attemptId: "att_1",
-  sessionId: "sess_A",
+  attemptId: "att_cases_1",
+  sessionId: "sess_cases",
 };
 
-const permitRef = { ...route, kind: "permit", connectionEpoch: 1, nativeId: "7" };
-const askRef = { ...route, kind: "ask", connectionEpoch: 1, nativeId: "7" };
-
-const structuredRoute = { ...route };
-const tuiRoute = {
-  ...route,
-  nodeId: "tui",
-  attemptId: "att_tui",
-  sessionId: "sess_T1",
-};
-const resultRoute = {
-  ...route,
-  nodeId: "verify",
-  attemptId: "att_verify",
-  sessionId: "sess_R1",
+const memberARoute = {
+  projectId,
+  runId: "run_1",
+  revision: 1,
+  nodeId: "impl",
+  attemptId: "att_impl_1",
+  sessionId: "sess_impl",
 };
 
-const session = (overrides = {}) => ({
-  sessionId: "sess_A",
-  route: { ...structuredRoute },
+const memberBRoute = {
+  projectId,
+  runId: "run_1",
+  revision: 1,
+  nodeId: "docs",
+  attemptId: "att_docs_1",
+  sessionId: "sess_docs",
+};
+
+const permitA = { ...memberARoute, kind: "permit", connectionEpoch: 2, nativeId: "7" };
+const askB = { ...memberBRoute, kind: "ask", connectionEpoch: 1, nativeId: "3" };
+
+/* ---------- 能力证据 ---------- */
+
+const evidence = (state) => ({ state, source: "live", version: "1.0", profile: null, checkedAt: now() });
+
+/** 什么都已证实的配置。 */
+const verifiedConfig = {
   configId: "cfg_lead",
-  agentId: "cfg_lead",
-  role: "lead",
-  source: "structured",
-  connectionEpoch: 1,
-  state: "running",
-  inputEnabled: false,
+  candidateId: "cand_lead",
+  product: "Lead",
+  version: "1.0",
+  profile: null,
+  identityHash: "h_lead",
+  capabilities: {
+    "conversation.read": evidence("verified"),
+    "conversation.send": evidence("verified"),
+    "conversation.reply": evidence("verified"),
+    "permission.native": evidence("verified"),
+    cancel: evidence("verified"),
+    resume: evidence("verified"),
+    "workspace.read": evidence("verified"),
+    "workspace.write": evidence("verified"),
+    "artifact.report": evidence("verified"),
+  },
+};
+
+/** 成员使用的配置：证据齐全，所以它的窗格可以处理原生许可。 */
+const memberConfig = {
+  ...verifiedConfig,
+  configId: "cfg_member",
+  candidateId: "cand_member",
+  product: "Member",
+  identityHash: "h_member",
+};
+
+/** 能收普通消息，但原生许可能力仍是 unknown 的配置。 */
+const unknownPermissionConfig = {
+  ...memberConfig,
+  configId: "cfg_member_unknown",
+  identityHash: "h_member_unknown",
+  capabilities: {
+    ...verifiedConfig.capabilities,
+    "permission.native": evidence("unknown"),
+  },
+};
+
+/** 根本没有 conversation.send 证据的配置。 */
+const noSendConfig = {
+  ...verifiedConfig,
+  configId: "cfg_tui",
+  candidateId: "cand_tui",
+  product: "Tui",
+  identityHash: "h_tui",
+  capabilities: {
+    ...verifiedConfig.capabilities,
+    "conversation.send": evidence("failed"),
+    "permission.native": evidence("unknown"),
+  },
+};
+
+/* ---------- 任务图（可画出关系图） ---------- */
+
+const graph = {
+  graphId: "tg_1",
+  revision: 1,
+  objective: "实现 CSV 导出并写文档",
+  state: "confirmed",
+  hash: "hash_1",
+  workspace: { root: "D:\\work\\demo", mode: "git" },
+  nodes: [
+    { nodeId: "cases", title: "梳理用例", role: "reviewer", readScopes: ["."], writeScopes: [] },
+    { nodeId: "impl", title: "实现导出", role: "worker", readScopes: ["src"], writeScopes: ["src"] },
+    { nodeId: "docs", title: "写文档", role: "writer", readScopes: ["src", "docs"], writeScopes: ["docs"] },
+  ],
+  edges: [
+    { from: "cases", to: "impl", kind: "provides" },
+    { from: "impl", to: "docs", kind: "provides" },
+    { from: "docs", to: "impl", kind: "depends_on" },
+  ],
+};
+
+/* ---------- 快照条目 ---------- */
+
+const nodeState = (overrides = {}) => ({
+  nodeId: "impl",
+  title: "实现导出",
+  role: "worker",
+  status: "running",
+  dependsOn: [],
+  attemptIds: ["att_impl_1"],
+  artifactIds: [],
+  paneIds: ["pane_impl"],
+  readScopes: ["src"],
+  writeScopes: ["src"],
+  ...overrides,
+});
+
+/** 每个节点允许什么：决定成员窗格能提供哪些动作。 */
+const nodeAuth = (overrides = {}) => ({
+  nodeId: "impl",
+  configId: "cfg_member",
+  /** 节点要求的权限档；只读节点不得被授予写或终端接管。 */
+  permissionProfile: "workspace-write",
+  readOnly: false,
+  /** 范围内仍需逐次审批的命令；为空表示没有需要用户决定的许可。 */
+  approvalOperations: ["shell"],
+  /** 节点策略是否允许用户向它发送普通消息。 */
+  allowMemberInput: true,
+  /** 节点策略是否允许用户回答澄清。 */
+  allowAnswer: true,
   ...overrides,
 });
 
 const pane = (overrides = {}) => ({
-  id: "pane_lead",
-  source: "structured",
-  route: { ...structuredRoute },
-  sessionId: "sess_A",
+  paneId: "pane_impl",
   runId: "run_1",
-  nodeId: "cases",
-  attemptId: "att_1",
-  agentId: "cfg_lead",
-  role: "lead",
+  nodeId: "impl",
+  attemptId: "att_impl_1",
+  sessionId: "sess_impl",
+  agentId: "cfg_member",
+  role: "worker",
+  product: "Member",
+  source: "structured",
   status: "running",
-  entries: [],
-  pendingRequests: [],
+  attach: "detached",
+  capabilities: [],
   inputEnabled: false,
-  capabilities: capabilitiesFor("structured", false),
-  terminal: null,
-  resultText: null,
+  entries: [],
+  pendingApprovals: [],
+  lastProgressAt: null,
+  screen: null,
+  manualTakeover: false,
+  operator: null,
   ...overrides,
 });
 
-// 覆盖 source 或 inputEnabled 时，能力与终端状态也必须跟着变，否则夹具自相矛盾。
-const paneWith = (changes) => {
-  const merged = { ...pane(), ...changes };
-  merged.capabilities = capabilitiesFor(merged.source, merged.inputEnabled);
-  merged.terminal = merged.source === "terminal" ? { attachState: "observe", leasedBy: null } : null;
-  return merged;
-};
-
-const tuiSession = (overrides = {}) =>
-  session({
-    sessionId: "sess_T1",
-    route: { ...tuiRoute },
-    configId: "cfg_tui",
-    agentId: "cfg_tui",
-    role: "member",
-    source: "terminal",
-    state: "running",
+const leadPane = (overrides = {}) =>
+  pane({
+    paneId: "pane_cases",
+    nodeId: "cases",
+    attemptId: "att_cases_1",
+    sessionId: "sess_cases",
+    agentId: "cfg_lead",
+    role: "reviewer",
+    product: "Lead",
     ...overrides,
   });
 
 const tuiPane = (overrides = {}) =>
-  paneWith({
-    id: "pane_tui",
-    source: "terminal",
-    route: { ...tuiRoute },
-    sessionId: "sess_T1",
-    nodeId: "tui",
-    attemptId: "att_tui",
+  pane({
+    paneId: "pane_docs",
+    nodeId: "docs",
+    attemptId: "att_docs_1",
+    sessionId: "sess_docs",
     agentId: "cfg_tui",
-    role: "member",
+    role: "writer",
+    product: "Tui",
+    source: "terminal",
+    attach: "observing",
+    screen: { columns: 80, rows: 24, lines: [""], alternateScreen: false },
     ...overrides,
   });
 
-const resultPane = (overrides = {}) =>
-  paneWith({
-    id: "pane_result",
-    source: "result-only",
-    route: { ...resultRoute },
-    sessionId: "sess_R1",
-    nodeId: "verify",
-    attemptId: "att_verify",
-    agentId: "cfg_cli",
-    role: "verifier",
-    ...overrides,
-  });
-
-const resultSession = (overrides = {}) =>
-  session({
-    sessionId: "sess_R1",
-    route: { ...resultRoute },
-    configId: "cfg_cli",
-    agentId: "cfg_cli",
-    role: "verifier",
-    source: "result-only",
-    ...overrides,
-  });
-
-const terminalSession = (overrides = {}) => ({
-  sessionId: "sess_T1",
-  route: { ...tuiRoute },
-  configId: "cfg_tui",
-  columns: 24,
-  rows: 80,
-  attachState: "observe",
-  leasedBy: null,
+const request = (overrides = {}) => ({
+  request: permitA,
+  paneId: "pane_impl",
+  kind: "permit",
+  text: "运行 shell 命令",
+  command: "npm test",
+  scope: "src",
+  status: "pending",
   ...overrides,
 });
 
+/** 一份自洽的快照：一次运行、三个窗格（结构化 Lead、结构化成员、终端成员）。 */
+const snapshot = (overrides = {}) => {
+  // 每个窗格的能力都按后端规则、用它自己的真实依据算出来（终端窗格要带上来源）。
+  const capabilities = {
+    "pane_cases": caps(verifiedConfig, nodeAuth({ nodeId: "cases", configId: "cfg_lead", approvalOperations: [] }), false),
+    "pane_impl": caps(memberConfig, nodeAuth(), false),
+    "pane_docs": caps(noSendConfig, nodeAuth({ nodeId: "docs", configId: "cfg_tui", allowMemberInput: false }), false, "terminal"),
+  };
+  return {
+    contractVersion: BACKEND_CONTRACT_VERSION,
+    revision: 7,
+    lastSeq: 12,
+    generatedAt: now(),
+    projectId,
+    project: { projectId, root: "D:\\work\\demo", dataDir: "D:\\data\\proj_1" },
+    agents: {
+      lead: { agentId: "cfg_lead", product: "Lead", version: "1.0", model: "gpt-5", executable: "lead.exe" },
+      member: { agentId: "cfg_member", product: "Member", version: "1.0", model: "claude", executable: "member.exe" },
+    },
+    configs: [verifiedConfig, memberConfig, unknownPermissionConfig, noSendConfig],
+    graph,
+    run: {
+      runId: "run_1",
+      graphId: "tg_1",
+      graphRevision: 1,
+      revision: 1,
+      status: "running",
+      createdAt: now(),
+    },
+    runs: [{ runId: "run_1", graphId: "tg_1", revision: 1, status: "running" }],
+    nodes: [
+      // 运行态节点的读写范围与任务图里它的定义一致（后端不得凭快照扩大授权）。
+      nodeState({ nodeId: "cases", title: "梳理用例", role: "reviewer", attemptIds: ["att_cases_1"], paneIds: ["pane_cases"], readScopes: ["."], writeScopes: [] }),
+      nodeState(),
+      nodeState({ nodeId: "docs", title: "写文档", role: "writer", attemptIds: ["att_docs_1"], paneIds: ["pane_docs"], readScopes: ["src", "docs"], writeScopes: ["docs"] }),
+    ],
+    authorisations: [
+      nodeAuth({ nodeId: "cases", configId: "cfg_lead", approvalOperations: [], writeScopes: [] }),
+      nodeAuth(),
+      nodeAuth({ nodeId: "docs", configId: "cfg_tui", allowMemberInput: false }),
+    ],
+    panes: [
+      leadPane({ capabilities: capabilities["pane_cases"] }),
+      pane({ capabilities: capabilities["pane_impl"], pendingApprovals: [{ ref: permitA, title: "运行 shell 命令", command: "npm test", scope: "src" }] }),
+      tuiPane({ capabilities: capabilities["pane_docs"] }),
+    ],
+    sessions: [
+      { sessionId: "sess_cases", route: { ...leadRoute }, configId: "cfg_lead", agentId: "cfg_lead", role: "reviewer", source: "structured", connectionEpoch: 1, state: "running", inputEnabled: false },
+      { sessionId: "sess_impl", route: { ...memberARoute }, configId: "cfg_member", agentId: "cfg_member", role: "worker", source: "structured", connectionEpoch: 2, state: "waiting", inputEnabled: false },
+      { sessionId: "sess_docs", route: { ...memberBRoute }, configId: "cfg_tui", agentId: "cfg_tui", role: "writer", source: "terminal", connectionEpoch: 1, state: "running", inputEnabled: false },
+    ],
+    terminals: [
+      { sessionId: "sess_docs", route: { ...memberBRoute }, configId: "cfg_tui", columns: 80, rows: 24, attachState: "observe", leasedBy: null },
+    ],
+    requests: [request()],
+    artifacts: [],
+    delivery: null,
+    audit: { denials: 0, decisions: 0, stops: 0 },
+    receipts: [],
+    leases: [],
+    ...overrides,
+  };
+};
+
+/** 把某个节点的权限改掉，并同步重算它窗格的能力（否则快照自相矛盾）。 */
+const withAuth = (overrides) => {
+  const nodeId = overrides.nodeId ?? "impl";
+  const base = snapshot();
+  const auth = { ...nodeAuth(), ...overrides };
+  const config = base.configs.find((item) => item.configId === auth.configId);
+  const paneId = base.nodes.find((node) => node.nodeId === nodeId).paneIds[0];
+  const owner = base.panes.find((item) => item.paneId === paneId);
+  const pending = base.requests.filter((item) => item.request.nodeId === nodeId).map((item) => item.request);
+  return {
+    ...base,
+    authorisations: base.authorisations.map((item) => (item.nodeId === nodeId ? auth : item)),
+    panes: base.panes.map((item) =>
+      item.paneId === paneId
+        ? { ...item, capabilities: caps(config, auth, item.inputEnabled) }
+        : item,
+    ),
+  };
+};
+
 const lease = (overrides = {}) => ({
-  sessionId: "sess_T1",
+  sessionId: "sess_docs",
   owner: "client_alice",
   acquiredAt: now(),
   releasedAt: null,
   ...overrides,
 });
 
-/** 一份自洽的快照：三种来源的窗格、会话、终端会话与租约互相引用一致。 */
-const snapshot = (overrides = {}) => ({
-  contractVersion: BACKEND_CONTRACT_VERSION,
-  projectId: "proj_1",
-  revision: 7,
-  lastSeq: 12,
-  generatedAt: now(),
-  graph: null,
-  runs: [
-    {
-      runId: "run_1",
-      graphId: "tg_1",
-      graphRevision: 1,
-      revision: 1,
-      status: "running",
-      panes: [pane(), tuiPane(), resultPane()],
-      nodes: [],
-      artifacts: [],
-    },
-  ],
-  sessions: [session(), tuiSession(), resultSession()],
-  terminals: [terminalSession()],
-  pendingRequests: [],
-  delivery: null,
-  audit: { denials: 0, decisions: 0, stops: 0 },
-  receipts: [],
-  leases: [lease()],
-  ...overrides,
-});
+/* ---------- 命令 ---------- */
 
+const attemptTarget = { runId: "run_1", nodeId: "impl", attemptId: "att_impl_1", paneId: "pane_impl" };
+
+/**
+ * 构造一条前端会发送的命令：传输边界上的**信封**——`commandId`、`type`、
+ * `projectId`，加上 `payload`；该命令自己的字段全部在 payload 里。
+ * 这正是前端 client 封装后交给 transport.execute 的形状。
+ */
 const command = (overrides = {}) => ({
   commandId: "cmd_1",
   type: "member.send",
-  projectId: "proj_1",
+  projectId,
   expectedRevision: 7,
   client: "client_alice",
-  payload: { route: { ...structuredRoute }, connectionEpoch: 1, text: "hello" },
+  payload: { ...attemptTarget, text: "hello" },
   ...overrides,
 });
 
-test("command_names_come_from_the_spec_and_are_unique", () => {
-  const spec = [
-    "project.open", "agent.refresh", "agent.select",
-    "task.create", "task.update", "task.confirm",
-    "run.start", "run.pause", "run.resume", "run.cancel", "run.retry",
-    "request.answer", "request.approve", "request.deny",
-    "member.send", "member.input.enable", "member.revoke",
-    "terminal.attach", "terminal.detach", "terminal.takeover", "terminal.input", "terminal.resize",
-    "artifact.preview", "verification.run", "delivery.approve", "delivery.reject",
-  ];
-  // 设计文档 §4.3 的命令名一个不少，也没有计划之外的名字混进来。
-  assert.deepEqual([...BACKEND_COMMAND_NAMES], spec);
-  assert.equal(new Set(BACKEND_COMMAND_NAMES).size, BACKEND_COMMAND_NAMES.length);
-  assert.equal(BACKEND_CONTRACT_VERSION, 1);
-});
+/** 一条校验后的命令里，属于该命令自己的字段（即它的 payload）。 */
+const fields = (checked) => checked.payload;
 
-test("duplicate_command_id_replays_the_original_receipt", () => {
-  const clock = { value: 0 };
-  const tick = () => {
-    clock.value += 1;
-    return new Date(Date.UTC(2026, 11, 8, 12, 0, clock.value)).toISOString();
-  };
-  const ledger = new CommandReceiptLedger({ now: tick });
-  const first = ledger.submit(command());
+const context = (overrides = {}) => ({ snapshot: snapshot(), leases: [], ...overrides });
 
-  // 首次提交：受理，不是重放。
-  assert.equal(first.replayed, false);
-  assert.equal(first.receipt.commandId, "cmd_1");
-  assert.equal(first.receipt.status, "accepted");
-  assert.equal(first.receipt.acceptedAt, "2026-12-08T12:00:01.000Z");
-  assert.equal(first.receipt.completedAt, null);
+/* ================================================================== */
+/* P1-1 交付不得丢掉用户选中的文件                                      */
+/* ================================================================== */
 
-  // 键的顺序不同、值完全相同：仍是同一条命令，返回原回执，不产生第二次副作用。
-  const replayed = ledger.submit({
-    projectId: "proj_1",
-    type: "member.send",
-    commandId: "cmd_1",
-    expectedRevision: 7,
-    client: "client_alice",
-    payload: { text: "hello", connectionEpoch: 1, route: { ...structuredRoute } },
-  });
-  assert.equal(replayed.replayed, true);
-  assert.equal(replayed.receipt, first.receipt);
-  assert.equal(replayed.receipt.acceptedAt, first.receipt.acceptedAt);
-
-  // 回执完成后重放：仍返回同一张（已更新的）回执。
-  ledger.settle("cmd_1", "completed");
-  const afterSettle = ledger.submit(command());
-  assert.equal(afterSettle.replayed, true);
-  assert.equal(afterSettle.receipt, first.receipt);
-  assert.equal(afterSettle.receipt.status, "completed");
-  assert.equal(afterSettle.receipt.completedAt, "2026-12-08T12:00:02.000Z");
-
-  // 不同 commandId 互不影响。
-  const second = ledger.submit(command({ commandId: "cmd_2" }));
-  assert.equal(second.replayed, false);
-  assert.equal(second.receipt.commandId, "cmd_2");
-});
-
-test("duplicate_command_id_with_a_different_payload_is_rejected", () => {
-  const ledger = new CommandReceiptLedger({ now });
-  ledger.submit(command());
-
-  // 同一 commandId、不同内容：不能静默当成重放，否则用户的第二次操作会被吞掉。
-  const changedText = rejection(() =>
-    ledger.submit(command({ payload: { route: { ...structuredRoute }, connectionEpoch: 1, text: "changed" } })),
-  );
-  assert.deepEqual(changedText, { code: "ERR_COMMAND_ID_REUSED", path: "commandId" });
-
-  const changedType = rejection(() =>
-    ledger.submit(command({ type: "run.cancel", payload: { runId: "run_1" } })),
-  );
-  assert.equal(changedType.code, "ERR_COMMAND_ID_REUSED");
-
-  const changedProject = rejection(() => ledger.submit(command({ projectId: "proj_other" })));
-  assert.equal(changedProject.code, "ERR_COMMAND_ID_REUSED");
-
-  // 被拒绝的那次提交没有覆盖原回执。
-  assert.equal(ledger.get("cmd_1").status, "accepted");
-});
-
-test("receipt_lifecycle_is_consistent_with_the_snapshot_contract", () => {
-  let clock = 0;
-  const ledger = new CommandReceiptLedger({
-    now: () => new Date(Date.UTC(2026, 11, 8, 12, 0, ++clock)).toISOString(),
-  });
-  ledger.submit(command());
-  ledger.submit(command({ commandId: "cmd_2" }));
-
-  // 结束回执：记录状态、原因与稳定错误码。时钟每读一次加一：两次 submit
-  // 用掉前两拍，所以这次 settle 落在第三拍。
-  const rejected = ledger.settle("cmd_1", "rejected", "stale revision", "ERR_STALE_REVISION");
-  assert.equal(rejected.status, "rejected");
-  assert.equal(rejected.detail, "stale revision");
-  assert.equal(rejected.code, "ERR_STALE_REVISION");
-  assert.equal(rejected.completedAt, "2026-12-08T12:00:03.000Z");
-
-  // 已结束的回执不能再改：不能把一次拒绝改写成完成。
-  assert.deepEqual(
-    rejection(() => ledger.settle("cmd_1", "completed")),
-    { code: "ERR_RECEIPT_STATE", path: "status" },
-  );
-  assert.equal(ledger.get("cmd_1").status, "rejected");
-
-  // 结束一张不存在的回执是一个错误，不能悄悄新建。
-  assert.equal(rejection(() => ledger.settle("cmd_ghost", "completed")).code, "ERR_REQUIRED_FIELD");
-  assert.equal(ledger.list().length, 2);
-
-  // 账本里的回执放进快照后能通过快照校验：受理中的没有完成时间，
-  // 已结束的带完成时间，两者都与 CommandReceipt 的状态规则一致。
-  const withReceipts = assertBackendSnapshot(snapshot({ receipts: ledger.list() }));
-  assert.equal(withReceipts.receipts.length, 2);
-  assert.equal(withReceipts.receipts[0].code, "ERR_STALE_REVISION");
-  assert.equal(withReceipts.receipts[1].status, "accepted");
-
-  // 快照校验拒绝状态与时间自相矛盾的回执：未结束却有完成时间。
-  assert.deepEqual(
-    rejection(() =>
-      assertBackendSnapshot(
-        snapshot({ receipts: [{ ...withReceipts.receipts[1], completedAt: now() }] }),
-      ),
-    ),
-    { code: "ERR_RECEIPT_STATE", path: "receipts[0].completedAt" },
-  );
-});
-
-test("stale_revision_is_rejected", () => {
+test("delivery_approve_preserves_exactly_the_selected_paths", () => {
   const current = snapshot();
-  const cancel = (overrides) =>
+  const approve = (payload) =>
     assertBackendCommand(
-      command({ type: "run.cancel", payload: { runId: "run_1" }, ...overrides }),
+      command({ type: "delivery.approve", payload: { runId: "run_1", ...payload } }),
       { snapshot: current },
     );
 
-  // 前端基于旧画面操作：断言的 revision 落后于快照，必须拒绝。
-  const stale = rejection(() => cancel({ expectedRevision: 6 }));
-  assert.deepEqual(stale, { code: "ERR_STALE_REVISION", path: "expectedRevision" });
+  // 只选了一个文件：回写范围必须恰好是这一个，不能扩大成“全部就绪文件”。
+  const one = approve({ selectedPaths: ["src/export.ts"] });
+  assert.deepEqual(fields(one).selectedPaths, ["src/export.ts"]);
 
-  // 断言的 revision 超前于快照同样无效：客户端不可能看到未来的版本。
-  const ahead = rejection(() => cancel({ expectedRevision: 8 }));
-  assert.deepEqual(ahead, { code: "ERR_STALE_REVISION", path: "expectedRevision" });
+  // 多个文件的顺序原样保留。
+  const many = approve({ selectedPaths: ["b.md", "a.md"] });
+  assert.deepEqual(fields(many).selectedPaths, ["b.md", "a.md"]);
 
-  // 与当前 revision 一致则放行，并在收紧后的命令里原样保留。
-  const accepted = cancel({ expectedRevision: 7 });
-  assert.equal(accepted.type, "run.cancel");
-  assert.equal(accepted.expectedRevision, 7);
+  // 空字符串、非字符串、非数组都不是合法的选择。
+  assert.deepEqual(
+    rejection(() => approve({ selectedPaths: [""] })),
+    { code: "ERR_REQUIRED_FIELD", path: "payload.selectedPaths[0]" },
+  );
+  assert.equal(rejection(() => approve({ selectedPaths: "src" })).code, "ERR_TYPE");
 });
 
-test("wrong_pane_ownership_is_rejected", () => {
+test("delivery_distinguishes_an_explicit_empty_selection_from_an_omitted_one", () => {
   const current = snapshot();
-
-  // 终端输入指向结构化窗格的会话：结构化窗格没有终端输入通道。
-  const intoStructured = rejection(() =>
+  const approve = (payload) =>
     assertBackendCommand(
-      command({
-        type: "terminal.input",
-        payload: { sessionId: "sess_A", data: "ls\r" },
-      }),
-      { snapshot: current, leases: [lease({ sessionId: "sess_A" })] },
-    ),
-  );
-  assert.deepEqual(intoStructured, { code: "ERR_PANE_OWNERSHIP", path: "payload.sessionId" });
-
-  // 普通消息指向终端窗格：结构化通道不存在，输入必须走 terminal.input（并先接管）。
-  const messageIntoTerminal = rejection(() =>
-    assertBackendCommand(
-      command({
-        payload: { route: { ...tuiRoute }, connectionEpoch: 1, text: "hello" },
-      }),
-      { snapshot: current },
-    ),
-  );
-  assert.equal(messageIntoTerminal.code, "ERR_PANE_OWNERSHIP");
-
-  // 结果型窗格既不接消息也不接终端输入。
-  const intoResultOnly = rejection(() =>
-    assertBackendCommand(
-      command({
-        type: "terminal.input",
-        payload: { sessionId: "sess_R1", data: "ls\r" },
-      }),
-      { snapshot: current, leases: [lease({ sessionId: "sess_R1" })] },
-    ),
-  );
-  assert.equal(intoResultOnly.code, "ERR_PANE_OWNERSHIP");
-
-  const messageIntoResultOnly = rejection(() =>
-    assertBackendCommand(
-      command({
-        payload: { route: { ...resultRoute }, connectionEpoch: 1, text: "hello" },
-      }),
-      { snapshot: current },
-    ),
-  );
-  assert.equal(messageIntoResultOnly.code, "ERR_PANE_OWNERSHIP");
-
-  // 窗格自己声明的会话与它的路由不一致：这份快照自身不可信，按归属错误拒绝。
-  // 窗格仍声明 sess_A（所以不是“未知会话”），但它的路由指向别的会话。
-  const inconsistentPane = rejection(() =>
-    assertPaneOwnership("sess_A", "member.send", {
-      ...current,
-      runs: [
-        {
-          ...current.runs[0],
-          panes: [pane({ route: { ...structuredRoute, sessionId: "sess_X" } })],
-        },
-      ],
-    }),
-  );
-  assert.deepEqual(inconsistentPane, { code: "ERR_PANE_OWNERSHIP", path: "payload.sessionId" });
-});
-
-test("unknown_session_id_is_rejected", () => {
-  const current = snapshot();
-  const approve = (sessionId) =>
-    assertBackendCommand(
-      command({
-        type: "request.approve",
-        payload: {
-          request: { ...permitRef, sessionId },
-          connectionEpoch: 1,
-        },
-      }),
+      command({ type: "delivery.approve", payload: { runId: "run_1", ...payload } }),
       { snapshot: current },
     );
 
-  // 会话不存在：请求引用无法绑定到任何真实会话。
-  const unknown = rejection(() => approve("sess_ghost"));
-  assert.deepEqual(unknown, { code: "ERR_UNKNOWN_SESSION", path: "payload.request.sessionId" });
+  // 省略 selectedPaths：意图是“交付全部就绪文件”。
+  const omitted = approve({});
+  assert.equal("selectedPaths" in fields(omitted), false);
 
-  // 终端输入指向不存在的会话，同样在到达 Agent 之前拒绝。
-  const unknownTerminal = rejection(() =>
-    assertBackendCommand(
-      command({
-        type: "terminal.input",
-        payload: { sessionId: "sess_ghost", data: "ls\r" },
-      }),
-      { snapshot: current, leases: [lease({ sessionId: "sess_ghost" })] },
-    ),
+  // 显式空选择：意图是“不交付任何文件”。它与省略是两种意图，
+  // 校验后必须仍然是一个空数组，不能被折叠成“全部”。
+  const explicitEmpty = approve({ selectedPaths: [] });
+  assert.deepEqual(fields(explicitEmpty).selectedPaths, []);
+
+  // 两者必须不同：JSON 往返后也不会混同。
+  assert.notEqual(JSON.stringify(fields(omitted)), JSON.stringify(fields(explicitEmpty)));
+
+  // null 不是合法的“没选”：省略就真的不要带这个字段。把 null 当成“省略”
+  // 会让它变成“交付全部就绪文件”，正是必须避免的折叠，所以拒绝。
+  assert.deepEqual(
+    rejection(() => approve({ selectedPaths: null })),
+    { code: "ERR_REQUIRED_FIELD", path: "payload.selectedPaths" },
   );
-  assert.deepEqual(unknownTerminal, { code: "ERR_UNKNOWN_SESSION", path: "payload.sessionId" });
 
-  // 会话存在但没有待决请求：不能凭空批准一个不存在的请求。
-  const notPending = rejection(() => approve("sess_A"));
-  assert.equal(notPending.code, "ERR_REQUEST_NOT_PENDING");
+  // delivery.reject 不带选择。
+  const rejected = assertBackendCommand(
+    command({ type: "delivery.reject", payload: { runId: "run_1" } }),
+    { snapshot: current },
+  );
+  assert.deepEqual(fields(rejected), { runId: "run_1" });
 });
 
-test("terminal_input_requires_an_owned_lease_on_the_exact_session", () => {
+/* ================================================================== */
+/* P1-2 可以只停止或重试一次尝试                                        */
+/* ================================================================== */
+
+test("attempt_stop_targets_one_member_and_leaves_the_other_running", () => {
   const current = snapshot();
-  const input = (overrides) =>
+  const stop = (payload) =>
     assertBackendCommand(
-      command({
-        type: "terminal.input",
-        payload: { sessionId: "sess_T1", data: "ls\r" },
-        ...overrides,
-      }),
-      overrides.context ?? { snapshot: current, leases: [lease()] },
+      command({ type: "attempt.stop", payload: { runId: "run_1", ...payload } }),
+      { snapshot: current },
     );
-  const context = (overrides) => ({ snapshot: current, leases: [lease(overrides)] });
 
-  // 本客户端持有本会话的活跃租约：放行。
-  const accepted = input({});
-  assert.equal(accepted.type, "terminal.input");
-  assert.equal(accepted.payload.sessionId, "sess_T1");
+  // 只停止成员 A（impl）：命令绑定到它的节点、尝试与窗格。
+  const stopped = stop({ nodeId: "impl", attemptId: "att_impl_1", paneId: "pane_impl" });
+  assert.deepEqual(fields(stopped), { runId: "run_1", nodeId: "impl", attemptId: "att_impl_1", paneId: "pane_impl" });
 
-  // 没有租约：只读观察不能向成员发送输入。
+  // 归属必须自洽：不能拿成员 B 的尝试去停成员 A 的窗格。
   assert.deepEqual(
-    rejection(() => input({ context: { snapshot: current, leases: [] } })),
-    { code: "ERR_TAKEOVER_REQUIRED", path: "payload.sessionId" },
+    rejection(() => stop({ nodeId: "impl", attemptId: "att_docs_1", paneId: "pane_impl" })),
+    { code: "ERR_PANE_OWNERSHIP", path: "payload.attemptId" },
   );
-
-  // 别的客户端持有租约：同一会话也不能替它输入。
+  // 指向成员 B 的窗格、却声称是成员 A 的节点：第一处对不上的是节点。
   assert.deepEqual(
-    rejection(() => input({ context: context({ owner: "client_bob" }) })),
-    { code: "ERR_TAKEOVER_NOT_OWNER", path: "client" },
+    rejection(() => stop({ nodeId: "impl", attemptId: "att_impl_1", paneId: "pane_docs" })),
+    { code: "ERR_PANE_OWNERSHIP", path: "payload.nodeId" },
   );
-
-  // 本客户端持有另一个会话的租约：那个租约不能授权往这个会话写入。
+  // 就算节点与尝试都写成成员 B 的，也仍然是停成员 B：A 不受影响。
+  const stopB = stop({ nodeId: "docs", attemptId: "att_docs_1", paneId: "pane_docs" });
+  assert.deepEqual(fields(stopB), { runId: "run_1", nodeId: "docs", attemptId: "att_docs_1", paneId: "pane_docs" });
+  // 别的运行里的尝试不存在。
   assert.deepEqual(
-    rejection(() => input({ context: context({ sessionId: "sess_T9" }) })),
-    { code: "ERR_TAKEOVER_REQUIRED", path: "payload.sessionId" },
+    rejection(() => stop({ runId: "run_other", nodeId: "impl", attemptId: "att_impl_1", paneId: "pane_impl" })),
+    { code: "ERR_UNKNOWN_RUN", path: "payload.runId" },
   );
-
-  // 租约已释放：等价于没有租约。
   assert.deepEqual(
-    rejection(() => input({ context: context({ releasedAt: now() }) })),
-    { code: "ERR_TAKEOVER_REQUIRED", path: "payload.sessionId" },
-  );
-
-  // 命令没有声明客户端身份：无从核对租约归属。
-  assert.deepEqual(
-    rejection(() => input({ client: undefined })),
-    { code: "ERR_REQUIRED_FIELD", path: "client" },
+    rejection(() => stop({ nodeId: "ghost", attemptId: "att_impl_1", paneId: "pane_impl" })),
+    { code: "ERR_UNKNOWN_NODE", path: "payload.nodeId" },
   );
 });
 
-test("terminal_input_rejects_a_different_session_even_with_a_leased_neighbour", () => {
-  const current = snapshot({
-    sessions: [session(), tuiSession(), tuiSession({ sessionId: "sess_T2", route: { ...tuiRoute, sessionId: "sess_T2" }, agentId: "cfg_tui2", configId: "cfg_tui2" }), resultSession()],
-    terminals: [
-      terminalSession(),
-      terminalSession({ sessionId: "sess_T2", route: { ...tuiRoute, sessionId: "sess_T2" }, agentId: "cfg_tui2", configId: "cfg_tui2" }),
-    ],
-    runs: [
-      {
-        ...snapshot().runs[0],
-        panes: [
-          pane(),
-          tuiPane(),
-          resultPane(),
-          tuiPane({
-            id: "pane_tui_b",
-            sessionId: "sess_T2",
-            route: { ...tuiRoute, sessionId: "sess_T2" },
-            agentId: "cfg_tui2",
-          }),
-        ],
-      },
-    ],
-    leases: [lease({ sessionId: "sess_T2" })],
-  });
-
-  // 持有 pane_tui_b 的租约，却把输入发往 pane_tui：另一个窗格的租约不能授权。
-  assert.deepEqual(
-    rejection(() =>
-      assertBackendCommand(
-        command({
-          type: "terminal.input",
-          payload: { sessionId: "sess_T1", data: "ls\r" },
-        }),
-        { snapshot: current, leases: current.leases },
-      ),
-    ),
-    { code: "ERR_TAKEOVER_REQUIRED", path: "payload.sessionId" },
-  );
-
-  // 输入发往自己持有租约的那个会话：放行。
-  const accepted = assertBackendCommand(
-    command({
-      type: "terminal.input",
-      payload: { sessionId: "sess_T2", data: "ls\r" },
-    }),
-    { snapshot: current, leases: current.leases },
-  );
-  assert.equal(accepted.payload.sessionId, "sess_T2");
-});
-
-test("terminal_resize_and_takeover_follow_the_same_ownership_rules", () => {
+test("attempt_retry_follows_the_same_attempt_binding", () => {
   const current = snapshot();
+  const retry = (payload) =>
+    assertBackendCommand(
+      command({ type: "attempt.retry", payload: { runId: "run_1", ...payload } }),
+      { snapshot: current },
+    );
 
-  // 调整尺寸同样要写向终端会话，同样需要本会话的接管租约。
-  assert.deepEqual(
-    rejection(() =>
-      assertBackendCommand(
-        command({ type: "terminal.resize", payload: { sessionId: "sess_T1", columns: 100, rows: 30 } }),
-        { snapshot: current, leases: [] },
-      ),
-    ),
-    { code: "ERR_TAKEOVER_REQUIRED", path: "payload.sessionId" },
-  );
-
-  const resized = assertBackendCommand(
-    command({ type: "terminal.resize", payload: { sessionId: "sess_T1", columns: 100, rows: 30 } }),
-    { snapshot: current, leases: [lease()] },
-  );
-  assert.equal(resized.payload.columns, 100);
-
-  // 申请接管只要求目标是一个真实终端会话，不要求事先持有租约。
-  const takeover = assertBackendCommand(
-    command({ type: "terminal.takeover", payload: { sessionId: "sess_T1" } }),
-    { snapshot: current, leases: [] },
-  );
-  assert.equal(takeover.type, "terminal.takeover");
-
-  // 结构化会话没有屏幕可接管。
-  assert.deepEqual(
-    rejection(() =>
-      assertBackendCommand(
-        command({ type: "terminal.takeover", payload: { sessionId: "sess_A" } }),
-        { snapshot: current, leases: [] },
-      ),
-    ),
-    { code: "ERR_PANE_OWNERSHIP", path: "payload.sessionId" },
-  );
-});
-
-test("route_completeness_and_request_ref_binding", () => {
-  // 路由六个字段缺一不可；缺 attemptId 就无法绑定到原调用。
-  const { attemptId: _omitted, ...withoutAttempt } = route;
-  assert.deepEqual(
-    rejection(() => assertRouteComplete(withoutAttempt)),
-    { code: "ERR_REQUIRED_FIELD", path: "route.attemptId" },
-  );
-  assert.deepEqual(
-    rejection(() => assertRouteComplete({ ...route, runId: "" })),
-    { code: "ERR_REQUIRED_FIELD", path: "route.runId" },
-  );
-  // revision 为 0、负数或非整数都无效。
-  assert.equal(rejection(() => assertRouteComplete({ ...route, revision: 0 })).code, "ERR_RANGE");
-  assert.equal(rejection(() => assertRouteComplete({ ...route, revision: 1.5 })).code, "ERR_TYPE");
-  assert.equal(rejection(() => assertRouteComplete(null)).code, "ERR_TYPE");
-
-  const complete = assertRouteComplete(route);
-  assert.deepEqual(complete, route);
-
-  // 请求引用必须与它所在的路由逐字段一致；错会话、错尝试的引用不能回到原调用。
-  assert.deepEqual(
-    rejection(() => assertRequestRefBinding(permitRef, { ...route, sessionId: "sess_B" }, 1)),
-    { code: "ERR_REQUEST_SCOPE", path: "requestRef.sessionId" },
-  );
+  assert.equal(retry({ nodeId: "impl", attemptId: "att_impl_1", paneId: "pane_impl" }).type, "attempt.retry");
   assert.equal(
-    rejection(() => assertRequestRefBinding(permitRef, { ...route, attemptId: "att_2" }, 1)).code,
-    "ERR_REQUEST_SCOPE",
-  );
-  // 请求属于别的项目：不能借本项目的路由投递。
-  assert.equal(
-    rejection(() => assertRequestRefBinding(permitRef, { ...route, projectId: "proj_2" }, 1)).code,
-    "ERR_REQUEST_SCOPE",
-  );
-
-  // 连接代次由命令显式携带，必须等于请求引用里的代次：重连后的旧请求失效。
-  const bound = assertRequestRefBinding(permitRef, route, 1);
-  assert.equal(bound.nativeId, "7");
-  // 命令给出的代次与引用里的不一致：出错的是引用自带的那个值。
-  assert.deepEqual(
-    rejection(() => assertRequestRefBinding(permitRef, route, 0)),
-    { code: "ERR_CONNECTION_EPOCH", path: "requestRef.connectionEpoch" },
-  );
-  // 命令根本没带代次：出错的是命令的那一侧。
-  assert.deepEqual(
-    rejection(() => assertRequestRefBinding(permitRef, route, undefined)),
-    { code: "ERR_REQUIRED_FIELD", path: "connectionEpoch" },
-  );
-});
-
-test("request_commands_bind_to_the_pending_request_and_the_live_epoch", () => {
-  const current = snapshot({
-    sessions: [session({ connectionEpoch: 3 }), resultSession()],
-    pendingRequests: [
-      { request: { ...permitRef, connectionEpoch: 3 }, paneId: "pane_lead", title: "run tests", command: "npm test", scope: null },
-      { request: { ...askRef, connectionEpoch: 3 }, paneId: "pane_lead", title: "which file?", command: null, scope: null },
-    ],
-  });
-  const live = { connectionEpoch: 3 };
-  const decide = (overrides) =>
-    assertBackendCommand(
-      command({ type: "request.approve", payload: { request: { ...permitRef, ...live }, connectionEpoch: 3 }, ...overrides }),
-      { snapshot: current },
-    );
-
-  const approved = decide({});
-  assert.equal(approved.type, "request.approve");
-  assert.equal(approved.payload.request.connectionEpoch, 3);
-
-  // 请求引用是旧连接代次的：重连后旧请求不得复活。命令自带的代次是对的，
-  // 出错的是引用里的代次，所以拒绝落在 payload.request.connectionEpoch。
-  assert.deepEqual(
-    rejection(() => decide({ payload: { request: { ...permitRef, connectionEpoch: 1 }, connectionEpoch: 3 } })),
-    { code: "ERR_CONNECTION_EPOCH", path: "payload.request.connectionEpoch" },
-  );
-
-  // 命令携带的代次与请求引用不一致。
-  assert.deepEqual(
-    rejection(() => decide({ payload: { request: { ...permitRef, ...live }, connectionEpoch: 1 } })),
-    { code: "ERR_CONNECTION_EPOCH", path: "payload.connectionEpoch" },
-  );
-
-  // 拒绝与回答同样绑定。
-  assert.equal(assertBackendCommand(command({ type: "request.deny", payload: { request: { ...permitRef, ...live }, connectionEpoch: 3 } }), { snapshot: current }).type, "request.deny");
-  assert.equal(assertBackendCommand(command({ type: "request.answer", payload: { request: { ...askRef, ...live }, connectionEpoch: 3, text: "src/index.ts" } }), { snapshot: current }).type, "request.answer");
-
-  // 回答必须带非空文本。
-  assert.deepEqual(
-    rejection(() => decide({ type: "request.answer", payload: { request: { ...askRef, ...live }, connectionEpoch: 3, text: "" } })),
-    { code: "ERR_REQUIRED_FIELD", path: "payload.text" },
-  );
-});
-
-test("pane_ownership_validator_distinguishes_the_three_sources", () => {
-  const current = snapshot();
-
-  // 普通消息可以进入结构化窗格。
-  assert.deepEqual(assertPaneOwnership("sess_A", "member.send", current), {
-    paneId: "pane_lead",
-    source: "structured",
-  });
-  // 终端输入只能进入来源为 terminal 的窗格。
-  assert.deepEqual(assertPaneOwnership("sess_T1", "terminal.input", current), {
-    paneId: "pane_tui",
-    source: "terminal",
-  });
-  assert.deepEqual(assertPaneOwnership("sess_T1", "terminal.resize", current).paneId, "pane_tui");
-  assert.deepEqual(assertPaneOwnership("sess_T1", "terminal.takeover", current).paneId, "pane_tui");
-
-  // 结构化窗格不提供终端输入。
-  assert.deepEqual(
-    rejection(() => assertPaneOwnership("sess_A", "terminal.input", current)),
-    { code: "ERR_PANE_OWNERSHIP", path: "payload.sessionId" },
-  );
-  // 终端窗格与结果型窗格没有结构化消息通道。
-  for (const sessionId of ["sess_T1", "sess_R1"]) {
-    assert.deepEqual(
-      rejection(() => assertPaneOwnership(sessionId, "member.send", current)),
-      { code: "ERR_PANE_OWNERSHIP", path: "payload.sessionId" },
-    );
-  }
-  // 结果型窗格不提供终端输入。
-  assert.equal(
-    rejection(() => assertPaneOwnership("sess_R1", "terminal.input", current)).code,
+    rejection(() => retry({ nodeId: "impl", attemptId: "att_docs_1", paneId: "pane_impl" })).code,
     "ERR_PANE_OWNERSHIP",
   );
-
-  // 未登记的会话不属于任何窗格。
-  assert.deepEqual(
-    rejection(() => assertPaneOwnership("sess_ghost", "member.send", current)),
-    { code: "ERR_UNKNOWN_SESSION", path: "payload.sessionId" },
-  );
-
-  // 同一个会话被两个窗格声明：归属有歧义，拒绝而不是挑一个。
-  const ambiguous = {
-    ...current,
-    runs: [{ ...current.runs[0], panes: [pane(), pane({ id: "pane_dup" })] }],
-  };
-  assert.deepEqual(
-    rejection(() => assertPaneOwnership("sess_A", "member.send", ambiguous)),
-    { code: "ERR_PANE_OWNERSHIP", path: "payload.sessionId" },
-  );
-});
-
-test("terminal_takeover_ownership_validator", () => {
-  const tui = terminalSession();
-
-  // 同一客户端、同一会话的活跃租约放行。
-  assert.deepEqual(
-    assertTerminalTakeoverOwnership("sess_T1", "client_alice", [lease()], [tui]),
-    { sessionId: "sess_T1", owner: "client_alice" },
-  );
-
-  // 另一个会话的租约不授权本会话。
-  assert.deepEqual(
-    rejection(() => assertTerminalTakeoverOwnership("sess_T1", "client_alice", [lease({ sessionId: "sess_T2" })], [tui])),
-    { code: "ERR_TAKEOVER_REQUIRED", path: "payload.sessionId" },
-  );
-
-  // 只有终端会话才能被接管。
-  assert.deepEqual(
-    rejection(() => assertTerminalTakeoverOwnership("sess_A", "client_alice", [lease({ sessionId: "sess_A" })], [])),
-    { code: "ERR_UNKNOWN_SESSION", path: "payload.sessionId" },
-  );
-});
-
-test("member_send_requires_the_pane_to_accept_input", () => {
-  const current = snapshot();
-
-  // 成员输入默认关闭：没有先 member.input.enable 就不能发消息。
-  // member.* 的 payload 以完整路由定位会话，所以拒绝落在 payload.route.sessionId。
-  const disabled = rejection(() =>
-    assertBackendCommand(
-      command({ payload: { route: { ...structuredRoute }, connectionEpoch: 1, text: "hello" } }),
-      { snapshot: current },
-    ),
-  );
-  assert.deepEqual(disabled, { code: "ERR_MEMBER_INPUT_DISABLED", path: "payload.route.sessionId" });
-
-  // 窗格已开启输入：放行。
-  const enabled = {
-    ...current,
-    runs: [{ ...current.runs[0], panes: [paneWith({ inputEnabled: true }), tuiPane(), resultPane()] }],
-    sessions: [session({ inputEnabled: true }), tuiSession(), resultSession()],
-  };
+  // 运行级的命令仍然保留。
   assert.equal(
-    assertBackendCommand(
-      command({ payload: { route: { ...structuredRoute }, connectionEpoch: 1, text: "hello" } }),
-      { snapshot: enabled },
-    ).type,
+    assertBackendCommand(command({ type: "run.cancel", payload: { runId: "run_1" } }), { snapshot: current }).type,
+    "run.cancel",
+  );
+});
+
+test("a_failed_member_can_actually_be_retried_from_its_pane", () => {
+  // 端到端的前提：前端只在窗格能力里有 retry 时才生成 attempt.retry
+  // （src/ui/management.ts：allows(pane, "retry")）。如果后端从不提供 retry，
+  // 用户就永远重试不了一个失败的成员——命令再合法也没人发得出来。
+  const impl = snapshot().panes.find((pane) => pane.paneId === "pane_impl");
+  assert.equal(impl.capabilities.includes("retry"), true, "a pane must offer retry or the UI can never emit attempt.retry");
+
+  // 快照校验要求能力与证据一致，所以“提供了 retry”与“重试被受理”必须同时成立。
+  const current = assertBackendSnapshot(snapshot());
+  const checked = assertBackendCommand(
+    command({ type: "attempt.retry", payload: { ...attemptTarget } }),
+    { snapshot: current },
+  );
+  assert.deepEqual(fields(checked), attemptTarget);
+
+  // 结果型窗格也能重试：失败成员常常只剩结果可看，但没有消息通道。
+  const resultOnly = caps(verifiedConfig, nodeAuth(), false, "result-only");
+  assert.equal(resultOnly.includes("retry"), true);
+  assert.equal(resultOnly.includes("send"), false);
+});
+
+/* ================================================================== */
+/* P1-3 只凭快照就能画出任务图                                          */
+/* ================================================================== */
+
+test("snapshot_carries_enough_to_draw_the_task_graph", () => {
+  const valid = assertBackendSnapshot(snapshot());
+
+  // 工作区根：表头显示的路径，原样保留（含 Windows 路径里的反斜杠）。
+  assert.equal(valid.project.root, "D:\\work\\demo");
+  assert.equal(valid.graph.workspace.root, "D:\\work\\demo");
+
+  // 图节点：编号、标题、角色、读写范围。
+  const impl = valid.graph.nodes.find((node) => node.nodeId === "impl");
+  assert.deepEqual(impl, { nodeId: "impl", title: "实现导出", role: "worker", readScopes: ["src"], writeScopes: ["src"] });
+
+  // 依赖边：from / to / depends_on|provides。
+  assert.deepEqual(valid.graph.edges, [
+    { from: "cases", to: "impl", kind: "provides" },
+    { from: "impl", to: "docs", kind: "provides" },
+    { from: "docs", to: "impl", kind: "depends_on" },
+  ]);
+
+  // 每个节点的运行态，含它依赖谁。
+  assert.deepEqual(valid.nodes.find((node) => node.nodeId === "docs"), {
+    nodeId: "docs",
+    title: "写文档",
+    role: "writer",
+    status: "running",
+    dependsOn: [],
+    attemptIds: ["att_docs_1"],
+    artifactIds: [],
+    paneIds: ["pane_docs"],
+    readScopes: ["src", "docs"],
+    writeScopes: ["docs"],
+  });
+
+  // 选中的模型：成员与 Lead 各一个。
+  assert.equal(valid.agents.member.model, "claude");
+  assert.equal(valid.agents.lead.model, "gpt-5");
+  assert.equal(valid.agents.member.agentId, "cfg_member");
+
+  // 用快照自己就能把关系图画出来：每条边都指向图里真实存在的节点。
+  const ids = new Set(valid.graph.nodes.map((node) => node.nodeId));
+  for (const edge of valid.graph.edges) {
+    assert.ok(ids.has(edge.from), `edge from unknown node ${edge.from}`);
+    assert.ok(ids.has(edge.to), `edge to unknown node ${edge.to}`);
+  }
+  // 每个运行态节点都能在图里找到定义，并且指向真实存在的窗格。
+  const paneIds = new Set(valid.panes.map((pane) => pane.paneId));
+  for (const node of valid.nodes) {
+    assert.ok(ids.has(node.nodeId), `node ${node.nodeId} is not in the graph`);
+    for (const paneId of node.paneIds) assert.ok(paneIds.has(paneId), `node ${node.nodeId} points at unknown pane ${paneId}`);
+  }
+});
+
+test("snapshot_is_organised_by_the_selected_run", () => {
+  const valid = assertBackendSnapshot(snapshot());
+
+  // 顶层只有一次运行；窗格、节点、请求都属于它。
+  assert.equal(valid.run.runId, "run_1");
+  assert.ok(valid.panes.every((pane) => pane.runId === "run_1"));
+  assert.ok(valid.requests.every((item) => item.request.runId === "run_1"));
+
+  // 另有一份全部运行的列表，供客户端切换运行。
+  assert.deepEqual(valid.runs, [{ runId: "run_1", graphId: "tg_1", revision: 1, status: "running" }]);
+
+  // 窗格属于别的运行：快照自相矛盾，拒绝。
+  assert.deepEqual(
+    rejection(() => assertBackendSnapshot(snapshot({ panes: [pane({ runId: "run_other" })] }))),
+    { code: "ERR_PANE_OWNERSHIP", path: "panes[0].runId" },
+  );
+  // 没有运行时不得带窗格（前端 validateSnapshot 同样拒绝）。
+  assert.deepEqual(
+    rejection(() => assertBackendSnapshot(snapshot({ run: null, panes: [pane()] }))),
+    { code: "ERR_PANE_OWNERSHIP", path: "panes[0]" },
+  );
+});
+
+test("snapshot_without_a_run_is_valid_and_draws_the_draft_graph", () => {
+  // 刚建好任务、还没开始跑：没有运行，也没有窗格，但任务图可以看。
+  const empty = assertBackendSnapshot(
+    snapshot({ run: null, runs: [], panes: [], sessions: [], terminals: [], requests: [], nodes: [], authorisations: [] }),
+  );
+  assert.equal(empty.run, null);
+  assert.deepEqual(empty.panes, []);
+  assert.equal(empty.graph.nodes.length, 3);
+});
+
+test("an_unrecorded_stop_count_stays_null_instead_of_becoming_zero", () => {
+  // 后端没有记录停止次数：快照里带 null，校验后仍然是 null。前端据此显示
+  // “未记录”，而不是伪造一个 0。“没记过”和“一次都没停”是两件事。
+  const unrecorded = assertBackendSnapshot(snapshot({ audit: { denials: 0, decisions: 1, stops: null } }));
+  assert.equal(unrecorded.audit.stops, null);
+  assert.equal(unrecorded.audit.decisions, 1);
+  // JSON 往返之后仍然是 null，不会被序列化成 0 或丢掉。
+  assert.equal(JSON.parse(JSON.stringify(unrecorded)).audit.stops, null);
+
+  // 确实记录过 0 次时，0 原样保留：它与 null 必须能区分。
+  assert.equal(
+    assertBackendSnapshot(snapshot({ audit: { denials: 0, decisions: 0, stops: 0 } })).audit.stops,
+    0,
+  );
+
+  // 记录过的次数必须是非负整数。
+  assert.deepEqual(
+    rejection(() => assertBackendSnapshot(snapshot({ audit: { denials: 0, decisions: 0, stops: -1 } }))),
+    { code: "ERR_RANGE", path: "audit.stops" },
+  );
+  assert.deepEqual(
+    rejection(() => assertBackendSnapshot(snapshot({ audit: { denials: 0, decisions: 0, stops: 1.5 } }))),
+    { code: "ERR_TYPE", path: "audit.stops" },
+  );
+  // 干脆不给这个字段同样是“未记录”，不是 0；但字段本身缺失视为没写清楚，拒绝。
+  assert.deepEqual(
+    rejection(() => assertBackendSnapshot(snapshot({ audit: { denials: 0, decisions: 0 } }))),
+    { code: "ERR_REQUIRED_FIELD", path: "audit.stops" },
+  );
+});
+
+/* ================================================================== */
+/* P1-5 能力来自真实证据与节点授权，不随“此刻有没有待决请求”闪现          */
+/* ================================================================== */
+
+test("unknown_native_permission_is_never_offered_as_approve", () => {
+  // 成员配置的原生许可能力是 unknown：永远不提供批准，哪怕它正等着一条许可。
+  // 拒绝是用户对一条“已提供的批准”做出的决定，所以没有单独的 deny 动作。
+  const unknown = caps(unknownPermissionConfig, nodeAuth(), false);
+  assert.equal(unknown.includes("approve"), false);
+
+  // 同一份配置的澄清答复能力是已证实的：它可以回答澄清，只是不能决定原生许可。
+  // 两种能力各自看自己的证据，不互相顶替。
+  assert.equal(unknown.includes("answer"), true);
+  assert.deepEqual(unknown, ["observe", "stop", "revoke", "retry", "send", "answer"]);
+
+  // 证据齐全的配置：approve 与 answer 是**长期能力**，与此刻有没有待决请求无关。
+  // 它们能不能真的被用上，由管理区里是否有一条对应种类的待决请求决定。
+  assert.deepEqual(caps(verifiedConfig, nodeAuth(), false), [
+    "observe",
+    "stop",
+    "revoke",
+    "retry",
+    "send",
+    "answer",
+    "approve",
+  ]);
+
+  // 节点策略不允许回答：不提供 answer，但许可能力仍然证实，approve 保留。
+  const noAnswer = caps(verifiedConfig, nodeAuth({ allowAnswer: false }), false);
+  assert.equal(noAnswer.includes("answer"), false);
+  assert.equal(noAnswer.includes("approve"), true);
+
+  // 回复能力未证实时同样不提供 answer。
+  const noReply = { ...verifiedConfig, capabilities: { ...verifiedConfig.capabilities, "conversation.reply": evidence("unknown") } };
+  assert.equal(caps(noReply, nodeAuth(), false).includes("answer"), false);
+});
+
+test("may_enable_input_and_may_send_now_are_separate_facts", () => {
+  // 输入当前关闭，但这个窗格允许开启输入：send 必须在能力里，
+  // 否则前端的“开启输入”按钮根本不会生成命令。
+  const off = caps(unknownPermissionConfig, nodeAuth(), false);
+  assert.equal(off.includes("send"), true);
+
+  // 配置没有 conversation.send 证据（failed）：不允许开启输入。
+  const noEvidence = caps(noSendConfig, nodeAuth({ configId: "cfg_tui" }), false);
+  assert.equal(noEvidence.includes("send"), false);
+
+  // 证据为 unknown 同样不算：未经证实的能力不得呈现为可用。
+  const unknownSend = caps(
+    { ...unknownPermissionConfig, capabilities: { ...unknownPermissionConfig.capabilities, "conversation.send": evidence("unknown") } },
+    nodeAuth(),
+    false,
+  );
+  assert.equal(unknownSend.includes("send"), false);
+
+  // 完全没有证据条目也不算。
+  const noEntry = caps({ ...unknownPermissionConfig, capabilities: {} }, nodeAuth(), false);
+  assert.equal(noEntry.includes("send"), false);
+
+  // 节点策略不允许成员输入：配置有证据也不提供。
+  assert.equal(
+    caps(unknownPermissionConfig, nodeAuth({ allowMemberInput: false }), false).includes("send"),
+    false,
+  );
+
+  // “现在能不能发”是另一个事实：由 inputEnabled 表达，不靠增删 send 体现。
+  assert.deepEqual(
+    caps(unknownPermissionConfig, nodeAuth(), true),
+    caps(unknownPermissionConfig, nodeAuth(), false),
+  );
+});
+
+test("result_only_and_terminal_panes_offer_only_what_they_can_do", () => {
+  // 结果型窗格：没有消息通道、没有请求通道，但重试是编排动作，
+  // 一个失败的成员正需要从它的结果窗格里重试。
+  assert.deepEqual(caps(unknownPermissionConfig, nodeAuth(), false, "result-only"), [
+    "observe",
+    "stop",
+    "revoke",
+    "retry",
+  ]);
+
+  // 配置不能恢复会话时，连重试也不提供。
+  const noResume = {
+    ...unknownPermissionConfig,
+    capabilities: { ...unknownPermissionConfig.capabilities, resume: evidence("unknown") },
+  };
+  assert.equal(caps(noResume, nodeAuth(), false, "result-only").includes("retry"), false);
+
+  // 终端窗格可以申请接管；是否能输入由租约决定，不在这里授予。
+  // 终端画面里没有可重试的结构化尝试，所以也没有 retry。
+  assert.deepEqual(caps(noSendConfig, nodeAuth({ nodeId: "docs" }), false, "terminal"), [
+    "observe",
+    "stop",
+    "revoke",
+    "takeover",
+  ]);
+  // 终端窗格绝不被提供结构化的批准：画面文字不能变成许可。
+  assert.equal(
+    caps(verifiedConfig, nodeAuth(), false, "terminal").includes("approve"),
+    false,
+  );
+});
+
+/* ================================================================== */
+/* P1-4 成员的请求要能到达管理区，答复要能回到原调用                     */
+/* ================================================================== */
+
+/** 后端发出的一条 request.created 事件：引用在 payload.requestRef。 */
+const requestCreated = (overrides = {}) => ({
+  eventId: "evt_20",
+  channel: { kind: "attempt", route: { ...memberARoute } },
+  seq: 20,
+  time: now(),
+  origin: "member",
+  kind: "request.created",
+  source: "structured",
+  payload: {
+    paneId: "pane_impl",
+    requestRef: permitA,
+    kind: "permit",
+    text: "运行 shell 命令",
+    command: "npm test",
+    scope: "src",
+  },
+  ...overrides,
+});
+
+test("request_event_carries_the_original_call_reference_on_payload_requestRef", () => {
+  const event = assertBackendEvent(requestCreated());
+
+  // 原调用引用在 payload.requestRef——与 assertEnvelope 的要求是同一个字段。
+  const ref = event.payload.requestRef;
+  assert.equal(ref.nativeId, "7");
+  assert.equal(ref.kind, "permit");
+  assert.equal(ref.connectionEpoch, 2);
+  assert.equal(ref.sessionId, "sess_impl");
+  assert.equal(ref.attemptId, "att_impl_1");
+  // 这个字段是唯一承载引用的地方：不再另有 payload.request。
+  assert.equal("request" in event.payload, false);
+
+  // 事件自带足够的身份，前端据此把它放进正确的窗格。
+  assert.equal(event.payload.paneId, "pane_impl");
+  assert.equal(event.channel.route.nodeId, "impl");
+  assert.equal(event.channel.route.attemptId, "att_impl_1");
+  assert.equal(event.channel.route.runId, "run_1");
+});
+
+test("a_request_event_uses_exactly_one_field_for_the_original_call_reference", () => {
+  // 请求事件的原调用引用只有一个字段名：payload.requestRef。
+  // 既有的事件信封校验（core/validate.ts 的 assertEnvelope）已经要求它，
+  // 所以后端不可能合法地发出只带 payload.request 的事件。
+  // 这里再往前走一步：同时带 payload.request 的事件也被拒绝。“只用一个字段”
+  // 必须是真的——两个名字并存只会让读错字段的那一方继续静默丢请求。
+  const full = requestCreated().payload;
+  const { requestRef: _dropped, ...onlyRequest } = full;
+
+  // 只带 payload.request：信封校验就通不过，并且指名缺的是 requestRef。
+  const misplaced = rejection(() =>
+    assertBackendEvent(requestCreated({ payload: { ...onlyRequest, request: permitA } })),
+  );
+  assert.equal(misplaced.path, "payload.requestRef");
+  assert.equal(misplaced.code, "ERR_TYPE");
+
+  // 两个都带：拒绝，指名多出来的是 payload.request，读错字段不会被悄悄放行。
+  const duplicated = rejection(() =>
+    assertBackendEvent(requestCreated({ payload: { ...full, request: permitA } })),
+  );
+  assert.deepEqual(duplicated, { code: "ERR_REQUEST_FIELD", path: "payload.request" });
+
+  // 正确的形状：只有 requestRef。
+  assert.equal("request" in assertBackendEvent(requestCreated()).payload, false);
+});
+
+test("request_event_without_a_pane_cannot_be_placed_and_is_rejected", () => {
+  const { paneId: _dropped, ...noPane } = requestCreated().payload;
+
+  // 没有 paneId：前端找不到窗格，这条请求就永远到不了管理区。后端不得发出。
+  // 这是事件，所以路径在 payload 里（事件自己的载荷）；命令才是扁平的。
+  assert.deepEqual(
+    rejection(() => assertBackendEvent(requestCreated({ payload: noPane }))),
+    { code: "ERR_REQUIRED_FIELD", path: "payload.paneId" },
+  );
+  // paneId 为空同理。
+  assert.deepEqual(
+    rejection(() => assertBackendEvent(requestCreated({ payload: { ...requestCreated().payload, paneId: "" } }))),
+    { code: "ERR_REQUIRED_FIELD", path: "payload.paneId" },
+  );
+});
+
+test("answer_goes_back_bound_to_the_same_request_ref_and_connection_epoch", () => {
+  // 事件到达前端、用户在管理区做出答复：命令携带的就是事件里那一个引用。
+  const event = assertBackendEvent(requestCreated());
+  const answer = assertBackendCommand(
+    command({
+      type: "request.approve",
+      payload: { runId: "run_1", request: event.payload.requestRef },
+    }),
+    { snapshot: snapshot() },
+  );
+
+  // 逐字段相同：后端送回原调用的就是同一个引用。
+  assert.deepEqual(fields(answer).request, permitA);
+  assert.equal(fields(answer).request.connectionEpoch, permitA.connectionEpoch);
+  assert.equal(requestKey(fields(answer).request), requestKey(permitA));
+
+  // 澄清的答复同样带着原引用与文本。澄清来自 Lead（配置证据齐全）。
+  const leadAsk = { ...leadRoute, kind: "ask", connectionEpoch: 1, nativeId: "3" };
+  const base = snapshot();
+  const leadPaneId = "pane_cases";
+  const current = snapshot({
+    requests: [request({ request: leadAsk, paneId: leadPaneId, kind: "ask", text: "导出哪种编码？", command: null, scope: null })],
+    panes: base.panes.map((item) =>
+      item.paneId === leadPaneId
+        ? {
+            ...item,
+            // 能力随“当前确实待决的请求”重算：现在有一条澄清，所以多出 answer。
+            capabilities: caps(verifiedConfig, nodeAuth({ nodeId: "cases", configId: "cfg_lead" }), false),
+            pendingApprovals: [{ ref: leadAsk, title: "导出哪种编码？" }],
+          }
+        : item,
+    ),
+  });
+  const answered = assertBackendCommand(
+    command({
+      type: "request.answer",
+      payload: { runId: "run_1", request: leadAsk, text: "UTF-8" },
+    }),
+    { snapshot: current },
+  );
+  assert.deepEqual(fields(answered), { runId: "run_1", request: leadAsk, text: "UTF-8" });
+  assert.equal(requestKey(fields(answered).request), requestKey(leadAsk));
+});
+
+test("a_request_from_a_previous_connection_cannot_be_decided", () => {
+  // 会话已经重连到代次 3，而请求引用还是代次 2 的：旧请求不得复活。
+  const reconnected = snapshot({
+    sessions: snapshot().sessions.map((session) =>
+      session.sessionId === "sess_impl" ? { ...session, connectionEpoch: 3 } : session,
+    ),
+  });
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendCommand(
+        command({ type: "request.approve", payload: { runId: "run_1", request: permitA } }),
+        { snapshot: reconnected },
+      ),
+    ),
+    // 命令是扁平的，所以出错的位置是顶层的 request.connectionEpoch。
+    { code: "ERR_CONNECTION_EPOCH", path: "payload.request.connectionEpoch" },
+  );
+});
+
+test("two_requests_can_be_handled_in_reverse_order", () => {
+  // 两个成员各有一条请求：先处理 B，再处理 A，互不影响。
+  const current = snapshot({
+    requests: [
+      request(),
+      request({ request: askB, paneId: "pane_docs", kind: "ask", text: "文档放在哪？", command: null, scope: null }),
+    ],
+    panes: snapshot().panes.map((pane) =>
+      pane.paneId === "pane_docs"
+        ? { ...pane, source: "structured", attach: "detached", screen: null, capabilities: caps(verifiedConfig, nodeAuth({ nodeId: "docs", configId: "cfg_member" }), false) }
+        : pane,
+    ),
+    sessions: snapshot().sessions.map((session) =>
+      session.sessionId === "sess_docs" ? { ...session, source: "structured", configId: "cfg_member", agentId: "cfg_member" } : session,
+    ),
+    terminals: [],
+    authorisations: snapshot().authorisations.map((auth) =>
+      auth.nodeId === "docs" ? nodeAuth({ nodeId: "docs", configId: "cfg_member" }) : auth,
+    ),
+  });
+
+  const second = assertBackendCommand(
+    command({ commandId: "cmd_b", type: "request.answer", payload: { runId: "run_1", request: askB, text: "放到 docs/" } }),
+    { snapshot: current },
+  );
+  assert.equal(fields(second).request.nativeId, "3");
+
+  const first = assertBackendCommand(
+    command({ commandId: "cmd_a", type: "request.approve", payload: { runId: "run_1", request: permitA } }),
+    { snapshot: current },
+  );
+  assert.equal(fields(first).request.nativeId, "7");
+  // 两条请求的引用不同，回执也各自独立。
+  assert.notEqual(requestKey(fields(second).request), requestKey(fields(first).request));
+});
+
+/* ================================================================== */
+/* 终端：释放租约；调整尺寸不需要租约，输入需要                          */
+/* ================================================================== */
+
+const terminalCommand = (type, payload, overrides = {}) =>
+  command({ type, payload: { runId: "run_1", paneId: "pane_docs", ...payload }, ...overrides });
+
+test("resize_is_allowed_for_an_observer_without_a_lease", () => {
+  // 观察者调整尺寸：没有任何租约，也必须放行。
+  const resized = assertBackendCommand(
+    terminalCommand("terminal.resize", { columns: 120, rows: 40 }),
+    { snapshot: snapshot(), leases: [] },
+  );
+  assert.deepEqual(fields(resized), { runId: "run_1", paneId: "pane_docs", columns: 120, rows: 40 });
+
+  // 别的客户端持有租约时，观察者照样可以调整尺寸。
+  assert.equal(
+    assertBackendCommand(terminalCommand("terminal.resize", { columns: 120, rows: 40 }), {
+      snapshot: snapshot(),
+      leases: [lease({ owner: "client_bob" })],
+    }).type,
+    "terminal.resize",
+  );
+  // 尺寸必须是正整数。
+  assert.equal(
+    rejection(() => assertBackendCommand(terminalCommand("terminal.resize", { columns: 0, rows: 40 }), { snapshot: snapshot() })).code,
+    "ERR_RANGE",
+  );
+});
+
+test("input_without_a_lease_is_rejected_while_resize_is_not", () => {
+  const input = (overrides) => terminalCommand("terminal.input", { operator: "client_alice", data: "ls\r" }, overrides);
+
+  // 同一个会话：没有租约时输入被拒，尺寸调整放行。
+  const observeOnly = { snapshot: snapshot(), leases: [] };
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(input(), observeOnly)),
+    { code: "ERR_TAKEOVER_REQUIRED", path: "payload.paneId" },
+  );
+  assert.equal(
+    assertBackendCommand(terminalCommand("terminal.resize", { columns: 100, rows: 30 }), observeOnly).type,
+    "terminal.resize",
+  );
+
+  // 持有本会话的租约：输入放行。
+  const accepted = assertBackendCommand(input(), { snapshot: snapshot(), leases: [lease()] });
+  assert.deepEqual(fields(accepted), { runId: "run_1", paneId: "pane_docs", operator: "client_alice", data: "ls\r" });
+
+  // 别的客户端的租约、别的会话的租约、已释放的租约都不授权输入。
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(input(), { snapshot: snapshot(), leases: [lease({ owner: "client_bob" })] })),
+    { code: "ERR_TAKEOVER_NOT_OWNER", path: "payload.operator" },
+  );
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(input(), { snapshot: snapshot(), leases: [lease({ sessionId: "sess_other" })] })),
+    { code: "ERR_TAKEOVER_REQUIRED", path: "payload.paneId" },
+  );
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(input(), { snapshot: snapshot(), leases: [lease({ releasedAt: now() })] })),
+    { code: "ERR_TAKEOVER_REQUIRED", path: "payload.paneId" },
+  );
+});
+
+test("releasing_a_lease", () => {
+  const release = (overrides) =>
+    terminalCommand("terminal.release", { operator: "client_alice" }, overrides);
+
+  // 持有者释放自己的租约：放行。
+  const released = assertBackendCommand(release(), { snapshot: snapshot(), leases: [lease()] });
+  assert.deepEqual(fields(released), { runId: "run_1", paneId: "pane_docs", operator: "client_alice" });
+
+  // 没有租约可释放。
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(release(), { snapshot: snapshot(), leases: [] })),
+    { code: "ERR_TAKEOVER_REQUIRED", path: "payload.paneId" },
+  );
+  // 不能释放别人的租约。
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(release(), { snapshot: snapshot(), leases: [lease({ owner: "client_bob" })] })),
+    { code: "ERR_TAKEOVER_NOT_OWNER", path: "payload.operator" },
+  );
+  // 不能释放别的会话的租约。
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(release(), { snapshot: snapshot(), leases: [lease({ sessionId: "sess_other" })] })),
+    { code: "ERR_TAKEOVER_REQUIRED", path: "payload.paneId" },
+  );
+  // 结构化窗格没有租约可释放。
+  assert.equal(
+    rejection(() =>
+      assertBackendCommand(
+        terminalCommand("terminal.release", { paneId: "pane_impl", operator: "client_alice" }),
+        { snapshot: snapshot(), leases: [lease({ sessionId: "sess_impl" })] },
+      ),
+    ).code,
+    "ERR_PANE_OWNERSHIP",
+  );
+});
+
+test("takeover_and_attach_target_a_real_terminal_pane", () => {
+  // 申请接管不要求事先持有租约。
+  assert.equal(
+    assertBackendCommand(terminalCommand("terminal.takeover", { operator: "client_alice" }), { snapshot: snapshot(), leases: [] }).type,
+    "terminal.takeover",
+  );
+  assert.equal(
+    assertBackendCommand(terminalCommand("terminal.attach", {}), { snapshot: snapshot(), leases: [] }).type,
+    "terminal.attach",
+  );
+  // 结构化窗格没有屏幕可接管、可接入。
+  for (const type of ["terminal.takeover", "terminal.attach", "terminal.detach", "terminal.release"]) {
+    assert.equal(
+      rejection(() =>
+        assertBackendCommand(terminalCommand(type, { paneId: "pane_impl", operator: "client_alice" }), { snapshot: snapshot() }),
+      ).code,
+      "ERR_PANE_OWNERSHIP",
+    );
+  }
+});
+
+/* ================================================================== */
+/* 信封：commandId 必填；命令是扁平的；按命令类型定义字段                  */
+/* ================================================================== */
+
+test("commandId_is_required_because_the_client_generates_it_at_transport_time", () => {
+  // 前端的 send() 总是在传输前生成 commandId，所以后端可以要求它。
+  const { commandId: _dropped, ...withoutId } = command();
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(withoutId, { snapshot: snapshot() })),
+    { code: "ERR_REQUIRED_FIELD", path: "commandId" },
+  );
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(command({ commandId: "" }), { snapshot: snapshot() })),
+    { code: "ERR_REQUIRED_FIELD", path: "commandId" },
+  );
+});
+
+test("a_command_is_the_transport_envelope_the_frontend_sends", () => {
+  // 前端在传输边界把便利命令封装成信封：commandId、type、projectId 在顶层，
+  // 该命令自己的字段全部在 payload 里。后端必须按这个形状接收。
+  const sent = {
+    commandId: "cmd_flat",
+    type: "attempt.stop",
+    projectId,
+    payload: { runId: "run_1", nodeId: "impl", attemptId: "att_impl_1", paneId: "pane_impl" },
+  };
+  const checked = assertBackendCommand(sent, { snapshot: snapshot() });
+  assert.equal(checked.type, "attempt.stop");
+  assert.deepEqual(fields(checked), { runId: "run_1", nodeId: "impl", attemptId: "att_impl_1", paneId: "pane_impl" });
+  // 信封字段不会被误当成命令字段：校验后的命令与原信封同形。
+  assert.equal(checked.commandId, "cmd_flat");
+  assert.equal(checked.projectId, projectId);
+
+  // 校验后的命令可以原样再提交一次（重放），不必重新包装。
+  const replayed = assertBackendCommand(JSON.parse(JSON.stringify(checked)), { snapshot: snapshot() });
+  assert.deepEqual(replayed, checked);
+
+  // 把字段摊在顶层而不是放进 payload，是另一种（错误的）形状：后端看不到它们。
+  const { payload: _nested, ...flat } = sent;
+  const spread = { ...flat, runId: "run_1", nodeId: "impl", attemptId: "att_impl_1", paneId: "pane_impl" };
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(spread, { snapshot: snapshot() })),
+    { code: "ERR_REQUIRED_FIELD", path: "payload" },
+  );
+
+  // payload 里缺字段时，报的是 payload 内部的路径。
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendCommand(
+        { ...sent, payload: { runId: "run_1", nodeId: "impl", attemptId: "att_impl_1" } },
+        { snapshot: snapshot() },
+      ),
+    ),
+    { code: "ERR_REQUIRED_FIELD", path: "payload.paneId" },
+  );
+});
+
+test("the_transport_boundary_adds_projectId_to_the_envelope", () => {
+  // 前端的便利命令不带 projectId；传输边界补上之后后端才接收。
+  const convenience = { commandId: "cmd_1", type: "run.cancel", payload: { runId: "run_1" } };
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(convenience, { snapshot: snapshot() })),
+    { code: "ERR_REQUIRED_FIELD", path: "projectId" },
+  );
+  const atBoundary = assertBackendCommand({ ...convenience, projectId }, { snapshot: snapshot() });
+  assert.deepEqual(fields(atBoundary), { runId: "run_1" });
+
+  // 项目对不上：信封带着另一个 projectId，命令不得落到本项目上。
+  assert.deepEqual(
+    rejection(() => assertBackendCommand({ ...convenience, projectId: "proj_other" }, { snapshot: snapshot() })),
+    { code: "ERR_PROJECT_MISMATCH", path: "projectId" },
+  );
+});
+
+test("each_command_type_has_its_own_fields_at_the_top_level", () => {
+  // 前端发送的每一种命令都能被后端识别，并按它自己的形状收紧。
+  // 命令是扁平的：字段与 type、commandId 并列，不嵌套在 payload 里。
+  const current = snapshot();
+  const cases = [
+    [{ type: "project.open", payload: { root: "D:/work/demo" } }, { root: "D:/work/demo" }],
+    [{ type: "agent.refresh", payload: {} }, {}],
+    [{ type: "agent.select", payload: { candidateId: "cand_1", model: "gpt-5", role: "lead" } }, { candidateId: "cand_1", model: "gpt-5", role: "lead" }],
+    [{ type: "task.create", payload: { template: "single-edit", goal: "加一个 CSV 导出" } }, { template: "single-edit", goal: "加一个 CSV 导出" }],
+    [{ type: "task.confirm", payload: { graphId: "tg_1", revision: 1 } }, { graphId: "tg_1", revision: 1 }],
+    [{ type: "run.start", payload: { graphId: "tg_1", baseFrom: null } }, { graphId: "tg_1", baseFrom: null }],
+    [{ type: "workspace.init", payload: { root: "D:/work/demo", branch: "main", include: ["src"], approve: true } }, { root: "D:/work/demo", branch: "main", include: ["src"], approve: true }],
+    [{ type: "release.audit", payload: { acceptance: "a.json", zip: null, out: "out.json" } }, { acceptance: "a.json", zip: null, out: "out.json" }],
+  ];
+  for (const [overrides, expected] of cases) {
+    const checked = assertBackendCommand(command({ ...overrides, payload: { runId: "run_1", ...overrides.payload } }), { snapshot: current });
+    assert.deepEqual(fields(checked), expected, overrides.type);
+  }
+
+  // 命令里多出来的、该命令没有定义的字段不会被带进可执行的命令。
+  const pruned = assertBackendCommand(
+    command({ type: "run.cancel", payload: { runId: "run_1", extra: "ignored" } }),
+    { snapshot: current },
+  );
+  assert.deepEqual(fields(pruned), { runId: "run_1" });
+
+  // 前端发送的每一种命令名都在后端的名单里。
+  const sent = [
+    "project.open", "agent.refresh", "agent.models", "agent.select", "agent.add",
+    "preferences.export", "preferences.import", "workspace.init", "release.audit",
+    "task.create", "task.confirm", "run.start", "run.pause", "run.resume", "run.cancel",
+    "request.approve", "request.deny", "request.answer",
+    "attempt.stop", "attempt.retry", "member.revoke", "member.input.enable", "member.send",
+    "terminal.attach", "terminal.detach", "terminal.takeover", "terminal.release", "terminal.input", "terminal.resize",
+    "delivery.approve", "delivery.reject",
+  ];
+  for (const type of sent) assert.ok(BACKEND_COMMAND_NAMES.includes(type), `frontend sends ${type} but the backend does not know it`);
+  // 设计文档 §4.3 的命令也都在。
+  for (const type of ["task.update", "run.retry", "artifact.preview", "verification.run"]) {
+    assert.ok(BACKEND_COMMAND_NAMES.includes(type), `spec command ${type} is missing`);
+  }
+});
+
+/* ================================================================== */
+/* 执行时重新核对能力（不只是建快照时）                                  */
+/* ================================================================== */
+
+test("a_permit_on_a_pane_with_unknown_permission_cannot_be_approved", () => {
+  // 许可能力仍是 unknown 的成员，却等着一条许可：请求可以显示在管理区，
+  // 但后端不得批准它——未经证实的能力不能被当成可用。
+  const base = snapshot();
+  const current = snapshot({
+    configs: base.configs,
+    authorisations: base.authorisations.map((auth) => (auth.nodeId === "impl" ? { ...auth, configId: "cfg_member_unknown" } : auth)),
+    panes: base.panes.map((item) =>
+      item.paneId === "pane_impl"
+        ? { ...item, capabilities: caps(unknownPermissionConfig, nodeAuth(), false) }
+        : item,
+    ),
+    sessions: base.sessions.map((session) =>
+      session.sessionId === "sess_impl" ? { ...session, configId: "cfg_member_unknown" } : session,
+    ),
+  });
+  assert.equal(current.panes.find((pane) => pane.paneId === "pane_impl").capabilities.includes("approve"), false);
+
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendCommand(
+        command({ type: "request.approve", payload: { runId: "run_1", request: permitA } }),
+        { snapshot: current },
+      ),
+    ),
+    { code: "ERR_CAPABILITY_REQUIRED", path: "payload.paneId" },
+  );
+});
+
+test("authorisation_is_rechecked_when_the_command_runs_not_only_when_the_snapshot_is_built", () => {
+  // 用户的画面是旧的：那个窗格当时提供 approve。但此刻授权已经收回
+  // （配置换成原生许可仍为 unknown 的成员配置）。后端按**当前**状态核对，所以拒绝。
+  const stale = snapshot();
+  const live = withAuth({ configId: "cfg_member_unknown" });
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendCommand(
+        command({ type: "request.approve", payload: { runId: "run_1", request: permitA } }),
+        { snapshot: { ...live, revision: stale.revision } },
+      ),
+    ),
+    { code: "ERR_CAPABILITY_REQUIRED", path: "payload.paneId" },
+  );
+
+  // 反过来：快照里没有待决请求，approve 仍然是这个窗格的长期能力——
+  // 否则经事件到达的请求会在拿到新快照之前显示成无法批准。
+  const before = snapshot({
+    requests: [],
+    panes: snapshot().panes.map((pane) =>
+      pane.paneId === "pane_impl" ? { ...pane, pendingApprovals: [] } : pane,
+    ),
+  });
+  assert.equal(
+    before.panes.find((pane) => pane.paneId === "pane_impl").capabilities.includes("approve"),
+    true,
+    "approve is a standing capability and must not vanish when nothing is pending",
+  );
+
+  // 能力没问题，但请求此刻并不待决：拒绝，并且给出的是真正的原因，
+  // 不是伪装成能力不足。
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendCommand(
+        command({ type: "request.approve", payload: { runId: "run_1", request: permitA } }),
+        { snapshot: before },
+      ),
+    ),
+    { code: "ERR_REQUEST_NOT_PENDING", path: "payload.request" },
+  );
+
+  // 请求确实待决时，同一个命令被受理；返回的是同一个引用，能回到原调用。
+  const accepted = assertBackendCommand(
+    command({ type: "request.approve", payload: { runId: "run_1", request: permitA } }),
+    { snapshot: snapshot() },
+  );
+  assert.equal(accepted.type, "request.approve");
+  assert.equal(requestKey(fields(accepted).request), requestKey(permitA));
+});
+
+test("input_can_be_enabled_on_a_pane_that_may_even_while_input_is_off", () => {
+  // 输入关闭，但窗格的能力里有 send：这正是前端生成“开启输入”命令的前提。
+  const current = snapshot();
+  const impl = current.panes.find((pane) => pane.paneId === "pane_impl");
+  assert.equal(impl.inputEnabled, false);
+  assert.equal(impl.capabilities.includes("send"), true);
+
+  // 开启输入：放行。输入此刻是关着的，这不妨碍把它打开。
+  const enabled = assertBackendCommand(
+    command({ type: "member.input.enable", payload: { ...attemptTarget, enabled: true } }),
+    { snapshot: current },
+  );
+  assert.deepEqual(fields(enabled), { ...attemptTarget, enabled: true });
+
+  // 输入还关着就发消息：拒绝。两个事实是分开的。
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(command({ payload: { ...attemptTarget, text: "hello" } }), { snapshot: current })),
+    { code: "ERR_MEMBER_INPUT_DISABLED", path: "payload.paneId" },
+  );
+
+  // 输入开启之后才能发消息。
+  const inputOn = snapshot({
+    panes: snapshot().panes.map((pane) => (pane.paneId === "pane_impl" ? { ...pane, inputEnabled: true } : pane)),
+    sessions: snapshot().sessions.map((session) => (session.sessionId === "sess_impl" ? { ...session, inputEnabled: true } : session)),
+  });
+  assert.equal(
+    assertBackendCommand(command({ payload: { ...attemptTarget, text: "hello" } }), { snapshot: inputOn }).type,
     "member.send",
   );
 
-  // 空消息没有意义，拒绝在到达 Agent 之前。
+  // 不允许开启输入的窗格（配置没有 conversation.send 证据）：开启被拒，关闭照旧允许。
+  const noSend = withAuth({ configId: "cfg_tui", nodeId: "impl" });
   assert.deepEqual(
     rejection(() =>
       assertBackendCommand(
-        command({ payload: { route: { ...structuredRoute }, connectionEpoch: 1, text: "" } }),
-        { snapshot: enabled },
+        command({ type: "member.input.enable", payload: { ...attemptTarget, enabled: true } }),
+        { snapshot: noSend },
       ),
     ),
-    { code: "ERR_REQUIRED_FIELD", path: "payload.text" },
+    { code: "ERR_CAPABILITY_REQUIRED", path: "payload.paneId" },
   );
-});
-
-test("member_commands_bind_the_full_route_and_the_live_epoch", () => {
-  const current = snapshot();
-
-  // 普通消息指向别的运行：窗格按完整路由归属，不能只比对 sessionId。
-  const otherRun = rejection(() =>
-    assertBackendCommand(
-      command({ payload: { route: { ...structuredRoute, runId: "run_other" }, connectionEpoch: 1, text: "hello" } }),
-      { snapshot: current, leases: [] },
-    ),
-  );
-  assert.equal(otherRun.code, "ERR_PANE_OWNERSHIP");
-
-  // 命令携带的连接代次落后于会话：旧连接上的命令不得生效。
-  const inputEnabled = {
-    ...current,
-    runs: [{ ...current.runs[0], panes: [paneWith({ inputEnabled: true }), tuiPane(), resultPane()] }],
-    sessions: [session({ inputEnabled: true }), tuiSession(), resultSession()],
-  };
-  const staleEpoch = rejection(() =>
-    assertBackendCommand(
-      command({ payload: { route: { ...structuredRoute }, connectionEpoch: 0, text: "hello" } }),
-      { snapshot: inputEnabled },
-    ),
-  );
-  assert.deepEqual(staleEpoch, { code: "ERR_CONNECTION_EPOCH", path: "payload.connectionEpoch" });
-});
-
-test("revoke_and_input_toggle_are_management_actions_independent_of_pane_source", () => {
-  const current = snapshot();
-
-  // 撤权针对终端窗格：终端窗格没有结构化消息通道，但停止与撤权与来源无关。
-  const revoked = assertBackendCommand(
-    command({
-      type: "member.revoke",
-      payload: { route: { ...tuiRoute }, connectionEpoch: 1 },
-    }),
-    { snapshot: current },
-  );
-  assert.equal(revoked.type, "member.revoke");
-  assert.equal(revoked.payload.route.sessionId, "sess_T1");
-
-  // 结果型窗格同样可以被撤权。
   assert.equal(
-    assertBackendCommand(
-      command({ type: "member.revoke", payload: { route: { ...resultRoute }, connectionEpoch: 1 } }),
-      { snapshot: current },
-    ).type,
-    "member.revoke",
-  );
-
-  // 开启输入必须明确给出 enabled；缺失不能被当成 false。
-  assert.deepEqual(
-    rejection(() =>
+    fields(
       assertBackendCommand(
-        command({ type: "member.input.enable", payload: { route: { ...structuredRoute }, connectionEpoch: 1 } }),
-        { snapshot: current },
+        command({ type: "member.input.enable", payload: { ...attemptTarget, enabled: false } }),
+        { snapshot: noSend },
       ),
+    ).enabled,
+    false,
+  );
+});
+
+test("the_snapshot_cannot_offer_a_capability_the_evidence_does_not_support", () => {
+  // 快照里声称这个窗格可以批准，但它的配置没有证实原生许可：快照自相矛盾，拒绝。
+  const base = snapshot();
+  const overclaimed = snapshot({
+    panes: base.panes.map((pane) =>
+      pane.paneId === "pane_impl"
+        ? { ...pane, capabilities: [...pane.capabilities, "answer"] }
+        : pane,
     ),
-    { code: "ERR_REQUIRED_FIELD", path: "payload.enabled" },
-  );
-
-  const enabled = assertBackendCommand(
-    command({
-      type: "member.input.enable",
-      payload: { route: { ...structuredRoute }, connectionEpoch: 1, enabled: true },
-    }),
-    { snapshot: current },
-  );
-  assert.equal(enabled.payload.enabled, true);
-
-  // 撤权同样绑定当前连接代次：旧连接上的撤权命令不得生效。
-  assert.deepEqual(
-    rejection(() =>
-      assertBackendCommand(
-        command({ type: "member.revoke", payload: { route: { ...tuiRoute }, connectionEpoch: 0 } }),
-        { snapshot: current },
-      ),
-    ),
-    { code: "ERR_CONNECTION_EPOCH", path: "payload.connectionEpoch" },
-  );
-});
-
-test("command_envelope_edge_cases", () => {
-  const current = snapshot();
-  // 取消运行的命令：payload 只需指出一个真实存在的运行。
-  const base = (overrides) =>
-    command({ type: "run.cancel", payload: { runId: "run_1" }, ...overrides });
-
-  // 空 commandId 无法去重。
-  assert.deepEqual(
-    rejection(() => assertBackendCommand(base({ commandId: "" }), { snapshot: current })),
-    { code: "ERR_REQUIRED_FIELD", path: "commandId" },
-  );
-  // 未知命令名：前端不能靠自造命令名绕过检查。
-  assert.deepEqual(
-    rejection(() => assertBackendCommand(base({ type: "agent.delete" }), { snapshot: current })),
-    { code: "ERR_COMMAND_TYPE", path: "type" },
-  );
-  // 命令属于别的项目。
-  assert.deepEqual(
-    rejection(() => assertBackendCommand(base({ projectId: "proj_other" }), { snapshot: current })),
-    { code: "ERR_PROJECT_MISMATCH", path: "projectId" },
-  );
-  // 缺少 payload、payload 不是对象。
-  assert.equal(
-    rejection(() =>
-      assertBackendCommand(
-        { commandId: "cmd_1", type: "run.cancel", projectId: "proj_1", expectedRevision: 7 },
-        { snapshot: current },
-      ),
-    ).code,
-    "ERR_REQUIRED_FIELD",
-  );
-  assert.equal(
-    rejection(() => assertBackendCommand(base({ payload: "x" }), { snapshot: current })).code,
-    "ERR_TYPE",
-  );
-  // 负数 revision。
-  assert.equal(
-    rejection(() => assertBackendCommand(base({ expectedRevision: -1 }), { snapshot: current })).code,
-    "ERR_RANGE",
-  );
-  // 命令引用了快照里不存在的运行。
-  assert.deepEqual(
-    rejection(() => assertBackendCommand(base({ payload: { runId: "run_ghost" } }), { snapshot: current })),
-    { code: "ERR_UNKNOWN_RUN", path: "payload.runId" },
-  );
-});
-
-test("snapshot_is_renderable_without_storage_or_a_process_handle", () => {
-  const valid = assertBackendSnapshot(snapshot());
-
-  // 快照能整体按 JSON 往返：不含进程句柄、数据库连接或函数。
-  const roundTrip = JSON.parse(JSON.stringify(valid));
-  assert.deepEqual(roundTrip, snapshot());
-  assert.equal(valid.revision, 7);
-  assert.equal(valid.runs[0].panes.map((pane) => pane.source).join(","), "structured,terminal,result-only");
-
-  const walk = (value, path) => {
-    if (value === null) return;
-    if (Array.isArray(value)) {
-      value.forEach((child, index) => walk(child, `${path}[${index}]`));
-      return;
-    }
-    if (typeof value === "object") {
-      for (const [key, child] of Object.entries(value)) walk(child, `${path}.${key}`);
-      return;
-    }
-    assert.ok(
-      ["string", "number", "boolean"].includes(typeof value),
-      `${path} carries a non-serializable value of type ${typeof value}`,
-    );
-  };
-  walk(valid, "$");
-});
-
-test("snapshot_rejects_inconsistent_ownership", () => {
-  // 窗格的 source 与它所属会话的 source 不一致。用 paneWith 让窗格自身
-  // （能力、终端状态）是自洽的，只有它与会话的关系出错。
-  const mismatchedSource = rejection(() =>
-    assertBackendSnapshot({
-      ...snapshot(),
-      runs: [{ ...snapshot().runs[0], panes: [paneWith({ source: "terminal" }), tuiPane(), resultPane()] }],
-    }),
-  );
-  assert.deepEqual(mismatchedSource, { code: "ERR_PANE_OWNERSHIP", path: "runs[0].panes[0].source" });
-
-  // 窗格的 sessionId 与它自己的路由不一致。
-  const mismatchedRoute = rejection(() =>
-    assertBackendSnapshot({
-      ...snapshot(),
-      runs: [{ ...snapshot().runs[0], panes: [pane({ sessionId: "sess_X" }), tuiPane(), resultPane()] }],
-    }),
-  );
-  assert.deepEqual(mismatchedRoute, { code: "ERR_PANE_OWNERSHIP", path: "runs[0].panes[0].sessionId" });
-
-  // 窗格引用了快照里不存在的会话。
-  const danglingSession = rejection(() =>
-    assertBackendSnapshot({
-      ...snapshot(),
-      sessions: [tuiSession()],
-    }),
-  );
-  assert.equal(danglingSession.code, "ERR_UNKNOWN_SESSION");
-
-  // 终端窗格没有对应的终端会话。
-  const noTerminal = rejection(() =>
-    assertBackendSnapshot({ ...snapshot(), terminals: [] }),
-  );
-  assert.equal(noTerminal.code, "ERR_UNKNOWN_SESSION");
-
-  // 终端会话指向的窗格不是终端来源。
-  const terminalWithoutPane = rejection(() =>
-    assertBackendSnapshot({
-      ...snapshot(),
-      runs: [{ ...snapshot().runs[0], panes: [pane(), resultPane()] }],
-    }),
-  );
-  assert.equal(terminalWithoutPane.code, "ERR_PANE_OWNERSHIP");
-});
-
-test("snapshot_edge_cases", () => {
-  const broken = (overrides) => rejection(() => assertBackendSnapshot({ ...snapshot(), ...overrides }));
-
-  // 契约版本不匹配：前端必须拒绝不匹配的后端。
-  assert.deepEqual(broken({ contractVersion: 2 }), { code: "ERR_CONTRACT_VERSION", path: "contractVersion" });
-  // 修订号必须是非负整数。
-  assert.equal(broken({ revision: -1 }).code, "ERR_RANGE");
-  assert.equal(broken({ revision: 1.5 }).code, "ERR_TYPE");
-  // 缺少必需字段。
-  assert.deepEqual(broken({ projectId: undefined }), { code: "ERR_REQUIRED_FIELD", path: "projectId" });
-  assert.equal(broken({ runs: "nope" }).code, "ERR_TYPE");
-  assert.equal(broken({ generatedAt: "yesterday" }).code, "ERR_TIME");
-  // 未知来源值。
-  const badSource = rejection(() =>
-    assertBackendSnapshot({
-      ...snapshot(),
-      runs: [{ ...snapshot().runs[0], panes: [pane({ source: "screen" }), tuiPane(), resultPane()] }],
-    }),
-  );
-  assert.deepEqual(badSource, { code: "ERR_PANE_SOURCE", path: "runs[0].panes[0].source" });
-  // 负数审计计数。
-  assert.equal(broken({ audit: { denials: -1, decisions: 0, stops: 0 } }).code, "ERR_RANGE");
-});
-
-test("capabilities_follow_one_backend_rule_and_cannot_be_overclaimed", () => {
-  // 结果型窗格只能观察、停止、撤权：没有消息通道，也没有请求通道。
-  assert.deepEqual(capabilitiesFor("result-only", true), ["observe", "stop", "revoke"]);
-  // 结构化窗格在输入关闭时不能发消息，但请求的决定不依赖输入开关。
-  assert.deepEqual(capabilitiesFor("structured", false), ["observe", "stop", "revoke", "answer", "approve", "deny"]);
-  assert.deepEqual(capabilitiesFor("structured", true), ["observe", "stop", "revoke", "answer", "approve", "deny", "send"]);
-  // 终端窗格可以申请接管；输入权来自租约，不在这里授予。
-  assert.deepEqual(capabilitiesFor("terminal", false), ["observe", "stop", "revoke", "takeover"]);
-
-  // 快照不能声明规则之外的能力：结构化窗格声称可以接管终端。
-  const overclaimed = rejection(() =>
-    assertBackendSnapshot({
-      ...snapshot(),
-      runs: [{
-        ...snapshot().runs[0],
-        panes: [{ ...pane(), capabilities: [...pane().capabilities, "takeover"] }, tuiPane(), resultPane()],
-      }],
-    }),
-  );
-  assert.deepEqual(overclaimed, { code: "ERR_PANE_CAPABILITY", path: "runs[0].panes[0].capabilities" });
-
-  // 输入关闭的结构化窗格声称可以发消息。
-  const sendWhileDisabled = rejection(() =>
-    assertBackendSnapshot({
-      ...snapshot(),
-      runs: [{
-        ...snapshot().runs[0],
-        panes: [{ ...pane(), capabilities: [...pane().capabilities, "send"] }, tuiPane(), resultPane()],
-      }],
-    }),
-  );
-  assert.deepEqual(sendWhileDisabled, { code: "ERR_PANE_CAPABILITY", path: "runs[0].panes[0].capabilities" });
-});
-
-test("event_carries_source_metadata_and_never_synthesises_a_request_from_a_terminal", () => {
-  const base = {
-    eventId: "evt_1",
-    channel: { kind: "attempt", route: { ...structuredRoute } },
-    seq: 13,
-    time: now(),
-    origin: "member",
-    kind: "message",
-    source: "structured",
-    payload: { text: "hi" },
-  };
-
-  // 三种来源都能在事件上表达。
-  for (const source of ["structured", "result-only", "terminal"]) {
-    assert.equal(assertBackendEvent({ ...base, source }).source, source);
-  }
-
-  // 来源缺失或取值未知：事件无法被归到正确的窗格，拒绝。
-  const { source: _omitted, ...withoutSource } = base;
-  assert.deepEqual(rejection(() => assertBackendEvent(withoutSource)), { code: "ERR_REQUIRED_FIELD", path: "source" });
-  assert.deepEqual(rejection(() => assertBackendEvent({ ...base, source: "screen" })), { code: "ERR_PANE_SOURCE", path: "source" });
-
-  // 终端事件不得携带结构化请求引用：画面文字不能伪装成许可。
-  const synthesised = rejection(() =>
-    assertBackendEvent({
-      ...base,
-      source: "terminal",
-      kind: "permission.request",
-      payload: { requestRef: permitRef },
-    }),
-  );
-  assert.equal(synthesised.code, "ERR_PANE_SOURCE");
-
-  // 后端自身的状态变化也走同一条事件流，来源标为 backend。
-  const backendEvent = assertBackendEvent({
-    ...base,
-    channel: { kind: "project", projectId: "proj_1" },
-    source: "backend",
-    origin: "scheduler",
-    kind: "run.status",
-    payload: { runId: "run_1", status: "running" },
   });
-  assert.equal(backendEvent.source, "backend");
-
-  // 结构化事件沿用 PublicEvent 的信封规则：请求引用必须重复所在路由。
-  const crossed = rejection(() =>
-    assertBackendEvent({
-      ...base,
-      kind: "permission.request",
-      payload: { requestRef: { ...permitRef, sessionId: "sess_B" } },
-    }),
+  assert.deepEqual(
+    rejection(() => assertBackendSnapshot(overclaimed)),
+    { code: "ERR_PANE_CAPABILITY", path: "panes[1].capabilities" },
   );
-  assert.equal(crossed.code, "ERR_REQUEST_SCOPE");
+  // 声称的能力比规则少同样不行：否则前端会少显示一个本来可用的动作。
+  const underclaimed = snapshot({
+    panes: base.panes.map((pane) =>
+      pane.paneId === "pane_impl" ? { ...pane, capabilities: pane.capabilities.filter((item) => item !== "approve") } : pane,
+    ),
+  });
+  assert.equal(rejection(() => assertBackendSnapshot(underclaimed)).code, "ERR_PANE_CAPABILITY");
+  // 结构化窗格声称可以接管终端。
+  const takeoverOnStructured = snapshot({
+    panes: base.panes.map((pane) => (pane.paneId === "pane_impl" ? { ...pane, capabilities: [...pane.capabilities, "takeover"] } : pane)),
+  });
+  assert.equal(rejection(() => assertBackendSnapshot(takeoverOnStructured)).code, "ERR_PANE_CAPABILITY");
 });
 
-test("event_requires_a_known_kind_origin_and_route", () => {
-  const base = {
-    eventId: "evt_1",
-    channel: { kind: "attempt", route: { ...structuredRoute } },
-    seq: 13,
-    time: now(),
-    origin: "member",
-    kind: "message",
-    source: "structured",
-    payload: {},
-  };
+/* ================================================================== */
+/* executeCommand：拒绝走回执，不抛异常                                  */
+/* ================================================================== */
 
-  assert.equal(rejection(() => assertBackendEvent({ ...base, seq: -1 })).code, "ERR_RANGE");
-  assert.equal(rejection(() => assertBackendEvent({ ...base, time: "not-a-time" })).code, "ERR_TIME");
-  assert.equal(rejection(() => assertBackendEvent({ ...base, origin: "terminal" })).code, "ERR_ORIGIN");
-  // 来源为 structured 的项目级事件是合法的（任务图确认等），不强制带路由。
-  assert.equal(
-    assertBackendEvent({ ...base, channel: { kind: "project", projectId: "proj_1" }, origin: "user", kind: "task.confirmed" }).seq,
-    13,
+test("a_rejected_command_comes_back_as_a_rejected_receipt_with_the_same_commandId", () => {
+  const ledger = new CommandReceiptLedger({ now });
+  const stale = command({ commandId: "cmd_stale", type: "run.cancel", expectedRevision: 6, payload: { runId: "run_1" } });
+
+  const result = executeCommand(stale, context(), ledger);
+  // 不是异常，是一张回执：前端 client 把异常一律记为 unknown，那样用户看不到原因。
+  assert.equal(result.replayed, false);
+  assert.equal(result.command, null);
+  assert.equal(result.receipt.commandId, "cmd_stale");
+  assert.equal(result.receipt.status, "rejected");
+  assert.equal(result.receipt.code, "ERR_STALE_REVISION");
+  assert.equal(typeof result.receipt.detail, "string");
+  assert.equal(result.receipt.completedAt !== null, true);
+});
+
+/** 一条在基础快照里一定合法的命令：取消运行。它不需要任何窗格能力。 */
+const cancel = (overrides = {}) =>
+  command({ commandId: "cmd_1", type: "run.cancel", payload: { runId: "run_1" }, ...overrides });
+
+/** 取出可以执行的命令；被拒绝时让测试失败。 */
+const runnable = (result) => {
+  assert.ok(result.command, "expected a command to run");
+  return result.command;
+};
+
+test("an_accepted_command_comes_back_with_a_receipt_and_the_checked_command", () => {
+  const ledger = new CommandReceiptLedger({ now });
+  const result = executeCommand(cancel(), context(), ledger);
+
+  assert.equal(result.replayed, false);
+  assert.equal(result.receipt.status, "accepted");
+  assert.equal(result.receipt.commandId, "cmd_1");
+  assert.equal(result.receipt.completedAt, null);
+  assert.equal(result.receipt.type, "run.cancel");
+  assert.equal(runnable(result).commandId, "cmd_1");
+  assert.equal(runnable(result).type, "run.cancel");
+  assert.deepEqual(fields(runnable(result)), { runId: "run_1" });
+});
+
+test("replaying_an_accepted_command_returns_the_original_receipt_without_running_it_again", () => {
+  const ledger = new CommandReceiptLedger({ now });
+  const first = executeCommand(cancel(), context(), ledger);
+  const second = executeCommand(cancel(), context(), ledger);
+
+  assert.equal(first.replayed, false);
+  assert.equal(second.replayed, true);
+  assert.equal(second.receipt, first.receipt);
+  // 重放不返回可执行的命令：调用方不得再产生一次副作用。
+  assert.equal(second.command, null);
+  assert.equal(ledger.list().length, 1);
+});
+
+test("a_replay_is_a_replay_even_after_the_snapshot_moved_on", () => {
+  const ledger = new CommandReceiptLedger({ now });
+  // 命令在修订号 7 时受理。
+  executeCommand(cancel(), context(), ledger);
+  // 网络重发到达时快照已经到修订号 8：同一条命令仍是重放，不能因为“过期”被拒。
+  const later = executeCommand(cancel(), context({ snapshot: snapshot({ revision: 8 }) }), ledger);
+  assert.equal(later.replayed, true);
+  assert.equal(later.receipt.status, "accepted");
+  assert.equal(later.command, null);
+});
+
+test("a_reused_commandId_with_different_content_is_a_rejected_receipt", () => {
+  const ledger = new CommandReceiptLedger({ now });
+  executeCommand(cancel(), context(), ledger);
+  const reused = executeCommand(cancel({ type: "run.pause" }), context(), ledger);
+
+  // 以回执返回，而不是异常：前端 client 把异常一律记为 unknown。
+  assert.equal(reused.replayed, false);
+  assert.equal(reused.command, null);
+  assert.equal(reused.receipt.commandId, "cmd_1");
+  assert.equal(reused.receipt.status, "rejected");
+  assert.equal(reused.receipt.code, "ERR_COMMAND_ID_REUSED");
+  // 原回执没有被覆盖：这个 commandId 仍然指向最先受理的那条命令。
+  assert.equal(ledger.get("cmd_1").status, "accepted");
+  assert.equal(ledger.get("cmd_1").type, "run.cancel");
+});
+
+test("a_rejected_command_does_not_consume_its_commandId", () => {
+  const ledger = new CommandReceiptLedger({ now });
+  // 第一次因为修订号过期被拒。
+  const rejected = executeCommand(cancel({ expectedRevision: 6 }), context(), ledger);
+  assert.equal(rejected.receipt.status, "rejected");
+  assert.equal(rejected.receipt.code, "ERR_STALE_REVISION");
+
+  // 客户端用同一个 commandId、修正后的内容重发：必须能被重新受理。
+  const retried = executeCommand(cancel(), context(), ledger);
+  assert.equal(retried.replayed, false);
+  assert.equal(retried.receipt.status, "accepted");
+  assert.equal(runnable(retried).type, "run.cancel");
+  assert.equal(ledger.get("cmd_1").status, "accepted");
+});
+
+test("a_receipt_from_the_ledger_passes_snapshot_validation", () => {
+  const ledger = new CommandReceiptLedger({ now });
+  executeCommand(cancel({ commandId: "cmd_1" }), context(), ledger);
+  executeCommand(cancel({ commandId: "cmd_2" }), context(), ledger);
+  executeCommand(cancel({ commandId: "cmd_3", expectedRevision: 6 }), context(), ledger);
+  // 受理中的回执可以结束；已拒绝的回执已经是终态，不能再改。
+  ledger.settle("cmd_2", "completed");
+  assert.throws(
+    () => ledger.settle("cmd_3", "completed"),
+    (error) => error instanceof ContractError && error.code === "ERR_RECEIPT_STATE",
+  );
+
+  // 账本里的回执放进快照后能通过快照校验：回执与快照用同一套状态规则。
+  const withReceipts = assertBackendSnapshot(snapshot({ receipts: ledger.list() }));
+  assert.deepEqual(
+    withReceipts.receipts.map((receipt) => [receipt.commandId, receipt.status]),
+    [["cmd_1", "accepted"], ["cmd_2", "completed"], ["cmd_3", "rejected"]],
   );
 });
+
+

@@ -381,10 +381,14 @@ export interface RuntimePort {
 /**
  * 前后端公共数据（前后端架构 §4）。
  *
- * 后端是运行状态的唯一写入方。下面这些类型是前端能看到的全部：它凭
- * `BackendSnapshot` 渲染当前状态、按序消费 `BackendEvent`、用
- * `BackendCommand` 提交用户动作。任何前端（终端界面、桌面、Web）都只
- * 经此与后端往来，不读数据库、不持有进程句柄。
+ * 后端是运行状态的唯一写入方。前端只凭 `BackendSnapshot` 渲染当前状态、
+ * 按序消费 `BackendEvent`、用 `BackendCommand` 提交用户动作。任何前端
+ * （终端界面、桌面、Web）都只经此与后端往来：不读数据库、不持有进程
+ * 句柄，也不根据窗格文字推断许可结果。
+ *
+ * 快照按**选中的那一次运行**组织：顶层给出项目、Agent、任务图、这一次
+ * 运行（`run`）、它的节点、窗格、请求与产物；另有 `runs` 列出全部运行，
+ * 供客户端切换。
  */
 
 /** 前后端契约版本；含义发生不兼容变化时递增。 */
@@ -401,24 +405,50 @@ export type PaneSource = "structured" | "result-only" | "terminal";
 export type EventSource = PaneSource | "backend";
 
 /**
- * 后端在某个窗格上允许的动作。未列出的动作前端不得发出命令，后端也会
- * 拒绝。它由后端根据来源、接入状态与输入开关算出，前端不自行推断。
+ * 窗格的接入状态。只有终端窗格会用到 observing / taken-over；结构化与
+ * 结果型窗格恒为 detached（它们没有可接管的终端）。
+ */
+export type PaneAttach = "detached" | "observing" | "taken-over";
+
+/**
+ * 界面知道、可以在一个窗格上发出的动作。某个窗格**此刻**提供其中哪些，
+ * 由后端按真实依据算出（见 `src/backend/contracts.ts` 的 `capabilitiesFor`）
+ * 并随窗格下发；前端只显示，不自行推断，未列出的动作不产生命令。
  */
 export type FrontendCapability =
   | "observe"
-  | "send"
-  | "answer"
   | "approve"
-  | "deny"
+  | "answer"
   | "stop"
   | "revoke"
+  | "retry"
+  | "send"
   | "takeover";
 
-/** 前端可以向后端提交的命令名；与设计文档 §4.3 一一对应。 */
+/** 与前端约定一致的取值集合，供校验器使用。 */
+export const FRONTEND_CAPABILITIES = [
+  "observe",
+  "approve",
+  "answer",
+  "stop",
+  "revoke",
+  "retry",
+  "send",
+  "takeover",
+] as const;
+
+/**
+ * 前端可以向后端提交的命令名。设计文档 §4.3 的 26 个命令全部保留；另有
+ * 当前客户端已经在发送、后端必须能识别的 9 个：agent.add、agent.models、
+ * attempt.stop、attempt.retry、preferences.export、preferences.import、
+ * release.audit、terminal.release、workspace.init。
+ */
 export const BACKEND_COMMAND_NAMES = [
   "project.open",
   "agent.refresh",
   "agent.select",
+  "agent.add",
+  "agent.models",
   "task.create",
   "task.update",
   "task.confirm",
@@ -427,6 +457,8 @@ export const BACKEND_COMMAND_NAMES = [
   "run.resume",
   "run.cancel",
   "run.retry",
+  "attempt.stop",
+  "attempt.retry",
   "request.answer",
   "request.approve",
   "request.deny",
@@ -436,15 +468,137 @@ export const BACKEND_COMMAND_NAMES = [
   "terminal.attach",
   "terminal.detach",
   "terminal.takeover",
+  "terminal.release",
   "terminal.input",
   "terminal.resize",
   "artifact.preview",
   "verification.run",
   "delivery.approve",
   "delivery.reject",
+  "preferences.export",
+  "preferences.import",
+  "release.audit",
+  "workspace.init",
 ] as const;
 
 export type BackendCommandName = (typeof BACKEND_COMMAND_NAMES)[number];
+
+/* ------------------------------------------------------------------ */
+/* 项目、Agent 与任务图                                                  */
+/* ------------------------------------------------------------------ */
+
+/** 项目在快照中的身份与位置。`root` 是表头显示的工作区根。 */
+export interface ProjectSnapshot {
+  projectId: string;
+  /** 用户选择的工作区根目录。 */
+  root: string;
+  /** 后端保存该项目状态的目录；前端只用于显示。 */
+  dataDir: string;
+}
+
+/** 用户为本项目选定的一个 Agent 及它实际使用的模型。 */
+export interface AgentRef {
+  agentId: string;
+  product: string;
+  version: string | null;
+  /** 选中的模型；未指定时为 null，沿用工具默认。 */
+  model: string | null;
+  executable: string;
+}
+
+/** 任务图里的一个节点：足以在关系图上画出一个方框。 */
+export interface GraphNodeSnapshot {
+  nodeId: string;
+  title: string;
+  role: string;
+  /** 可读取的工作区相对范围。 */
+  readScopes: string[];
+  /** 可写入的工作区相对范围；只读节点为空。 */
+  writeScopes: string[];
+}
+
+/** 任务图的依赖边。depends_on：后者等待前者；provides：前者向后供给产物。 */
+export interface GraphEdgeSnapshot {
+  from: string;
+  to: string;
+  kind: "depends_on" | "provides";
+}
+
+/**
+ * 任务图在快照中的样子。只凭它就能画出关系图：节点方框、连线、工作区根。
+ * 完整图（指令、验收条件等）仍由 planning 模块拥有。
+ */
+export interface TaskGraphSnapshot {
+  graphId: string;
+  revision: number;
+  objective: string;
+  state: "draft" | "confirmed";
+  /** 确认时冻结的内容哈希；草稿为 null。 */
+  hash: string | null;
+  workspace: { root: string; mode: "git" | "files" | "plain" };
+  nodes: GraphNodeSnapshot[];
+  edges: GraphEdgeSnapshot[];
+}
+
+/** 全部运行列表里的一项，供客户端切换运行；细节在选中后由快照给出。 */
+export interface RunListItem {
+  runId: string;
+  graphId: string;
+  revision: number;
+  status: RunStatus;
+}
+
+export type RunStatus = "starting" | "running" | "paused" | "completed" | "failed" | "blocked";
+
+/** 选中的那一次运行。 */
+export interface RunSnapshot {
+  runId: string;
+  graphId: string;
+  graphRevision: number;
+  /** 运行当前的图修订号。 */
+  revision: number;
+  status: RunStatus;
+  createdAt: string;
+}
+
+/** 一次节点尝试在快照中的状态。 */
+export interface NodeSnapshot {
+  nodeId: string;
+  title: string;
+  role: string;
+  status: "pending" | "running" | "done" | "failed" | "paused" | "blocked";
+  /** 它等待哪些上游节点。 */
+  dependsOn: string[];
+  /** 该节点已有的全部尝试，按时间先后；最后一个是当前尝试。 */
+  attemptIds: string[];
+  artifactIds: string[];
+  paneIds: string[];
+  readScopes: string[];
+  writeScopes: string[];
+}
+
+/**
+ * 节点的授权：后端据此决定这个节点的窗格能提供哪些动作，并在命令执行时
+ * 重新核对。它是 Assignment 与节点策略在快照中的投影，由后端写下。
+ */
+export interface NodeAuthorisation {
+  nodeId: string;
+  /** 该节点当前尝试使用的启动配置；能力证据按它查。 */
+  configId: string;
+  permissionProfile: string;
+  /** 节点要求的权限档是只读：不得授予写或终端接管。 */
+  readOnly: boolean;
+  /** 节点策略是否允许用户向它发送普通消息。 */
+  allowMemberInput: boolean;
+  /** 节点策略是否允许用户回答澄清。 */
+  allowAnswer: boolean;
+  /** 范围内仍需逐次审批的命令；为空表示这个节点没有需要决定的许可。 */
+  approvalOperations: string[];
+}
+
+/* ------------------------------------------------------------------ */
+/* 终端会话与接管                                                       */
+/* ------------------------------------------------------------------ */
 
 /** 终端会话的接入状态（§2.3、§7）。 */
 export type TerminalAttachState =
@@ -456,12 +610,12 @@ export type TerminalAttachState =
   | "manual-takeover";
 
 /**
- * 终端接管租约。只有持有者可以向 `sessionId` 这个终端会话写入输入；
- * 另一个会话的租约不能授权本会话。
+ * 终端接管租约。只有持有者可以向 `sessionId` 这个终端会话写入**输入**；
+ * 另一个会话的租约不能授权本会话。观察与调整尺寸不需要租约。
  */
 export interface TakeoverLease {
   sessionId: string;
-  /** 持有租约的前端客户端身份，与命令的 `client` 一致。 */
+  /** 持有租约的前端客户端身份，与命令的 `operator` 一致。 */
   owner: string;
   acquiredAt: string;
   /** 已释放的租约不再授权任何输入。 */
@@ -470,7 +624,7 @@ export interface TakeoverLease {
 
 /**
  * 一次受管终端会话（§4.1、§7）。只含标识、尺寸与接管状态：屏幕缓冲
- * 按需读取，不放进快照。
+ * 按需读取，由窗格的 `screen` 单独下发。
  */
 export interface TerminalSession {
   sessionId: string;
@@ -484,6 +638,19 @@ export interface TerminalSession {
   leasedBy: string | null;
 }
 
+/** 终端屏幕缓冲：只存宿主给出的单元，不做任何结构化推断。 */
+export interface ScreenBuffer {
+  columns: number;
+  rows: number;
+  lines: string[];
+  /** 是否处于备用屏幕（全屏 TUI）。 */
+  alternateScreen: boolean;
+}
+
+/* ------------------------------------------------------------------ */
+/* 窗格与请求                                                           */
+/* ------------------------------------------------------------------ */
+
 /** 窗格里的一条可见记录。 */
 export interface PaneEntry {
   id: string;
@@ -495,102 +662,70 @@ export interface PaneEntry {
   progress: boolean;
 }
 
-/** 待用户处理的澄清或许可；完整引用供后端重新核对。 */
-export interface PendingRequest {
-  request: RequestRef;
-  /** 拥有该请求的窗格。 */
-  paneId: string;
-  title: string;
-  command: string | null;
-  scope: string | null;
-}
-
 export type PaneStatus =
   | "running"
   | "waiting"
   | "awaiting_user"
   | "awaiting_permission"
-  | "done"
-  | "failed"
-  | "blocked";
+  | "done";
+
+/** 窗格里内嵌的一条待处理请求；与顶层 `requests` 是同一个请求。 */
+export interface PendingApproval {
+  ref: RequestRef;
+  title: string;
+  command?: string | null;
+  scope?: string | null;
+}
+
+/** 管理区里的一条待处理请求。 */
+export interface RequestSnapshot {
+  request: RequestRef;
+  /** 拥有该请求的窗格；Lead 转发或仅结果运行里的请求不属于任何窗格，为 null。 */
+  paneId: string | null;
+  kind: RequestKind;
+  text: string;
+  command: string | null;
+  scope: string | null;
+  status: "pending" | "decided" | "expired";
+}
 
 /**
  * 窗格快照。只含后端拥有的状态；滚动、搜索、展开与焦点属于前端本地
  * ViewState，不在这里往返。
  *
- * 每个窗格都带 `source`，以及完整的 runId / nodeId / attemptId / agentId：
- * 结构化事件窗格与原生终端窗格显示同一组标识。
+ * 两个容易混淆的事实是分开的：
+ * - `capabilities` 含 `"send"`：这个窗格**允许开启输入**；
+ * - `inputEnabled`：输入**现在已开启**，此刻可以发消息。
  */
 export interface PaneSnapshot {
-  id: string;
-  source: PaneSource;
-  route: Route;
-  /** 冗余给出，前端不必从 route 里取。 */
+  paneId: string;
   runId: string;
   nodeId: string;
   attemptId: string;
   sessionId: string;
-  /** 产生该窗格内容的启动配置。 */
+  /** 产生该窗格内容的启动配置；窗格标题栏显示它的产品名。 */
   agentId: string;
   role: string;
+  product: string;
+  source: PaneSource;
   status: PaneStatus;
-  entries: PaneEntry[];
-  pendingRequests: PendingRequest[];
-  /** 后端是否接受向该窗格发送普通消息。 */
-  inputEnabled: boolean;
-  /** 后端在该窗格上允许的动作。 */
+  attach: PaneAttach;
+  /** 后端此刻在该窗格上允许的动作；前端只显示，不推断。 */
   capabilities: FrontendCapability[];
-  /** 仅终端窗格携带；其他来源为 null。 */
-  terminal: TerminalPaneState | null;
-  /** 结果型窗格的最终文本；运行中为 null。 */
-  resultText: string | null;
-}
-
-/** 终端窗格的接入与归属状态。 */
-export interface TerminalPaneState {
-  attachState: TerminalAttachState;
+  /** 输入现在是否已开启。 */
+  inputEnabled: boolean;
+  entries: PaneEntry[];
+  pendingApprovals: PendingApproval[];
+  lastProgressAt: string | null;
+  /** 终端窗格当前显示的屏幕；其他来源或尚未读取时为 null。 */
+  screen: ScreenBuffer | null;
+  /** 无法解析的终端提示：只显示人工接管状态，后端不合成 RequestRef。 */
+  manualTakeover: boolean;
   /** 当前持有接管租约的客户端；没有租约时为 null。 */
-  leasedBy: string | null;
+  operator: string | null;
 }
 
-/** 一个节点尝试在快照中的状态。 */
-export interface NodeSnapshot {
-  nodeId: string;
-  attemptId: string;
-  revision: number;
-  status: "pending" | "running" | "done" | "failed" | "paused" | "blocked";
-  /** 该节点当前尝试的窗格。 */
-  paneIds: string[];
-  artifactIds: string[];
-}
-
-/** 一次运行在快照中的状态。 */
-export interface RunSnapshot {
-  runId: string;
-  graphId: string;
-  graphRevision: number;
-  /** 运行当前的图修订号。 */
-  revision: number;
-  status: "starting" | "running" | "paused" | "completed" | "failed" | "blocked";
-  panes: PaneSnapshot[];
-  nodes: NodeSnapshot[];
-  artifacts: ArtifactRef[];
-}
-
-/** 任务图在快照中的摘要；完整图仍由 planning 模块拥有。 */
-export interface TaskGraphSummary {
-  graphId: string;
-  revision: number;
-  state: "draft" | "confirmed";
-  hash: string | null;
-  objective: string;
-  nodeIds: string[];
-}
-
-/**
- * 快照中的会话条目。结构化、结果型与终端会话共用同一列表，靠 `source`
- * 区分；终端会话另有 `TerminalSession` 条目。
- */
+/** 快照中的会话条目。三种来源共用同一列表，靠 `source` 区分。 */
 export interface SessionSnapshot {
   sessionId: string;
   route: Route;
@@ -603,6 +738,17 @@ export interface SessionSnapshot {
   inputEnabled: boolean;
 }
 
+/** 产物在快照中的摘要。 */
+export interface ArtifactSnapshot {
+  artifactId: string;
+  nodeId: string;
+  attemptId: string;
+  /** 相对工作区根的路径。 */
+  path: string;
+  sha256: string;
+  verified: boolean;
+}
+
 /** 交付预览在快照中的摘要。 */
 export interface DeliverySnapshot {
   status: "pending" | "applied" | "denied" | "conflict" | "blocked";
@@ -610,14 +756,22 @@ export interface DeliverySnapshot {
   deletions: number;
   detail?: string;
   /** 待写回的文件；path 相对用户工作区根。 */
-  items: Array<{ path: string; mode: "create" | "replace"; status: "ready" | "conflict" }>;
+  items: Array<{
+    path: string;
+    mode: "create" | "replace";
+    status: "ready" | "conflict";
+  }>;
 }
 
 /** 审计摘要：供前端显示，详细记录仍在审计文件里。 */
 export interface AuditSummary {
   denials: number;
   decisions: number;
-  stops: number;
+  /**
+   * 已记录的停止次数。`null` 表示后端**没有记录**过停止次数，前端不得
+   * 显示成 0——把“没记过”和“一次都没停”混为一谈会给出错误的证据。
+   */
+  stops: number | null;
 }
 
 /** 命令回执状态：已受理 → 已完成 | 已拒绝 | 执行失败。 */
@@ -629,10 +783,12 @@ export type CommandReceiptStatus =
 
 /**
  * 一条命令的回执。同一 `commandId` 重放时返回同一张回执；`code` 是拒绝
- * 时的稳定错误码（与 `ContractError.code` 同一套）。
+ * 或失败时的稳定错误码。回执必须回指原命令的 `commandId`。
  */
 export interface CommandReceipt {
   commandId: string;
+  /** 回执对应的命令名，供客户端核对。 */
+  type: BackendCommandName;
   acceptedAt: string;
   /** 尚未结束时为 null。 */
   completedAt: string | null;
@@ -644,8 +800,8 @@ export interface CommandReceipt {
 }
 
 /**
- * 后端推送给前端的一份完整状态。前端只凭它就能渲染，不需要读 SQLite
- * 或持有进程句柄。
+ * 后端给前端的一份完整状态，按选中的那一次运行组织。前端只凭它就能
+ * 渲染任务图、窗格与管理区，不需要读数据库或持有进程句柄。
  */
 export interface BackendSnapshot {
   contractVersion: number;
@@ -655,13 +811,27 @@ export interface BackendSnapshot {
   /** 快照已包含的最后事件序号；订阅从 afterSeq = lastSeq 开始。 */
   lastSeq: number;
   generatedAt: string;
-  /** 已确认的任务图；尚未确认时为 null。 */
-  graph: TaskGraphSummary | null;
-  runs: RunSnapshot[];
+  project: ProjectSnapshot;
+  /** 用户选定的成员与 Lead；未选时为 null。 */
+  agents: { member: AgentRef | null; lead: AgentRef | null };
+  /** 本项目引用到的启动配置及其能力证据；窗格能力按它计算。 */
+  configs: CapabilitySet[];
+  /** 当前任务图；尚未生成时为 null。 */
+  graph: TaskGraphSnapshot | null;
+  /** 选中的那一次运行；还没有运行时为 null。 */
+  run: RunSnapshot | null;
+  /** 全部运行，供客户端切换。 */
+  runs: RunListItem[];
+  /** 选中运行的节点状态。没有运行时为空。 */
+  nodes: NodeSnapshot[];
+  /** 选中运行里每个节点的授权。 */
+  authorisations: NodeAuthorisation[];
+  panes: PaneSnapshot[];
   sessions: SessionSnapshot[];
   terminals: TerminalSession[];
-  /** 全部待处理请求，供管理区统一显示，独立于窗格来源。 */
-  pendingRequests: PendingRequest[];
+  /** 管理区：选中运行的待处理请求。 */
+  requests: RequestSnapshot[];
+  artifacts: ArtifactSnapshot[];
   delivery: DeliverySnapshot | null;
   audit: AuditSummary;
   /** 命令回执，供客户端核对自己提交的命令。 */
@@ -670,29 +840,114 @@ export interface BackendSnapshot {
   leases: TakeoverLease[];
 }
 
+/* ------------------------------------------------------------------ */
+/* 命令                                                                 */
+/* ------------------------------------------------------------------ */
+
 /**
- * 前端提交给后端的命令信封。
- *
- * 带副作用的命令在 payload 里携带完整路由与 RequestRef，并显式给出
- * connectionEpoch；后端逐项比对，任何一项不符都在到达 Agent 之前拒绝。
- * `payload` 的形状由 `type` 决定，运行时由 `src/backend/contracts.ts`
- * 逐类校验。
+ * 面向一次尝试的命令共用的定位：运行、节点、尝试与窗格四者必须自洽，
+ * 后端逐项核对它们指向同一个窗格。
  */
-export interface BackendCommand {
+export interface AttemptTarget {
+  runId: string;
+  nodeId: string;
+  attemptId: string;
+  paneId: string;
+}
+
+/** 每种命令的 payload。校验后的 payload 只保留这里列出的字段。 */
+export interface BackendPayloads {
+  "project.open": { root: string };
+  "agent.refresh": Record<string, never>;
+  "agent.select": { candidateId: string; model: string | null; role: "member" | "lead" };
+  "agent.add": { executable: string; product: string | null; model: string | null; role: "member" | "lead" };
+  "agent.models": { candidateId: string };
+  "task.create": { template: "single-edit" | "literature" | "change-and-verify"; goal: string };
+  "task.update": { graphId: string; revision: number };
+  "task.confirm": { graphId: string; revision: number };
+  "run.start": { graphId: string; baseFrom: string | null; awaitDecisions?: boolean };
+  "run.pause": { runId: string };
+  "run.resume": { runId: string };
+  "run.cancel": { runId: string };
+  "run.retry": { runId: string };
+  "attempt.stop": AttemptTarget;
+  "attempt.retry": AttemptTarget;
+  /**
+   * 决定必须携带完整 RequestRef，原样、不改动：答案要回到原调用，靠的就
+   * 是同一个引用。引用里的 `connectionEpoch` 是请求产生时所依据的连接
+   * 代次，后端要求它等于该会话**当前**的代次——重连之后的旧请求不得复活。
+   */
+  "request.answer": { runId: string; request: RequestRef; text: string };
+  "request.approve": { runId: string; request: RequestRef };
+  "request.deny": { runId: string; request: RequestRef };
+  "member.send": AttemptTarget & { text: string };
+  "member.input.enable": AttemptTarget & { enabled: boolean };
+  "member.revoke": AttemptTarget;
+  "terminal.attach": { runId: string; paneId: string };
+  "terminal.detach": { runId: string; paneId: string };
+  "terminal.takeover": { runId: string; paneId: string; operator: string };
+  /** 释放本客户端的接管租约。 */
+  "terminal.release": { runId: string; paneId: string; operator: string };
+  "terminal.input": { runId: string; paneId: string; operator: string; data: string };
+  /** 观察者也可以调整尺寸；不需要持有租约。 */
+  "terminal.resize": { runId: string; paneId: string; columns: number; rows: number };
+  "artifact.preview": { runId: string; artifactId: string };
+  "verification.run": { runId: string };
+  /**
+   * `selectedPaths` 省略表示“交付全部就绪文件”；给出空数组表示“不交付
+   * 任何文件”。两者是不同的意图，不得相互折叠。
+   */
+  "delivery.approve": { runId: string; selectedPaths?: string[] };
+  "delivery.reject": { runId: string };
+  "preferences.export": { out: string };
+  "preferences.import": { file: string };
+  "release.audit": { acceptance: string; zip: string | null; out: string | null };
+  "workspace.init": { root: string; branch: string; include: string[]; approve: boolean };
+}
+
+/**
+ * 传输边界上的命令信封。前端内部按命令类型用扁平对象，发送前封装成这个
+ * 信封：`payload` 放该命令自己的全部字段（见 `BackendPayloads`）。
+ *
+ * `commandId` 必填：客户端在传输前生成，同一 ID 重放不产生第二次副作用。
+ * `projectId` 由传输边界取自当前快照。
+ */
+export interface BackendCommandEnvelope {
   /** 客户端生成，用于去重；同一 ID 重放不产生第二次副作用。 */
   commandId: string;
   type: BackendCommandName;
   projectId: string;
   /** 客户端看到快照时的 revision；省略表示不检查版本。 */
   expectedRevision?: number;
-  /** 提交命令的客户端身份；终端输入必须与接管租约的持有者一致。 */
+  /** 提交命令的客户端身份。 */
   client?: string;
+  /** 该命令自己的字段，形状由 `type` 决定。 */
   payload: Record<string, unknown>;
 }
 
+/** 某一种命令：信封加上该命令确定后的 payload 形状。 */
+export type BackendCommandOf<K extends BackendCommandName> = BackendCommandEnvelope & {
+  type: K;
+  payload: BackendPayloads[K];
+};
+
+/** 到达后端、尚未校验的命令。运行时会按 `type` 收紧 payload。 */
+export type BackendCommand = BackendCommandEnvelope;
+
 /**
- * 后端向前端推送的有序事件。在 PublicEvent 之上补充来源：前端据此把
- * 事件放进正确的窗格，并区分窗格内容与后端自身的状态变化。
+ * 后端向前端推送的有序事件。在 PublicEvent 之上补充来源与窗格归属：前端
+ * 据此把事件放进正确的窗格，并区分窗格内容与后端自身的状态变化。
+ *
+ * ## 读这些事件时必须知道的三件事
+ *
+ * 1. **请求事件（`request.*` / `permission.*`）的原调用引用在
+ *    `payload.requestRef`**，只在这个字段里。后端不发出带 `payload.request`
+ *    的事件；读 `payload.request` 的归并逻辑会静默丢掉每一条成员请求。
+ * 2. **窗格事件带 `payload.paneId`**（run.* / node.status 等运行级事件除外）：
+ *    前端按它把事件放进对应的窗格。运行、节点与尝试的身份在
+ *    `channel.route` 里（runId / nodeId / attemptId / sessionId）。
+ * 3. **终端来源的事件永远不带请求引用**：无法解析的终端提示只体现为窗格上的
+ *    `manualTakeover`，不会变成一条结构化请求。
  */
 export interface BackendEvent extends PublicEvent {
   /** 事件内容来自哪一类窗格来源；后端状态变化为 "backend"。 */
