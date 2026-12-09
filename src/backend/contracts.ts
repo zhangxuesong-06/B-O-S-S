@@ -316,9 +316,12 @@ export interface CapabilityInputs {
 export function capabilitiesFor(inputs: CapabilityInputs): FrontendCapability[] {
   const source = inputs.source ?? "structured";
   const { config, auth } = inputs;
+  // 只读节点是用户明确要求的权限档：不授予写入，也不授予终端接管，
+  // 无论配置证据有多完整。证据只能缩小能力，不能突破节点授权。
+  const readOnly = auth.readOnly === true;
   const caps: FrontendCapability[] = ["observe", "stop", "revoke"];
   if (source === "terminal") {
-    caps.push("takeover");
+    if (!readOnly) caps.push("takeover");
     return caps;
   }
   if (source !== "structured" && source !== "result-only") return caps;
@@ -327,13 +330,18 @@ export function capabilitiesFor(inputs: CapabilityInputs): FrontendCapability[] 
     caps.push("retry");
   }
   if (source !== "structured") return caps;
-  if (isVerified(config, "conversation.send") && auth.allowMemberInput) {
+  if (!readOnly && isVerified(config, "conversation.send") && auth.allowMemberInput) {
     caps.push("send");
   }
   if (auth.allowAnswer && isVerified(config, "conversation.reply")) {
     caps.push("answer");
   }
-  if (isVerified(config, "permission.native")) {
+  // approve 的前提是这个节点确实还有需要逐次决定的许可；没有审批项时
+  // 给出“批准”只会把用户引向一个空动作。
+  if (
+    isVerified(config, "permission.native") &&
+    (auth.approvalOperations?.length ?? 0) > 0
+  ) {
     caps.push("approve");
   }
   return caps;
@@ -676,9 +684,12 @@ const assertDelivery = (value: unknown, path: string): DeliverySnapshot | null =
   if (record.detail !== undefined) {
     delivery.detail = requiredString(record.detail, `${path}.detail`);
   }
-  // 待写回数必须与清单一致：前端据此显示“还有几个文件”。
-  if (delivery.pending !== delivery.items.length) {
-    fail("ERR_RANGE", `${path}.pending`, "must equal the number of items");
+  // pending 数的是"还能写回几个文件"，即 ready 项；冲突项不在此列。
+  // 生产者（src/cli/tasks.ts）也是这么数的，两边必须一致，否则带冲突的
+  // 真实预览会被自己的校验器拒掉——而那时正是用户最需要看到冲突。
+  const ready = delivery.items.filter((item) => item.status === "ready").length;
+  if (delivery.pending !== ready) {
+    fail("ERR_RANGE", `${path}.pending`, "must equal the number of ready items");
   }
   return delivery;
 };
@@ -899,17 +910,26 @@ const crossReference = (snapshot: BackendSnapshot): void => {
       fail("ERR_PANE_OWNERSHIP", `${at}.runId`, `pane belongs to run ${pane.runId}, snapshot is ${run.runId}`);
     }
     const session = sessions.get(pane.sessionId);
-    if (!session) fail("ERR_UNKNOWN_SESSION", `${at}.sessionId`, "pane references an unknown session");
-    if (session.source !== pane.source) {
+    // 已分离的终端窗格不挂着会话：这正是 terminal.detach 之后的形态。
+    const detachedTerminal = pane.source === "terminal" && pane.attach === "detached";
+    if (!session && !detachedTerminal) {
+      fail("ERR_UNKNOWN_SESSION", `${at}.sessionId`, "pane references an unknown session");
+    }
+    if (session && session.source !== pane.source) {
       fail("ERR_PANE_OWNERSHIP", `${at}.source`, "pane source must match its session source");
     }
-    if (session.route.runId !== run.runId || session.route.nodeId !== pane.nodeId || session.route.attemptId !== pane.attemptId) {
+    if (
+      session &&
+      (session.route.runId !== run.runId ||
+        session.route.nodeId !== pane.nodeId ||
+        session.route.attemptId !== pane.attemptId)
+    ) {
       fail("ERR_PANE_OWNERSHIP", `${at}.sessionId`, "pane identity must repeat its session route");
     }
-    if (session.agentId !== pane.agentId) {
+    if (session && session.agentId !== pane.agentId) {
       fail("ERR_PANE_OWNERSHIP", `${at}.agentId`, "pane agent must match its session agent");
     }
-    if (session.inputEnabled !== pane.inputEnabled) {
+    if (session && session.inputEnabled !== pane.inputEnabled) {
       fail("ERR_PANE_OWNERSHIP", `${at}.inputEnabled`, "pane input state must match its session");
     }
     const node = nodes.get(pane.nodeId);
@@ -950,7 +970,9 @@ const crossReference = (snapshot: BackendSnapshot): void => {
   snapshot.panes.forEach((pane, index) => {
     const at = `panes[${index}]`;
     const isTerminal = pane.source === "terminal";
-    if (isTerminal !== (pane.attach !== "detached")) {
+    // 非终端窗格只能是 detached；终端窗格可以是 detached（已分离，
+    // 尚未连接或用户主动断开）、observing 或 taken-over。
+    if (!isTerminal && pane.attach !== "detached") {
       fail("ERR_PANE_OWNERSHIP", `${at}.attach`, "only terminal panes are observing or taken-over");
     }
     if (!isTerminal && pane.screen !== null) {
@@ -960,8 +982,17 @@ const crossReference = (snapshot: BackendSnapshot): void => {
       fail("ERR_PANE_OWNERSHIP", `${at}.manualTakeover`, "only terminal panes can require manual takeover");
     }
     const terminal = terminals.get(pane.sessionId);
-    if (isTerminal && !terminal) {
-      fail("ERR_UNKNOWN_SESSION", `${at}.sessionId`, "terminal pane has no terminal session");
+    // 已分离的终端窗格没有可显示的会话：分离态不要求存在终端会话，
+    // 这也正是 terminal.detach 之后快照应处的位置。
+    if (isTerminal && pane.attach !== "detached" && !terminal) {
+      fail("ERR_UNKNOWN_SESSION", `${at}.sessionId`, "an attached terminal pane has no terminal session");
+    }
+    if (isTerminal && pane.attach === "detached" && terminal) {
+      fail(
+        "ERR_PANE_OWNERSHIP",
+        `${at}.attach`,
+        "a detached terminal pane must not show a live terminal session",
+      );
     }
     if (!isTerminal && terminal) {
       fail("ERR_PANE_OWNERSHIP", `${at}.source`, "a terminal session is shown by a non-terminal pane");
@@ -1542,8 +1573,27 @@ const terminalTarget = (payload: Record<string, unknown>, scope: CheckScope): { 
   return { runId, paneId, sessionId: pane.sessionId };
 };
 
-const withOperator = (payload: Record<string, unknown>): string =>
-  requiredString(payload.operator, "payload.operator");
+/**
+ * 终端命令的操作者身份。
+ *
+ * 身份只有一个可信来源：命令信封上的 `client`。`payload.operator` 由
+ * 客户端自报，只能用来**重复**它，不能用来替代它——否则任何客户端只要
+ * 自称租约持有者，就能向别人的终端写入。
+ */
+const withOperator = (payload: Record<string, unknown>, scope: CheckScope): string => {
+  const claimed = requiredString(payload.operator, "payload.operator");
+  if (scope.client === undefined) {
+    fail("ERR_REQUIRED_FIELD", "client", "terminal commands require a client identity");
+  }
+  if (claimed !== scope.client) {
+    fail(
+      "ERR_TAKEOVER_NOT_OWNER",
+      "payload.operator",
+      "operator must be the client that sent the command",
+    );
+  }
+  return claimed;
+};
 
 /** 接入与分离：观察，不需要租约。 */
 const checkTerminalAttach: SharedPayloadCheck<"terminal.attach" | "terminal.detach"> = (payload, scope) => {
@@ -1554,7 +1604,7 @@ const checkTerminalAttach: SharedPayloadCheck<"terminal.attach" | "terminal.deta
 /** 申请接管：它是取得租约的命令，所以不要求事先持有。 */
 const checkTerminalTakeover: PayloadCheck<"terminal.takeover"> = (payload, scope) => {
   const target = terminalTarget(payload, scope);
-  return { runId: target.runId, paneId: target.paneId, operator: withOperator(payload) };
+  return { runId: target.runId, paneId: target.paneId, operator: withOperator(payload, scope) };
 };
 
 /**
@@ -1563,7 +1613,7 @@ const checkTerminalTakeover: PayloadCheck<"terminal.takeover"> = (payload, scope
  */
 const checkTerminalRelease: PayloadCheck<"terminal.release"> = (payload, scope) => {
   const target = terminalTarget(payload, scope);
-  const operator = withOperator(payload);
+  const operator = withOperator(payload, scope);
   const held = (scope.leases ?? []).filter(
     (lease) => lease.sessionId === target.sessionId && lease.releasedAt === null,
   );
@@ -1579,7 +1629,7 @@ const checkTerminalRelease: PayloadCheck<"terminal.release"> = (payload, scope) 
 /** 向终端会话写入输入：唯一需要持有租约的终端命令。 */
 const checkTerminalInput: PayloadCheck<"terminal.input"> = (payload, scope) => {
   const target = terminalTarget(payload, scope);
-  const operator = withOperator(payload);
+  const operator = withOperator(payload, scope);
   assertTerminalTakeoverOwnership(
     target.sessionId,
     operator,
