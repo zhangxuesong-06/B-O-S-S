@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { cp, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { runSoloAgent, saveSoloView, waitForSoloDecision, } from "./solo-run.js";
+import { requestKey } from "../core/validate.js";
 import { applySoloChanges, previewSoloChanges, } from "../workspace/solo-delivery.js";
 const ORDER = ["spec", "implement", "cases", "verify"];
 const orderedNodes = (graph) => [...graph.nodes].sort((left, right) => (ORDER.indexOf(left.id) < 0 ? 99 : ORDER.indexOf(left.id)) -
@@ -90,9 +91,15 @@ export async function runGraphTeam(options) {
             await writeView();
         }
         await options.onNode?.(node.id, `running:${agent.product}`);
+        // 登记中止控制器：这是 attempt.stop 能找到"正在跑的那个节点"的唯一
+        // 途径。节点结束后立刻注销，避免停到一个已经结束的尝试。
+        const controller = new AbortController();
+        options.onAbort?.(node.id, controller);
         const result = await runSoloAgent({
             root: baseRoot,
             runRoot: path.join(options.runRoot, "nodes", runId),
+            ...(options.projectId ? { projectId: options.projectId } : {}),
+            ...(options.runId ? { runId: options.runId } : {}),
             agent,
             goal: options.graph.objective,
             instruction: prompt,
@@ -100,7 +107,9 @@ export async function runGraphTeam(options) {
             role: node.role,
             writeScopes: node.writeScopes ?? ["."],
             readScopes: node.readScopes ?? ["."],
-            decide: () => waitForSoloDecision(options.decideFile, options.timeoutMs ?? 180_000),
+            // 按请求寻址：多成员同时等许可时，用户批准的是哪一条就只能唤醒哪一条。
+            // 用共享队列会按醒来顺序发放，用户批准乙、甲却拿到批准。
+            decide: (pending) => waitForSoloDecision(options.decideFile, options.timeoutMs ?? 180_000, requestKey(pending.request)),
             onPending: options.onPending,
             // 每个成员的事件一产生就写进它自己的窗格，运行中即可 watch。
             onView: (nodeView) => {
@@ -115,7 +124,9 @@ export async function runGraphTeam(options) {
             },
             timeoutMs: options.timeoutMs,
             portFactory: options.portFactory,
+            abort: controller.signal,
         });
+        options.onAbort?.(node.id, null);
         await saveSoloView(path.join(options.runRoot, "nodes", runId), result.view);
         const preview = await previewSoloChanges({
             baseRoot,

@@ -1,18 +1,22 @@
 /** 终端窗格布局（T13）。 */
 const HEADER_ROWS = 1;
 const FOOTER_ROWS = 3;
-export function computeLayout(paneIds, size) {
+/**
+ * `headerRows` 是视图头部占用的行数：有运行头部时渲染器传 2，
+ * 旧式视图不传，保持单行头部。
+ */
+export function computeLayout(paneIds, size, headerRows = HEADER_ROWS) {
     if (paneIds.length === 0)
         return [];
     const columns = Math.max(20, size.columns);
     const rows = Math.max(6, size.rows);
-    const bodyRows = Math.max(1, rows - HEADER_ROWS - FOOTER_ROWS);
+    const bodyRows = Math.max(1, rows - headerRows - FOOTER_ROWS);
     if (paneIds.length === 1) {
         return [
             {
                 paneId: paneIds[0],
                 x: 0,
-                y: HEADER_ROWS,
+                y: headerRows,
                 width: columns,
                 height: bodyRows,
             },
@@ -28,7 +32,7 @@ export function computeLayout(paneIds, size) {
         return {
             paneId,
             x: column * width,
-            y: HEADER_ROWS + row * height,
+            y: headerRows + row * height,
             width: column === gridColumns - 1 ? columns - column * width : width,
             height: row === gridRows - 1 ? bodyRows - row * height : height,
         };

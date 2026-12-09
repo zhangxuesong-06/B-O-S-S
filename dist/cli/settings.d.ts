@@ -66,6 +66,14 @@ export declare function projectIdFor(root: string): string;
 export declare function rememberWorkspace(root: string): Promise<void>;
 export declare function lastWorkspace(): Promise<string | null>;
 export declare function loadProjectState(root: string, dataDir?: string): Promise<ProjectState>;
+/**
+ * 写项目状态。
+ *
+ * 先写临时文件再改名：改名在同一分区上是原子的，读者要么看到旧文件、要么
+ * 看到新文件，不会读到半截 JSON。后台运行与命令会并发写这个文件，非原子
+ * 写会让 `loadProjectState` 偶尔解析失败——而它的 catch 分支会退回空状态，
+ * 也就是**整个项目的图和运行凭空消失**。
+ */
 export declare function saveProjectState(state: ProjectState): Promise<void>;
 export declare function ensureDaemon(state: ProjectState): Promise<{
     instanceId: string;

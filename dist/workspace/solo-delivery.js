@@ -188,6 +188,18 @@ export async function applySoloChanges(preview, approval, options) {
         });
     }
     const conflicts = operations.some((op) => op.status === "conflict");
+    // 零操作不是"已写回"：用户显式什么都没选时，如实报告没有任何写入，
+    // 不能让界面显示成已应用。
+    if (operations.length === 0) {
+        return {
+            ...base,
+            authorization: { kind: "user", ref: "approval" },
+            operations,
+            accepted: false,
+            status: "blocked",
+            detail: "nothing was selected for delivery; no file was written",
+        };
+    }
     return {
         ...base,
         authorization: { kind: "user", ref: "approval" },

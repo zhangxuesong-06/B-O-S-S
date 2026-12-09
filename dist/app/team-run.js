@@ -77,9 +77,13 @@ async function nextEvent(iterable, label, timeoutMs) {
 }
 /** 无模型 CLI/持久化回归：形状与 runLiveTeam 相同，但不启动真实进程。 */
 export async function runScriptedTeam(options) {
+    // 请求引用会随运行一起持久化，并可能进入前端快照；必须指向真实的
+    // 项目与运行，否则按完整 RequestRef 复核的后端会拒绝它。
+    const projectId = options.projectId ?? "proj_scripted_team";
+    const runId = options.runId ?? "run_scripted_team";
     const askRef = {
-        projectId: "proj_scripted_team",
-        runId: "run_scripted_team",
+        projectId,
+        runId,
         revision: 1,
         nodeId: "spec",
         attemptId: "att_scripted_A",
@@ -89,8 +93,8 @@ export async function runScriptedTeam(options) {
         nativeId: "ask-3",
     };
     const permitRef = {
-        projectId: "proj_scripted_team",
-        runId: "run_scripted_team",
+        projectId,
+        runId,
         revision: 1,
         nodeId: "cases",
         attemptId: "att_scripted_B",
@@ -353,16 +357,19 @@ export async function runLiveTeam(options) {
         if (error.code !== "EEXIST")
             throw error;
     }
+    // 请求引用与 Assignment 都要带上调用方的真实标识；缺省值只服务独立场景。
+    const projectId = options.projectId ?? "proj_real_team";
+    const runId = options.runId ?? "run_real_team";
     const routeFor = (nodeId, sessionId) => ({
-        projectId: "proj_real_team",
-        runId: "run_real_team",
+        projectId,
+        runId,
         revision: 1,
         nodeId,
         attemptId: `att_${nodeId}`,
         sessionId,
     });
     const assignmentFor = (nodeId, role, writeScopes) => ({
-        runId: "run_real_team",
+        runId,
         revision: 1,
         nodeId,
         attemptId: `att_${nodeId}`,

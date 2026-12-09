@@ -1,10 +1,12 @@
 /** 桌面快捷方式的日常入口：读取上次工作区，显示状态和操作菜单。 */
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
+import { createInProcessBackend } from "../frontend/bridge.js";
+import { FrontendClient } from "../frontend/client.js";
+import { decideDelivery, legacyWatch } from "../frontend/cli-shell.js";
 import { agentLabel } from "./agents.js";
 import { runGoalWizard, runSetup } from "./setup.js";
 import { lastWorkspace, loadProjectState } from "./settings.js";
-import { deliverRun, watchRun } from "./tasks.js";
 const ask = async (rl, question, fallback = "") => {
     const answer = (await rl.question(question)).trim();
     return answer || fallback;
@@ -34,7 +36,11 @@ export async function runHome() {
     }
     const rl = createInterface({ input: process.stdin, output: process.stdout });
     const prompt = async (question, fallback) => ask(rl, question, fallback);
+    // 菜单本身读项目状态；任务流程与交付一律经前端客户端发命令。
+    // 客户端必须先打开（取快照并订阅），否则 send() 会因未绑定项目而拒绝。
+    const client = new FrontendClient(createInProcessBackend({ root: state.root }));
     try {
+        await client.open();
         for (;;) {
             const last = latestRun(state);
             console.log("");
@@ -74,7 +80,7 @@ export async function runHome() {
                     console.log("还没有运行记录。");
                     continue;
                 }
-                const viewed = await watchRun(state, last.runId);
+                const viewed = legacyWatch(await client.reload({ runId: last.runId }));
                 console.log("");
                 console.log(`运行 ${viewed.runId} · ${viewed.status}`);
                 if (viewed.reason)
@@ -84,17 +90,18 @@ export async function runHome() {
                 if (viewed.delivery) {
                     console.log(`交付：${viewed.delivery.status}，待应用 ${viewed.delivery.pending} 项`);
                     if (viewed.delivery.status === "pending") {
-                        const yes = /^y(es)?$/i.test(await ask(rl, "把改动写回工作目录？[y/N]：", "n"));
-                        const result = await deliverRun(state, last.runId, {
-                            decision: yes ? "approve" : "deny",
-                        });
-                        console.log(`交付：${result.delivery?.status ?? "unknown"}`);
+                        const receipt = await decideDelivery(client, last.runId, prompt);
+                        if (receipt) {
+                            const delivery = receipt.result?.result?.delivery?.status;
+                            console.log(`交付：${delivery ?? receipt.status}`);
+                        }
                     }
                 }
                 continue;
             }
             if (choice === "3") {
                 rl.close();
+                await client.close();
                 await runSetup({ workspace: state.root });
                 return;
             }
@@ -105,7 +112,7 @@ export async function runHome() {
                 const mode = await prompt("执行方式：1 单人修改，2 实现加独立验收（默认 2）：", "2");
                 template = mode === "1" ? "single-edit" : "change-and-verify";
             }
-            await runGoalWizard(state, goal, prompt, false, template);
+            await runGoalWizard(client, goal, prompt, false, template);
         }
     }
     catch (error) {
@@ -120,6 +127,7 @@ export async function runHome() {
     }
     finally {
         rl.close();
+        await client.close();
     }
 }
 //# sourceMappingURL=home.js.map

@@ -1,6 +1,6 @@
 /** 项目设置与持久状态（T14）。 */
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 const DEFAULT_SETTINGS = {
     filePolicy: "auto",
@@ -95,9 +95,20 @@ export async function loadProjectState(root, dataDir = dataDirFor(root)) {
         return state;
     }
 }
+/**
+ * 写项目状态。
+ *
+ * 先写临时文件再改名：改名在同一分区上是原子的，读者要么看到旧文件、要么
+ * 看到新文件，不会读到半截 JSON。后台运行与命令会并发写这个文件，非原子
+ * 写会让 `loadProjectState` 偶尔解析失败——而它的 catch 分支会退回空状态，
+ * 也就是**整个项目的图和运行凭空消失**。
+ */
 export async function saveProjectState(state) {
     await mkdir(state.dataDir, { recursive: true });
-    await writeFile(stateFile(state.dataDir), `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    const target = stateFile(state.dataDir);
+    const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    await rename(temp, target);
 }
 export async function ensureDaemon(state) {
     if (state.daemon?.instanceId) {

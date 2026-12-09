@@ -2,6 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { requestKey } from "../core/validate.js";
 import { LiveBudget, loadLiveProfiles } from "../app/live-budget.js";
 import { runGraphTeam } from "../app/graph-team.js";
 import { runSoloAgent, renderSoloView, saveSoloView, waitForSoloDecision, } from "../app/solo-run.js";
@@ -23,7 +24,11 @@ const summaryOf = (graph) => ({
     state: graph.state,
     objective: graph.objective,
     nodeCount: graph.nodes.length,
+    // `issues` 保持原含义（blockers），不改变既有调用方的行为。
     issues: graph.blockers ?? [],
+    blockers: graph.blockers ?? [],
+    // 校验结果现算：它是"这张图有没有问题"的唯一诚实来源。
+    validation: validateGraph(graph),
     preview: {
         mode: graph.workspace.mode,
         requiresConfirmation: graph.state !== "confirmed",
@@ -179,12 +184,21 @@ export async function runTask(state, graphId, options = {}) {
         let result;
         try {
             result = fake
-                ? await runScriptedTeam({ onPending, decide })
+                ? await runScriptedTeam({
+                    projectId: state.projectId,
+                    runId,
+                    onPending,
+                    decide,
+                })
                 : await (async () => {
                     const runRoot = externalRunRoot(state, runId);
                     return runLiveTeam({
                         profiles,
                         budget: budget,
+                        // 请求引用会持久化进 project.json，并进入前端快照；必须
+                        // 指向真实的项目与运行，不能是团队夹具的固定标识。
+                        projectId: state.projectId,
+                        runId,
                         cwd: path.join(runRoot, "base"),
                         sourceRoot: state.root,
                         excludeRoots: [state.dataDir, runRoot],
@@ -304,7 +318,13 @@ export async function deliverRun(state, runId, options) {
         await saveProjectState(state);
         return { runId, decision: "deny", delivery: run.delivery, operations: [] };
     }
-    const approvedPaths = options.selectedPaths && options.selectedPaths.length > 0
+    // 三种形态不得折叠：
+    //   省略 selectedPaths       → 交付全部就绪文件（用户没做选择）
+    //   给出非空列表             → 只交付所列文件
+    //   显式空数组               → 一个文件都不交付（用户明确全不选）
+    // 空数组若被当成"省略"，就会把用户明确的不选择变成"全部写回"。
+    const selectionGiven = options.selectedPaths !== undefined;
+    const approvedPaths = options.selectedPaths !== undefined
         ? options.selectedPaths
         : preview.items
             .filter((item) => item.status === "ready")
@@ -314,7 +334,7 @@ export async function deliverRun(state, runId, options) {
     const hashOf = (file) => readFile(file)
         .then((data) => createHash("sha256").update(data).digest("hex"))
         .catch(() => null);
-    if (options.selectedPaths && prerequisites.length > 0) {
+    if (selectionGiven && prerequisites.length > 0) {
         const missing = [];
         for (const relative of prerequisites) {
             if (approvedPaths.includes(relative))
@@ -405,6 +425,9 @@ async function runGraphTask(state, graph, runId, options) {
         lead,
         member,
         decideFile,
+        // 每个节点的请求引用与 Assignment 都指向这次真实运行。
+        projectId: state.projectId,
+        runId,
         timeoutMs: 240_000,
         seedFiles: options.seed?.seedFiles,
         onPending: async (pending) => {
@@ -418,13 +441,17 @@ async function runGraphTask(state, graph, runId, options) {
             await saveProjectState(state);
             await options.onPending?.(pending);
         },
-        onNode: async (_nodeId, status) => {
+        onNode: async (nodeId, status) => {
             if (status.startsWith("running")) {
                 run.status = "running";
                 run.pendingRequests = [];
                 await saveProjectState(state);
             }
+            // 状态变化本身要传出去：后端据此发 node.status 事件，客户端才不用
+            // 轮询快照才知道某个节点动了。
+            await options.onNode?.(nodeId, status);
         },
+        ...(options.onAbort ? { onAbort: options.onAbort } : {}),
     });
     run.status =
         result.status === "completed"
@@ -509,12 +536,17 @@ async function runSelectedAgent(state, graph, runId, options) {
     const result = await runSoloAgent({
         root: state.root,
         runRoot,
+        // 单会话的请求引用同样带真实项目与运行标识。
+        projectId: state.projectId,
+        runId,
         seedFiles: options.seed?.seedFiles,
         agent,
         goal: graph.objective || node.title,
         instruction: node.instruction,
         nodeId: node.id,
         role: node.role,
+        // 单会话只有一条请求在等，队列按到达顺序发放不会错位；CLI 的
+        // `run decide` 写的就是队列，这里保持同一形式。
         decide: () => waitForSoloDecision(decideFile, 180_000),
         onView: (view) => {
             saveSoloView(runRoot, view).catch(() => { });
@@ -583,10 +615,22 @@ async function runSelectedAgent(state, graph, runId, options) {
         ...(run.reason ? { reason: run.reason } : {}),
     };
 }
-export async function decideRun(state, runId, decision) {
+/**
+ * 记录一次用户决定。
+ *
+ * `requestRef` 给出时按请求寻址：决定只对那一条请求生效，别的成员等着的
+ * 请求不会被顺手放行。省略时退化为旧行为（队列表 + 单一 permit 槽），
+ * 供尚未携带请求引用的调用方与既有测试使用。
+ */
+export async function decideRun(state, runId, decision, requestRef) {
     const run = state.runs[runId];
     if (!run)
         throw new Error(`unknown run: ${runId}`);
+    if (requestRef) {
+        const { recordSoloPermit } = await import("../app/solo-run.js");
+        const file = await recordSoloPermit(decisionFile(state.dataDir, runId), requestKey(requestRef), decision);
+        return { ok: true, runId, decision, file };
+    }
     // 单会话运行逐次消费许可：队列里追加一条，第二次请求必须再决定。
     if (run.mode === "live") {
         const { appendSoloDecision } = await import("../app/solo-run.js");
@@ -598,9 +642,18 @@ export async function decideRun(state, runId, decision) {
     });
     return { ok: true, runId, decision, file };
 }
-export async function answerRun(state, runId, text) {
+/**
+ * 记录一条澄清答案。`requestRef` 的语义与 `decideRun` 相同：给出时按请求
+ * 寻址，答案只会交给提问的那一条请求。
+ */
+export async function answerRun(state, runId, text, requestRef) {
     if (!state.runs[runId])
         throw new Error(`unknown run: ${runId}`);
+    if (requestRef) {
+        const { recordSoloAnswer } = await import("../app/solo-run.js");
+        const file = await recordSoloAnswer(decisionFile(state.dataDir, runId), requestKey(requestRef), text);
+        return { ok: true, runId, answer: text, file };
+    }
     const file = await patchDecisionFile(state.dataDir, runId, { answer: text });
     return { ok: true, runId, answer: text, file };
 }

@@ -1,11 +1,61 @@
-/** `run watch --tui`：在同一个终端里重绘多窗格视图（协议事件，不是原生 TUI 镜像）。 */
+/**
+ * `run watch --tui`：在同一个终端里重绘多窗格视图（协议事件，不是原生 TUI 镜像）。
+ *
+ * 两种视图来源，接口相同：
+ * - `fileViewSource`：轮询 `view.json`（兼容旧运行与跨进程观察）；
+ * - `clientViewSource`：订阅后端快照与事件（Task 6；不碰 `view.json`）。
+ *
+ * 跨进程时后端没有事件流（`BackendTransport.streams()` 为 false），
+ * `--tui` 退回文件来源。
+ */
 import { readFile } from "node:fs/promises";
 import { renderView } from "../ui/transcript.js";
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-export async function watchTui(viewPath) {
+/** 文件来源：读不到（运行尚未写出第一帧）时返回 null。 */
+export function fileViewSource(viewPath) {
+    return {
+        async start() {
+            // 文件来源不需要握手；读不到第一帧由 read() 返回 null 表达。
+        },
+        async read() {
+            try {
+                return JSON.parse(await readFile(viewPath, "utf8"));
+            }
+            catch {
+                return null;
+            }
+        },
+        close() {
+            // 没有需要释放的资源。
+        },
+    };
+}
+/** 事件来源：只读后端快照与事件，不碰 `view.json`。 */
+export function clientViewSource(client, runId) {
+    let started = false;
+    return {
+        async start() {
+            if (started)
+                return;
+            started = true;
+            if (!client.runId || client.runId !== runId) {
+                await client.reload({ runId });
+            }
+        },
+        async read() {
+            return client.view;
+        },
+        close() {
+            // 客户端的生命周期由创建它的一方负责；这里不关闭它。
+        },
+    };
+}
+export async function watchTui(source) {
     if (!process.stdout.isTTY || !process.stdin.isTTY) {
         throw new Error("--tui 需要交互式终端");
     }
+    const view = typeof source === "string" ? fileViewSource(source) : source;
+    await view.start();
     const out = process.stdout;
     const input = process.stdin;
     let stopped = false;
@@ -25,13 +75,7 @@ export async function watchTui(viewPath) {
     try {
         let first = true;
         while (!stopped) {
-            let state = null;
-            try {
-                state = JSON.parse(await readFile(viewPath, "utf8"));
-            }
-            catch {
-                // 运行尚未写出第一帧。
-            }
+            const state = await view.read();
             const columns = Math.max(40, out.columns ?? 120);
             const rows = Math.max(10, out.rows ?? 32);
             const frame = state
@@ -59,6 +103,7 @@ export async function watchTui(viewPath) {
         input.off("data", onKey);
         input.setRawMode?.(false);
         out.write("\u001b[?25h\u001b[?1049l");
+        view.close();
     }
 }
 //# sourceMappingURL=watch-tui.js.map

@@ -27,6 +27,9 @@ export interface TeamRunOptions {
     profiles: LiveProfile[];
     budget: LiveBudget;
     cwd: string;
+    /** 真实项目与运行标识；缺省保留独立场景使用的固定值。 */
+    projectId?: string;
+    runId?: string;
     /** 尝试副本的源目录；缺省用 cwd。 */
     sourceRoot?: string;
     /** 源码快照的排除根（数据目录、运行目录等）。 */
@@ -67,6 +70,9 @@ export interface TeamRunResult {
 }
 /** 无模型 CLI/持久化回归：形状与 runLiveTeam 相同，但不启动真实进程。 */
 export declare function runScriptedTeam(options: {
+    /** 真实项目与运行标识；缺省保留夹具使用的固定值。 */
+    projectId?: string;
+    runId?: string;
     decide: (pending: TeamRunPending) => Promise<TeamRunDecisions>;
     onPending?: (pending: TeamRunPending) => void;
     timeoutMs?: number;

@@ -17,8 +17,19 @@ export interface GraphTeamOptions {
     lead: SelectedAgent;
     member: SelectedAgent;
     decideFile: string;
+    /** 真实项目与运行标识；缺省时各节点沿用运行目录名。 */
+    projectId?: string;
+    runId?: string;
     onPending?: (pending: SoloPending[]) => void | Promise<void>;
     onNode?: (nodeId: string, status: string) => void | Promise<void>;
+    /**
+     * 登记某个节点的中止控制器。
+     *
+     * 用户按"停止"时，`attempt.stop` 需要找到**正在跑的那一个节点**并让它
+     * 收尾。节点是串行跑的，所以任一时刻最多一个控制器有效；传 null 表示
+     * 该节点已结束、不必再登记。
+     */
+    onAbort?: (nodeId: string, controller: AbortController | null) => void;
     timeoutMs?: number;
     portFactory?: Parameters<typeof runSoloAgent>[0]["portFactory"];
     seedFiles?: Array<{

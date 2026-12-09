@@ -1,21 +1,141 @@
 /**
- * 同屏会话视图状态与渲染（T13）。
+ * 同屏会话视图状态与渲染（T13；Task 6/8 前端侧）。
  *
  * 滚动、搜索、展开、焦点切换只改本地 ViewState；只有管理区决定会生成
  * 外部命令，且命令携带原 RequestRef。心跳不推进有效进展。
+ *
+ * 视图可以从后端快照建立（`viewFromSnapshot`）并按后端事件归并
+ * （`applyBackendEvent`）。窗格的来源、连接状态、路由与能力是可选字段：
+ * 后端生产者补齐之前，旧式窗格一律显示为"未知"，不伪造身份。
  */
 import { requestKey } from "../core/validate.js";
+import { isCompleteRequestRef, } from "../frontend/contracts.js";
+import { terminalBodyLines } from "../frontend/terminal-pane.js";
 import { computeLayout } from "./layout.js";
-export function createViewState(panes) {
+export function createViewState(panes, run = null) {
     return {
         panes,
         activePaneId: panes[0]?.id ?? "",
         focus: "transcript",
         revision: 1,
+        run,
+        unowned: [],
+    };
+}
+/** 从后端快照建立视图；窗格的本地滚动、搜索、展开状态从空开始。 */
+export function viewFromSnapshot(snapshot) {
+    return {
+        panes: snapshot.panes.map(paneFromSnapshot),
+        activePaneId: snapshot.panes[0]?.paneId ?? "",
+        focus: "transcript",
+        revision: snapshot.revision,
+        run: snapshot.run,
+        lastSeq: snapshot.lastSeq,
+        unowned: snapshot.requests
+            .filter((request) => request.paneId === null && request.status === "pending")
+            .map((request) => ({
+            ref: request.request,
+            title: request.text,
+            command: request.command,
+            scope: request.scope,
+        })),
+    };
+}
+function paneFromSnapshot(pane) {
+    return {
+        id: pane.paneId,
+        role: pane.role,
+        product: pane.product,
+        nodeId: pane.nodeId,
+        status: pane.status,
+        entries: pane.entries.map((entry) => ({ ...entry })),
+        lastProgressAt: pane.lastProgressAt,
+        pendingApprovals: pane.pendingApprovals.map((approval) => ({
+            ref: approval.ref,
+            title: approval.title,
+            ...(approval.command !== undefined ? { command: approval.command } : {}),
+            ...(approval.scope !== undefined ? { scope: approval.scope } : {}),
+        })),
+        // "当前允许发送"由后端给出并原样镜像；后端不允许发送时不能显示为开启。
+        inputEnabled: pane.inputEnabled && pane.capabilities.includes("send"),
+        canSend: pane.capabilities.includes("send"),
+        scrollOffset: 0,
+        search: "",
+        expanded: false,
+        runId: pane.runId,
+        attemptId: pane.attemptId,
+        sessionId: pane.sessionId,
+        agentId: pane.agentId,
+        source: pane.source,
+        attach: pane.attach,
+        capabilities: [...pane.capabilities],
+        screen: pane.screen ? { ...pane.screen, lines: [...pane.screen.lines] } : null,
+        manualTakeover: pane.manualTakeover,
+        operator: pane.operator,
     };
 }
 const findPane = (state, paneId) => state.panes.find((pane) => pane.id === paneId);
 const sameRef = (left, right) => requestKey(left) === requestKey(right);
+/** 未归属请求列表；没有登记过时按空列表读。 */
+const unownedOf = (state) => state.unowned ?? [];
+/** 视图里实际登记的未决请求数：窗格内的加上没有归属的。 */
+const totalPending = (state) => state.panes.reduce((sum, pane) => sum + pane.pendingApprovals.length, 0) +
+    unownedOf(state).length;
+/** 还没有运行头部时的占位头部；启动事件会补上标识、状态与图信息。 */
+const emptyRunHeader = () => ({
+    runId: "",
+    graphId: "",
+    revision: 0,
+    status: "",
+    workspace: "",
+    lead: null,
+    member: null,
+    unresolvedRequests: null,
+    mode: "live",
+});
+/** 未决请求的归属：某个窗格，或管理区里没有窗格的条目。 */
+const ownerOf = (state, ref) => {
+    for (const pane of state.panes) {
+        const approval = pane.pendingApprovals.find((entry) => sameRef(entry.ref, ref));
+        if (approval)
+            return { pane, approval };
+    }
+    const approval = unownedOf(state).find((entry) => sameRef(entry.ref, ref));
+    return approval ? { pane: null, approval } : null;
+};
+/** 从管理区移除一个请求并记账；返回是否确实移除。 */
+const removePending = (state, ref) => {
+    const owner = ownerOf(state, ref);
+    if (!owner)
+        return false;
+    if (owner.pane) {
+        owner.pane.pendingApprovals = owner.pane.pendingApprovals.filter((entry) => !sameRef(entry.ref, ref));
+        owner.pane.status = "running";
+    }
+    else {
+        state.unowned = unownedOf(state).filter((entry) => !sameRef(entry.ref, ref));
+    }
+    if (state.run && state.run.unresolvedRequests !== null) {
+        state.run.unresolvedRequests = Math.max(0, state.run.unresolvedRequests - 1);
+    }
+    return true;
+};
+const isScreenBuffer = (value) => {
+    if (typeof value !== "object" || value === null)
+        return false;
+    const screen = value;
+    return (typeof screen.columns === "number" &&
+        typeof screen.rows === "number" &&
+        Array.isArray(screen.lines) &&
+        screen.lines.every((line) => typeof line === "string"));
+};
+const PANE_STATUSES = new Set([
+    "running",
+    "waiting",
+    "awaiting_user",
+    "awaiting_permission",
+    "done",
+]);
 export function reduceView(state, event) {
     const next = structuredClone(state);
     next.revision += 1;
@@ -33,7 +153,75 @@ export function reduceView(state, event) {
         }
         return next;
     }
-    const pane = findPane(next, event.paneId);
+    if (event.type === "run.status") {
+        if (next.run) {
+            next.run.status = event.status;
+            if (event.unresolvedRequests !== undefined) {
+                next.run.unresolvedRequests = event.unresolvedRequests;
+            }
+            if (event.reason !== undefined)
+                next.run.reason = event.reason;
+        }
+        return next;
+    }
+    if (event.type === "run.started") {
+        // 新运行开始：别的运行的窗格与未归属请求不再属于当前视图；同一运行的
+        // 窗格保留（重放同一事件不能把已经收到的窗格抹掉）。
+        next.panes = next.panes.filter((pane) => pane.runId !== undefined && pane.runId === event.runId);
+        next.activePaneId = next.panes[0]?.id ?? "";
+        const kept = unownedOf(next).filter((approval) => approval.ref.runId === event.runId);
+        const registered = new Set(kept.map((approval) => requestKey(approval.ref)));
+        for (const pending of event.pendingRequests) {
+            const key = requestKey(pending.request);
+            if (registered.has(key) || ownerOf(next, pending.request))
+                continue;
+            registered.add(key);
+            kept.push({
+                ref: pending.request,
+                title: pending.text,
+                command: pending.command,
+            });
+        }
+        next.unowned = kept;
+        next.run = {
+            ...(next.run ?? emptyRunHeader()),
+            runId: event.runId,
+            status: event.status,
+            ...(event.graphId !== undefined ? { graphId: event.graphId } : {}),
+            ...(event.revision !== undefined ? { revision: event.revision } : {}),
+            ...(event.createdAt !== undefined ? { createdAt: event.createdAt } : {}),
+            ...(event.mode !== undefined ? { mode: event.mode } : {}),
+        };
+        // 启动事件不带权威未决数：按视图里实际登记的请求计，重放不会重复累加。
+        next.run.unresolvedRequests = totalPending(next);
+        return next;
+    }
+    // 不属于任何窗格的请求：只在管理区登记，不伪造窗格。
+    if (event.type === "permission.request" && !findPane(next, event.paneId)) {
+        if (!next.run || ownerOf(next, event.requestRef))
+            return next;
+        next.unowned = [
+            ...unownedOf(next),
+            {
+                ref: event.requestRef,
+                title: event.title,
+                ...(event.command !== undefined ? { command: event.command } : {}),
+                ...(event.scope !== undefined ? { scope: event.scope } : {}),
+            },
+        ];
+        if (next.run.unresolvedRequests !== null)
+            next.run.unresolvedRequests += 1;
+        return next;
+    }
+    if ((event.type === "permission.decided" ||
+        event.type === "request.expired" ||
+        event.type === "request.closed") &&
+        !findPane(next, event.paneId ?? "")) {
+        // 未归属请求离开管理区时不留条目：没有窗格可以承载记录。
+        removePending(next, event.requestRef);
+        return next;
+    }
+    const pane = findPane(next, event.paneId ?? "");
     if (!pane)
         return next;
     switch (event.type) {
@@ -44,7 +232,7 @@ export function reduceView(state, event) {
         case "progress": {
             const progress = event.progress !== false;
             pane.entries.push({
-                id: `${pane.id}:${pane.entries.length + 1}`,
+                id: event.entryId ?? `${pane.id}:${pane.entries.length + 1}`,
                 kind: event.type === "progress" ? "summary" : event.type,
                 text: event.text,
                 time: event.time,
@@ -57,6 +245,17 @@ export function reduceView(state, event) {
             }
             return next;
         }
+        case "denial":
+            // 宿主拒绝不推进进展，也不改变窗格状态。
+            pane.entries.push({
+                id: event.entryId ?? `${pane.id}:${pane.entries.length + 1}`,
+                kind: "denial",
+                text: event.text,
+                time: event.time,
+                source: event.source,
+                progress: false,
+            });
+            return next;
         case "heartbeat":
             // 心跳只证明连接仍在；不追加进展、不更新 lastProgressAt。
             return next;
@@ -79,7 +278,11 @@ export function reduceView(state, event) {
             });
             return next;
         }
-        case "permission.request":
+        case "permission.request": {
+            // 同一请求重复登记：管理区只出现一次，未决计数只加一次。
+            const exists = pane.pendingApprovals.some((approval) => sameRef(approval.ref, event.requestRef));
+            if (exists)
+                return next;
             pane.pendingApprovals.push({
                 ref: event.requestRef,
                 title: event.title,
@@ -87,18 +290,60 @@ export function reduceView(state, event) {
                 ...(event.scope !== undefined ? { scope: event.scope } : {}),
             });
             pane.status = "awaiting_permission";
+            if (next.run && next.run.unresolvedRequests !== null) {
+                next.run.unresolvedRequests += 1;
+            }
             return next;
+        }
         case "permission.decided":
-            pane.pendingApprovals = pane.pendingApprovals.filter((approval) => !sameRef(approval.ref, event.requestRef));
-            pane.status = "running";
+        case "request.expired":
+        case "request.closed": {
+            // 只有确实在管理区里的请求才会离开；否则不重复记账。
+            if (!removePending(next, event.requestRef))
+                return next;
             pane.entries.push({
                 id: `${pane.id}:${pane.entries.length + 1}`,
                 kind: "summary",
-                text: `决定：${event.decision}`,
+                text: event.type === "request.expired"
+                    ? `请求已过期：${event.reason}`
+                    : event.type === "request.closed"
+                        ? `请求已关闭：${event.reason}`
+                        : `决定：${event.decision}`,
                 time: event.time ?? new Date().toISOString(),
-                source: "management",
-                progress: true,
+                source: event.type === "permission.decided" ? "management" : "host",
+                progress: event.type === "permission.decided",
             });
+            return next;
+        }
+        case "pane.status":
+            if (PANE_STATUSES.has(event.status))
+                pane.status = event.status;
+            return next;
+        case "pane.attach":
+            pane.attach = event.attach;
+            if (event.operator !== undefined)
+                pane.operator = event.operator;
+            return next;
+        case "terminal.takeover":
+            pane.attach = "taken-over";
+            pane.operator = event.operator;
+            return next;
+        case "terminal.released":
+            // 租约释放后回到只读观察；只有断开连接才变成未连接。
+            pane.attach = "observing";
+            pane.operator = null;
+            return next;
+        case "terminal.detached":
+            pane.attach = "detached";
+            pane.operator = null;
+            return next;
+        case "pane.screen":
+            pane.screen = {
+                columns: event.screen.columns,
+                rows: event.screen.rows,
+                lines: [...event.screen.lines],
+                alternateScreen: event.screen.alternateScreen,
+            };
             return next;
         case "scroll":
             pane.scrollOffset = Math.max(0, pane.scrollOffset + event.delta);
@@ -116,13 +361,317 @@ export function reduceView(state, event) {
             return next;
     }
 }
+const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+const nonEmpty = (value) => typeof value === "string" && value.length > 0;
+const asText = (value, fallback = "") => typeof value === "string" ? value : fallback;
+/**
+ * 把后端事件归并进视图。无法识别、载荷不完整或不属于任何窗格的事件原样
+ * 返回（连本地修订号都不变）；绝不凭窗格文字合成请求或决定。调用方仍需
+ * 处理序号缺口。
+ */
+export function applyBackendEvent(state, event) {
+    const payload = event.payload;
+    const paneId = asText(payload.paneId);
+    switch (event.kind) {
+        case "run.status":
+            if (!state.run || typeof payload.status !== "string")
+                return state;
+            return reduceView(state, {
+                type: "run.status",
+                status: payload.status,
+                ...(typeof payload.unresolvedRequests === "number"
+                    ? { unresolvedRequests: payload.unresolvedRequests }
+                    : {}),
+                ...("reason" in payload ? { reason: payload.reason } : {}),
+            });
+        case "run.finished":
+            // 运行结束不改管理区：未决请求只由决定或过期事件移出。
+            if (!state.run || typeof payload.status !== "string")
+                return state;
+            return reduceView(state, { type: "run.status", status: payload.status });
+        case "run.started": {
+            const run = payload.run;
+            if (typeof run !== "object" || run === null)
+                return state;
+            const started = run;
+            if (!nonEmpty(started.runId) || typeof started.status !== "string")
+                return state;
+            const pendingRequests = Array.isArray(started.pendingRequests)
+                ? started.pendingRequests.filter((entry) => isRecord(entry) &&
+                    isCompleteRequestRef(entry.request) &&
+                    typeof entry.text === "string")
+                : [];
+            const mode = started.mode;
+            return reduceView(state, {
+                type: "run.started",
+                runId: started.runId,
+                status: started.status,
+                pendingRequests,
+                ...(typeof started.graphId === "string" ? { graphId: started.graphId } : {}),
+                ...(typeof started.revision === "number" ? { revision: started.revision } : {}),
+                ...(typeof started.createdAt === "string" ? { createdAt: started.createdAt } : {}),
+                ...(mode === "live" || mode === "synthetic" || mode === "team" ? { mode } : {}),
+            });
+        }
+        case "pane.joined": {
+            const pane = payload.pane;
+            if (typeof pane !== "object" || pane === null)
+                return state;
+            const candidate = pane;
+            if (typeof candidate.paneId !== "string" || !candidate.paneId)
+                return state;
+            if (findPane(state, candidate.paneId))
+                return state;
+            return reduceView(state, {
+                type: "session.joined",
+                pane: paneFromSnapshot(candidate),
+            });
+        }
+        default:
+            break;
+    }
+    // 以下事件归属于某个窗格，或者是不属于任何窗格的请求事件。
+    // 请求事件带后端要求的非空 paneId；它匹配不到窗格时按未归属处理，
+    // 命令仍带完整 RequestRef，由后端复核归属。
+    const hasPane = findPane(state, paneId) !== undefined;
+    const isRequestEvent = event.kind === "request.created" ||
+        event.kind === "request.decided" ||
+        event.kind === "request.expired" ||
+        event.kind === "request.closed";
+    if (!hasPane && !isRequestEvent)
+        return state;
+    switch (event.kind) {
+        case "pane.entry": {
+            const entry = payload.entry;
+            if (typeof entry !== "object" || entry === null)
+                return state;
+            const value = entry;
+            if (typeof value.text !== "string")
+                return state;
+            const kind = value.kind ?? "message";
+            const entryId = typeof value.id === "string" && value.id ? value.id : undefined;
+            if (kind === "heartbeat") {
+                return reduceView(state, { type: "heartbeat", paneId, time: event.time });
+            }
+            if (kind === "denial") {
+                // 拒绝条目只接受宿主已经定性、来源可归属的记录；不从前端文字反推。
+                if (typeof value.source !== "string" || !value.source)
+                    return state;
+                return reduceView(state, {
+                    type: "denial",
+                    paneId,
+                    text: value.text,
+                    time: value.time ?? event.time,
+                    source: value.source,
+                    ...(entryId ? { entryId } : {}),
+                });
+            }
+            if (!["message", "tool", "result", "summary"].includes(kind))
+                return state;
+            return reduceView(state, {
+                type: kind,
+                paneId,
+                text: value.text,
+                time: value.time ?? event.time,
+                source: value.source,
+                progress: value.progress,
+                ...(entryId ? { entryId } : {}),
+            });
+        }
+        case "pane.status": {
+            const status = payload.status;
+            if (typeof status !== "string" || !PANE_STATUSES.has(status))
+                return state;
+            return reduceView(state, {
+                type: "pane.status",
+                paneId,
+                status: status,
+                time: event.time,
+            });
+        }
+        case "pane.heartbeat":
+            return reduceView(state, { type: "heartbeat", paneId, time: event.time });
+        case "pane.attach": {
+            const attach = payload.attach;
+            if (attach !== "detached" && attach !== "observing" && attach !== "taken-over") {
+                return state;
+            }
+            return reduceView(state, {
+                type: "pane.attach",
+                paneId,
+                attach,
+                ...("operator" in payload ? { operator: payload.operator } : {}),
+            });
+        }
+        case "pane.screen":
+            if (!isScreenBuffer(payload.screen))
+                return state;
+            return reduceView(state, { type: "pane.screen", paneId, screen: payload.screen });
+        case "pane.input":
+            return reduceView(state, {
+                type: "memberInput",
+                paneId,
+                enabled: payload.enabled === true,
+            });
+        case "request.created": {
+            // 路由不完整的请求不能进管理区：没有完整 RequestRef 就无法回到原调用。
+            // 原调用引用在 payload.requestRef（与后端事件校验一致）；命令与快照里才叫 request。
+            if (!isCompleteRequestRef(payload.requestRef))
+                return state;
+            return reduceView(state, {
+                type: "permission.request",
+                paneId,
+                requestRef: payload.requestRef,
+                title: asText(payload.text, "成员请求执行一次操作"),
+                ...("command" in payload ? { command: payload.command } : {}),
+                ...("scope" in payload ? { scope: payload.scope } : {}),
+                time: event.time,
+            });
+        }
+        case "request.decided": {
+            if (!isCompleteRequestRef(payload.requestRef))
+                return state;
+            const decision = payload.decision;
+            if (decision !== "approve" && decision !== "deny" && decision !== "answer") {
+                return state;
+            }
+            return reduceView(state, {
+                type: "permission.decided",
+                paneId,
+                requestRef: payload.requestRef,
+                decision,
+                time: event.time,
+            });
+        }
+        case "request.expired": {
+            if (!isCompleteRequestRef(payload.requestRef))
+                return state;
+            return reduceView(state, {
+                type: "request.expired",
+                paneId,
+                requestRef: payload.requestRef,
+                reason: asText(payload.reason, "连接已断开"),
+                time: event.time,
+            });
+        }
+        case "request.closed": {
+            if (!isCompleteRequestRef(payload.requestRef))
+                return state;
+            return reduceView(state, {
+                type: "request.closed",
+                paneId: hasPane ? paneId : null,
+                requestRef: payload.requestRef,
+                reason: asText(payload.reason, "请求已关闭"),
+                time: event.time,
+            });
+        }
+        case "scope.denied":
+            if (typeof payload.operation !== "string" ||
+                typeof payload.target !== "string") {
+                return state;
+            }
+            return reduceView(state, {
+                type: "scope.denied",
+                paneId,
+                nativeId: asText(payload.nativeId, "unknown"),
+                operation: payload.operation,
+                target: payload.target,
+                reason: asText(payload.reason),
+                repeated: payload.repeated === true,
+                time: event.time,
+            });
+        case "terminal.takeover": {
+            // 没有操作者的租约不生效：接管必须能归属到人。
+            const operator = payload.operator;
+            if (typeof operator !== "string" || operator.length === 0)
+                return state;
+            return reduceView(state, {
+                type: "terminal.takeover",
+                paneId,
+                operator,
+                time: event.time,
+            });
+        }
+        case "terminal.released": {
+            const operator = payload.operator;
+            if (typeof operator !== "string" || operator.length === 0)
+                return state;
+            return reduceView(state, {
+                type: "terminal.released",
+                paneId,
+                operator,
+                time: event.time,
+            });
+        }
+        case "terminal.detached":
+            return reduceView(state, { type: "terminal.detached", paneId });
+        default:
+            return state;
+    }
+}
 const pad = (value, width) => value.length >= width ? value.slice(0, width) : value.padEnd(width, " ");
+const SOURCE_LABEL = {
+    structured: "结构化",
+    "result-only": "仅结果",
+    terminal: "终端",
+};
+const ATTACH_LABEL = {
+    detached: "未连接",
+    observing: "只读观察",
+    "taken-over": "已接管",
+};
+/** 窗格头部：来源、角色、状态与能力限制；旧式窗格不编造身份。 */
+export function paneHeader(pane) {
+    const source = pane.source ? SOURCE_LABEL[pane.source] : "未知来源";
+    const parts = [source, pane.role, pane.product, pane.status];
+    if (pane.source === "terminal" || pane.attach) {
+        parts.push(pane.attach ? ATTACH_LABEL[pane.attach] : "未知连接");
+    }
+    if (pane.manualTakeover)
+        parts.push("人工接管");
+    if (pane.source === "result-only")
+        parts.push("不可审批");
+    return parts.join(" · ");
+}
+/** 窗格身份行：runId、nodeId、attemptId、agentId；缺项显示"未知"。 */
+export function paneIdentity(pane) {
+    return [
+        `run ${pane.runId ?? "未知"}`,
+        `node ${pane.nodeId || "未知"}`,
+        `attempt ${pane.attemptId ?? "未知"}`,
+        `agent ${pane.agentId ?? "未知"}`,
+    ].join(" · ");
+}
+/** 视图头部：运行状态、工作区、Lead、成员模型与未决请求数。 */
+export function renderHeader(state, width) {
+    const run = state.run;
+    const pending = state.panes.reduce((sum, pane) => sum + pane.pendingApprovals.length, 0);
+    if (!run) {
+        return [pad(`B-O-S-S  panes=${state.panes.length}  pending=${pending}`, width)];
+    }
+    const first = [
+        `B-O-S-S  run ${run.runId}`,
+        run.status,
+        // 有后端头部时以它为准；后端没给才退回窗格里的待办数。
+        `未决请求 ${run.unresolvedRequests ?? pending}`,
+        `panes=${state.panes.length}`,
+    ].join("  ");
+    const lead = run.lead ? `${run.lead.product}${run.lead.model ? ` · ${run.lead.model}` : ""}` : "未选择";
+    const member = run.member
+        ? `${run.member.product}${run.member.model ? ` · ${run.member.model}` : ""}`
+        : "未选择";
+    const second = `工作区 ${run.workspace}  Lead ${lead}  成员 ${member}`;
+    return [pad(first, width), pad(second, width)];
+}
 export function renderView(state, size) {
     const width = Math.max(20, size.columns);
     const height = Math.max(6, size.rows);
     const lines = Array.from({ length: height }, () => " ".repeat(width));
-    const rects = computeLayout(state.panes.map((pane) => pane.id), size);
-    lines[0] = pad(`B-O-S-S  panes=${state.panes.length}  pending=${state.panes.reduce((sum, pane) => sum + pane.pendingApprovals.length, 0)}`, width);
+    const header = renderHeader(state, width);
+    const rects = computeLayout(state.panes.map((pane) => pane.id), size, header.length);
+    header.forEach((line, index) => {
+        lines[index] = line;
+    });
     // 按列叠加，不能把整行 pad 到总宽，否则后一个窗格会覆盖前一个。
     const put = (line, x, text, w) => line.slice(0, x) +
         text.slice(0, w).padEnd(w) +
@@ -132,20 +681,35 @@ export function renderView(state, size) {
         if (!rect)
             continue;
         const active = pane.id === state.activePaneId ? "▶" : " ";
-        const header = `${active}${pane.role} · ${pane.product} · ${pane.status}`;
-        lines[rect.y] = put(lines[rect.y], rect.x, header, rect.width);
-        const visible = pane.entries.slice(pane.scrollOffset, pane.scrollOffset + rect.height - 1);
-        for (const [row, entry] of visible.entries()) {
-            const y = rect.y + 1 + row;
+        const bodyRows = Math.max(0, rect.height - 2);
+        const showIdentity = rect.height >= 3 && rect.width >= 24;
+        const rows = [paneHeader(pane)];
+        if (showIdentity)
+            rows.push(paneIdentity(pane));
+        const footer = pane.pendingApprovals.length > 0
+            ? `管理区：${pane.pendingApprovals.length} 个待决定请求`
+            : "";
+        const room = bodyRows - (footer ? 1 : 0);
+        if (pane.source === "terminal") {
+            // 终端窗格显示宿主给出的屏幕缓冲，而不是结构化条目。
+            rows.push(...terminalBodyLines(pane, room));
+        }
+        else {
+            const visible = pane.entries.slice(pane.scrollOffset, pane.scrollOffset + room);
+            for (const entry of visible) {
+                const prefix = entry.kind === "tool" && !pane.expanded ? "[工具]" : `[${entry.kind}]`;
+                rows.push(`${prefix} ${entry.text}`);
+            }
+        }
+        if (footer)
+            rows.push(footer);
+        const visibleRows = rows.slice(0, rect.height);
+        visibleRows.forEach((text, row) => {
+            const y = rect.y + row;
             if (y >= rect.y + rect.height)
-                break;
-            const prefix = entry.kind === "tool" && !pane.expanded ? "[工具]" : `[${entry.kind}]`;
-            lines[y] = put(lines[y], rect.x, `${prefix} ${entry.text}`, rect.width);
-        }
-        if (pane.pendingApprovals.length > 0) {
-            const y = rect.y + rect.height - 1;
-            lines[y] = put(lines[y], rect.x, `管理区：${pane.pendingApprovals.length} 个待决定请求`, rect.width);
-        }
+                return;
+            lines[y] = put(lines[y], rect.x, `${row === 0 ? active : " "}${text}`, rect.width);
+        });
     }
     const footer = Math.max(0, height - 2);
     lines[footer] = pad("浏览：滚动/搜索/展开不改成员输入  管理区：批准/拒绝/停止/撤权", width);
@@ -210,5 +774,11 @@ export function handleUiAction(state, action) {
         default:
             return [];
     }
+}
+/** 未使用但保留给窗格条目的窄化工具。 */
+export function isPaneEntry(value) {
+    if (!isRecord(value))
+        return false;
+    return typeof value.text === "string" && typeof value.kind === "string";
 }
 //# sourceMappingURL=transcript.js.map
