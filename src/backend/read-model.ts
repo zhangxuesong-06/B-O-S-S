@@ -55,6 +55,8 @@ export interface SnapshotInput {
   state: ProjectState;
   /** 选中哪一次运行；省略时用最近创建的那一次。 */
   runId?: string;
+  /** 选中哪一张图；省略时用选中运行对应的图。 */
+  graphId?: string;
   /** 选中运行的视图；没有或读不出来时为 null。 */
   view: ViewState | null;
   /** 本项目的配置与能力证据；窗格能力按它算。 */
@@ -88,7 +90,7 @@ export function buildSnapshot(input: SnapshotInput): BackendSnapshot {
   const state = input.state;
   const selected = selectRun(state, input.runId);
 
-  const graph = graphOf(state, selected);
+  const graph = graphOf(state, selected, input.graphId);
   const panes = selected && input.view ? panesOf(state, selected, input.view, input.configs) : [];
   const nodes = selected ? nodesOf(graph, selected, panes) : [];
 
@@ -181,13 +183,26 @@ const agentRef = (agent: SelectedAgent | null | undefined): AgentRef | null => {
 };
 
 /** 选中运行的图；运行没有图时退回项目里的第一张图。 */
+/**
+ * 选中的图。
+ *
+ * **有选中运行时以它为准。** 快照里 `run.graphId` 必须等于 `graph.graphId`
+ * （校验器会核对），所以查询点名的图与选中运行不一致时不能听查询的——那会
+ * 产出一份自相矛盾的快照，整份被拒。
+ *
+ * 只有还没选中运行（或那次运行没有图）时，查询的 `graphId` 才起作用：
+ * 客户端可能"先看图、还没跑"。
+ */
 const graphOf = (
   state: ProjectState,
   run: ProjectRunState | null,
+  graphId?: string,
 ): TaskGraphSnapshot | null => {
   const graph = run
     ? state.graphs[run.graphId]
-    : Object.values(state.graphs)[0];
+    : graphId
+      ? state.graphs[graphId]
+      : Object.values(state.graphs)[0];
   return graph ? graphSnapshotOf(graph) : null;
 };
 

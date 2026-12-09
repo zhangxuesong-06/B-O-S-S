@@ -902,6 +902,19 @@ export interface CommandReceipt {
  * 后端给前端的一份完整状态，按选中的那一次运行组织。前端只凭它就能
  * 渲染任务图、窗格与管理区，不需要读数据库或持有进程句柄。
  */
+/**
+ * 取快照时的查询条件。
+ *
+ * 客户端在运行之间切换时用它：不给条件就取最近一次运行，给了 `runId` 就
+ * 只看那一次。`graphId` 用于还没开始运行时先看图。
+ */
+export interface SnapshotQuery {
+  /** 只看某一次运行；不填时取最近一次运行。 */
+  runId?: string;
+  /** 只看某一张任务图；不填时取当前运行对应的图，或最近一张。 */
+  graphId?: string;
+}
+
 export interface BackendSnapshot {
   contractVersion: number;
   projectId: string;
