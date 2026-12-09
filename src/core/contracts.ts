@@ -615,12 +615,17 @@ export interface RunSnapshot {
   mode: "live" | "synthetic" | "team";
   createdAt: string;
   /**
-   * 这次运行的工作区根。
+   * 这次运行实际改动文件的工作区根。
    *
-   * 与 `ProjectSnapshot.root` 不同：运行可能在副本或 worktree 里跑。界面
-   * 要显示"这次运行在哪里改文件"，只看项目根会说错。
+   * **没有证据时是 `null`，不是项目根。** 运行通常在 `<dataDir>/runs/<id>/`
+   * 下的副本里跑，那个路径没有被记进运行状态；用 `viewPath` 的目录顶替会给出
+   * 运行目录，用项目根顶替会给出用户原目录——两个都是错的，而界面会把它
+   * 当成"文件改在这里"显示给用户。
+   *
+   * 按快照的不变式"不得声称没有证据的事"，宁可缺席：界面的处理是"不知道
+   * 工作区"，而不是一个错的值。
    */
-  workspace: string;
+  workspace: string | null;
   /** 这次运行使用的成员与 Lead；未用到的为 null。 */
   member: RunAgentRef | null;
   lead: RunAgentRef | null;
@@ -1028,7 +1033,17 @@ export interface BackendCommandEnvelope {
   /** 客户端生成，用于去重；同一 ID 重放不产生第二次副作用。 */
   commandId: string;
   type: BackendCommandName;
-  projectId: string;
+  /**
+   * 命令所属的项目。
+   *
+   * **引导命令（`project.open` / `agent.refresh`）在项目尚未绑定时省略。**
+   * 其余命令必填；空字符串在任何情况下都非法——"没有项目"与"项目编号是空
+   * 串"是两件事，后者说明生产者漏了值。
+   *
+   * 这个字段可选不是为了宽松：客户端连上来时还不知道项目编号，而它要发的
+   * 第一条命令就是 `project.open`。把它写成必填，客户端只能伪造一个编号。
+   */
+  projectId?: string;
   /** 客户端看到快照时的 revision；省略表示不检查版本。 */
   expectedRevision?: number;
   /** 提交命令的客户端身份。 */

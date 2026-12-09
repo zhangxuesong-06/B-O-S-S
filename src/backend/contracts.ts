@@ -559,7 +559,11 @@ const assertRun = (value: unknown, path: string): RunSnapshot | null => {
     status: oneOf(record.status, `${path}.status`, "ERR_TYPE", RUN_STATUSES),
     mode: oneOf(record.mode, `${path}.mode`, "ERR_TYPE", RUN_MODES),
     createdAt: requiredTime(record.createdAt, `${path}.createdAt`),
-    workspace: stringField(record, "workspace", path),
+    // 工作区可以缺席（运行没记下工作副本路径），但给了就必须是非空字符串。
+    workspace:
+      record.workspace === null || record.workspace === undefined
+        ? null
+        : requiredString(record.workspace, `${path}.workspace`),
     member: assertRunAgentRef(record.member, `${path}.member`),
     lead: assertRunAgentRef(record.lead, `${path}.lead`),
     unresolvedRequests: requiredInteger(

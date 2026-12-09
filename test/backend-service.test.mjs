@@ -292,7 +292,7 @@ const snapshot = (overrides = {}) => {
       status: "running",
       mode: "team",
       createdAt: now(),
-      // 运行自己的工作区（可能在副本里）、实际使用的两个 Agent、待办计数。
+      // 运行实际改动文件的工作区；没记下来时为 null（不是项目根）。
       workspace: "D:\work\demo",
       member: { agentId: "cfg_member", product: "Member", model: "claude" },
       lead: { agentId: "cfg_lead", product: "Lead", model: "gpt-5" },
