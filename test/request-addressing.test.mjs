@@ -115,3 +115,51 @@ test("a_keyed_decision_is_not_handed_to_a_second_waiter", async () => {
     assert.equal(await takeSoloDecision(file, requestKey(alpha)), undefined);
   });
 });
+
+test("one_queued_decision_is_handed_out_once_not_to_every_waiter", async () => {
+  // 审阅发现的真实缺陷：两个成员同时轮询同一个决定文件，各自读到同一份
+  // 内容、各自取走同一条决定——用户批准了一次，两个成员都被放行。
+  // 读-改-写必须在锁内串行，队列里的一条决定只能被一个等待者消费。
+  await withDir(async (dir) => {
+    const file = path.join(dir, "decisions.json");
+    const { appendSoloDecision } = await import("../dist/app/solo-run.js");
+    const alpha = ref({ nodeId: "alpha", attemptId: "att_alpha_1", sessionId: "sess_alpha" });
+    const beta = ref({ nodeId: "beta", attemptId: "att_beta_1", sessionId: "sess_beta" });
+
+    // 旧 CLI 形式：一条队列决定，两条请求同时在等。
+    await appendSoloDecision(file, "approve");
+
+    const outcomes = await Promise.all([
+      waitForSoloDecision(file, 700, requestKey(alpha)).then(
+        (value) => `approve:${value}`,
+        () => "timeout",
+      ),
+      waitForSoloDecision(file, 700, requestKey(beta)).then(
+        (value) => `approve:${value}`,
+        () => "timeout",
+      ),
+    ]);
+
+    // 恰好一个拿到批准，另一个超时。两个都拿到就是同一条决定被发放两次。
+    assert.equal(outcomes.filter((item) => item.startsWith("approve")).length, 1, outcomes.join(", "));
+    assert.equal(outcomes.filter((item) => item === "timeout").length, 1, outcomes.join(", "));
+  });
+});
+
+test("concurrent_keyed_decisions_do_not_overwrite_each_other", async () => {
+  // 同一条运行里两条请求同时被决定：两个写入不能互相覆盖。
+  await withDir(async (dir) => {
+    const file = path.join(dir, "decisions.json");
+    const alpha = ref({ nodeId: "alpha", attemptId: "att_alpha_1", sessionId: "sess_alpha" });
+    const beta = ref({ nodeId: "beta", attemptId: "att_beta_1", sessionId: "sess_beta" });
+
+    await Promise.all([
+      recordSoloPermit(file, requestKey(alpha), "approve"),
+      recordSoloPermit(file, requestKey(beta), "deny"),
+    ]);
+
+    // 两条都在：读-改-写没有串行时，后写的会覆盖先写的。
+    assert.equal(await takeSoloDecision(file, requestKey(alpha)), "approve");
+    assert.equal(await takeSoloDecision(file, requestKey(beta)), "deny");
+  });
+});

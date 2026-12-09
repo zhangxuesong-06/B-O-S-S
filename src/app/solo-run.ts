@@ -633,6 +633,35 @@ const writeDecisionFile = async (
 };
 
 /**
+ * 决定文件的读-改-写互斥，按文件路径。
+ *
+ * 没有它，两个成员同时轮询同一个决定文件时会读到同一份内容、各自取走
+ * 同一条决定——用户批准了一次，两个成员都被放行。这不是理论问题：多成员
+ * 图运行里每个成员都在轮询。
+ *
+ * 只保证同一进程内串行；跨进程（CLI 写入、服务读取）靠的是"一条决定只被
+ * 一个等待者消费"这个文件层面的删除动作，仍可能撞上。真正的跨进程互斥
+ * 需要文件锁，等有第二个写者时再说——现在的写者是 CLI，它一次只写一条。
+ */
+const decisionLocks = new Map<string, Promise<unknown>>();
+
+const withDecisionLock = async <T>(
+  file: string,
+  body: () => Promise<T>,
+): Promise<T> => {
+  const previous = decisionLocks.get(file) ?? Promise.resolve();
+  // 排队：前一个做完（成功或失败）再做下一个。
+  const next = previous.catch(() => undefined).then(body);
+  decisionLocks.set(file, next.catch(() => undefined));
+  try {
+    return await next;
+  } finally {
+    // 队列空了就清掉，避免按运行数累积。
+    if (decisionLocks.get(file) === next) decisionLocks.delete(file);
+  }
+};
+
+/**
  * 记录一条按请求寻址的许可决定。
  *
  * 与 `appendSoloDecision` 的区别：那条决定认的是"下一次请求"，这条认的是
@@ -644,10 +673,12 @@ export async function recordSoloPermit(
   key: string,
   decision: "approve" | "deny",
 ): Promise<string> {
-  const current = await readDecisionFile(file);
-  await writeDecisionFile(file, {
-    ...current,
-    permits: { ...(current.permits ?? {}), [key]: decision },
+  await withDecisionLock(file, async () => {
+    const current = await readDecisionFile(file);
+    await writeDecisionFile(file, {
+      ...current,
+      permits: { ...(current.permits ?? {}), [key]: decision },
+    });
   });
   return file;
 }
@@ -658,10 +689,12 @@ export async function recordSoloAnswer(
   key: string,
   text: string,
 ): Promise<string> {
-  const current = await readDecisionFile(file);
-  await writeDecisionFile(file, {
-    ...current,
-    answers: { ...(current.answers ?? {}), [key]: text },
+  await withDecisionLock(file, async () => {
+    const current = await readDecisionFile(file);
+    await writeDecisionFile(file, {
+      ...current,
+      answers: { ...(current.answers ?? {}), [key]: text },
+    });
   });
   return file;
 }
@@ -680,36 +713,49 @@ export async function takeSoloDecision(
   file: string,
   key: string,
 ): Promise<"approve" | "deny" | string | undefined> {
-  const current = await readDecisionFile(file);
-  const permit = current.permits?.[key];
-  if (permit !== undefined) {
-    const permits = { ...current.permits };
-    delete permits[key];
-    await writeDecisionFile(file, { ...current, permits });
-    return permit;
-  }
-  const answer = current.answers?.[key];
-  if (answer !== undefined) {
-    const answers = { ...current.answers };
-    delete answers[key];
-    await writeDecisionFile(file, { ...current, answers });
-    return answer;
-  }
-  const queue = Array.isArray(current.permitQueue) ? [...current.permitQueue] : [];
-  const queued = queue.shift();
-  if (queued === "approve" || queued === "deny") {
-    await writeDecisionFile(file, { ...current, permitQueue: queue });
-    return queued;
-  }
-  return undefined;
+  // 整个读-改-写都在锁内：两个成员同时轮询时，若各自读到同一份内容再各自
+  // 删除，同一条决定会被发放两次——用户批准了一次，两个成员都放行。
+  return withDecisionLock(file, async () => {
+    const current = await readDecisionFile(file);
+    const permit = current.permits?.[key];
+    if (permit !== undefined) {
+      const permits = { ...current.permits };
+      delete permits[key];
+      await writeDecisionFile(file, { ...current, permits });
+      return permit;
+    }
+    const answer = current.answers?.[key];
+    if (answer !== undefined) {
+      const answers = { ...current.answers };
+      delete answers[key];
+      await writeDecisionFile(file, { ...current, answers });
+      return answer;
+    }
+    const queue = Array.isArray(current.permitQueue) ? [...current.permitQueue] : [];
+    const queued = queue.shift();
+    if (queued === "approve" || queued === "deny") {
+      await writeDecisionFile(file, { ...current, permitQueue: queue });
+      return queued;
+    }
+    return undefined;
+  });
 }
 
 /**
  * 等某一条请求的答案。
  *
  * `key` 为空时退化为队列形式（单成员运行的旧路径，T14 直接调用的也是它）。
- * 给出 `key` 时只认这条请求自己的答案，绝不从队列里取——队列里的决定可能
- * 是别的成员的。
+ *
+ * 给出 `key` 时优先只认这条请求自己的答案。**没有自己的答案时会回退到
+ * 队列**——因为 `run decide <runId> approve` 这个命令行形式没法指明是哪一条
+ * 请求，只能按到达顺序发放；不回退会让命令行批准在多成员运行时永远超时。
+ *
+ * 回退的代价必须说清：队列里的决定没有"给谁"的信息，所以当**多条**请求
+ * 同时在等、而用户只写了队列决定时，谁先轮到谁拿走，这与"用户批准了某一条"
+ * 的意图可能不一致。能指明请求的调用方（服务层、IPC）一律按键写入，不会
+ * 走到回退；回退只为兼容旧命令而存在。
+ *
+ * 同一条队列决定不会被发放两次：读-改-写在 `withDecisionLock` 里串行。
  */
 export async function waitForSoloDecision(
   file: string,
