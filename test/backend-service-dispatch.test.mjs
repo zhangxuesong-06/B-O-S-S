@@ -507,3 +507,36 @@ test("without_an_event_stream_the_client_is_told_to_poll_instead", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("the_snapshot_lastSeq_lines_up_with_the_event_stream", async () => {
+  // 客户端拿到快照后从 `lastSeq` 订阅，必须既不漏也不重。这两个数字来自
+  // 不同来源（快照从状态文件造、序号从事件流来），一旦脱节，客户端要么
+  // 重复渲染事件，要么永久缺一块。
+  const { createService } = await import("../dist/backend/service.js");
+  const { EventStream, runEvent } = await import("../dist/backend/event-stream.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-ls-"));
+  try {
+    const events = new EventStream();
+    const service = createService({ root: dir, dataDir: path.join(dir, "data"), events });
+    const projectId = (await service.snapshot()).projectId;
+
+    events.appendOne(runEvent("run.started", projectId, { runId: "run_1" }));
+    events.appendOne(runEvent("run.status", projectId, { runId: "run_1" }));
+
+    const snapshot = await service.snapshot();
+    assert.equal(snapshot.lastSeq, events.lastSeq);
+    assert.equal(snapshot.lastSeq, 2);
+
+    // 从快照的 lastSeq 订阅：只该收到之后产生的事件。
+    events.appendOne(runEvent("run.finished", projectId, { runId: "run_1", status: "completed" }));
+    const iterator = service.subscribe(snapshot.lastSeq, "run_1")[Symbol.asyncIterator]();
+    const next = await iterator.next();
+    assert.equal(next.value.seq, 3);
+    assert.equal(next.value.kind, "run.finished");
+    await iterator.return();
+
+    service.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
