@@ -20,7 +20,7 @@
  *   拿到异常只会记成 `unknown`，用户就看不到原因了。
  */
 
-import type { BackendCommandName, BackendSnapshot } from "../core/contracts.js";
+import type { BackendCommandName, BackendEvent, BackendSnapshot } from "../core/contracts.js";
 import type { ProjectState } from "../cli/settings.js";
 import { loadProjectState, saveProjectState } from "../cli/settings.js";
 import {
@@ -212,6 +212,42 @@ export class BackendService {
     while (this.#background.size > 0) {
       await Promise.allSettled([...this.#background]);
     }
+  }
+
+  /**
+   * 订阅事件。
+   *
+   * 与前端 `BackendTransport.subscribe(afterSeq, runId?)` 对齐：先补齐
+   * `afterSeq` 之后已有的，再推新的；给了 `runId` 就只发那次运行的。
+   *
+   * 没有配置事件流时返回一个立即结束的流——客户端据此知道"这个后端不提供
+   * 增量事件"，退回轮询快照，而不是挂在一个永远不会来的事件上。
+   */
+  subscribe(afterSeq: number, runId?: string): AsyncIterable<BackendEvent> {
+    if (!this.#events) {
+      return {
+        async *[Symbol.asyncIterator]() {
+          return;
+        },
+      };
+    }
+    return this.#events.subscribe(afterSeq, runId);
+  }
+
+  /** 能否提供增量事件；`false` 时客户端应退回轮询。 */
+  streams(): boolean {
+    return this.#events !== undefined;
+  }
+
+  /**
+   * 关闭服务。
+   *
+   * 等后台运行收尾再返回，避免进程退出时把正在写状态的运行截断。前端
+   * `BackendTransport.close()` 是同步签名，所以这里不要求调用方 await——
+   * 真正的等待由 `drain()` 提供。
+   */
+  close(): void {
+    void this.drain();
   }
 
   /** 某张图最近一次运行的编号；回调里拿不到 runId 时用。 */

@@ -254,3 +254,73 @@ test("a_pending_request_becomes_a_request_created_event_with_its_pane", () => {
   assert.equal(event.payload.requestRef.nativeId, "7");
   assert.doesNotThrow(() => assertBackendEvent(event));
 });
+
+test("subscribing_replays_from_afterSeq_then_pushes_new_events", () => {
+  // 前端 `BackendTransport.subscribe(afterSeq, runId?)` 的语义：先补齐调用方
+  // 已经错过的，再推新的。只做后者会让重连期间的事件丢失。
+  const s = stream();
+  s.appendOne(runEvent("run.started", "proj_1", { runId: "run_1" }));
+  s.appendOne(runEvent("run.status", "proj_1", { runId: "run_1", status: "running" }));
+
+  // 调用方只看到 seq 1，从它之后订阅：应当先拿到 seq 2。
+  const iterator = s.subscribe(1)[Symbol.asyncIterator]();
+  const replayed = iterator.next();
+  // 同时推一条新的：补齐之后应该接着收到它。
+  s.appendOne(runEvent("run.finished", "proj_1", { runId: "run_1", status: "completed" }));
+
+  return Promise.all([replayed, iterator.next()]).then(([first, second]) => {
+    assert.equal(first.value.seq, 2);
+    assert.equal(first.value.kind, "run.status");
+    assert.equal(second.value.seq, 3);
+    assert.equal(second.value.kind, "run.finished");
+    return iterator.return?.();
+  });
+});
+
+test("a_subscription_with_a_run_id_only_sees_that_run", () => {
+  // 客户端切到某次运行后，别的运行的事件不该进它的界面。
+  const s = stream();
+  s.appendOne(runEvent("run.started", "proj_1", { runId: "run_a" }));
+  s.appendOne(runEvent("run.started", "proj_1", { runId: "run_b" }));
+  s.appendOne(
+    paneEvent("pane.entry", routeOf({ ...ref(), runId: "run_a" }), "pane_a", { text: "hi" }),
+  );
+
+  const iterator = s.subscribe(0, "run_a")[Symbol.asyncIterator]();
+  return Promise.all([iterator.next(), iterator.next()]).then(([first, second]) => {
+    // 两条都属于 run_a：run_b 的 run.started 被过滤掉。
+    assert.equal(first.value.payload.runId, "run_a");
+    assert.equal(second.value.kind, "pane.entry");
+    assert.equal(second.value.channel.route.runId, "run_a");
+    return iterator.return?.();
+  });
+});
+
+test("an_overflowed_subscription_is_told_to_reload_the_snapshot", () => {
+  // 缺口补不上时必须明说。客户端拿着一个有洞的流继续读，会从此一直缺一块
+  // 却不知道——比"多读一次快照"糟得多。
+  const s = stream({ capacity: 2 });
+  for (let index = 0; index < 5; index += 1) {
+    s.appendOne(runEvent("run.status", "proj_1", { runId: "run_1", index }));
+  }
+  const iterator = s.subscribe(0, "run_1")[Symbol.asyncIterator]();
+  return iterator.next().then((first) => {
+    assert.equal(first.value.kind, "snapshot.invalidated");
+    assert.match(first.value.payload.reason, /overflow/i);
+    // 合成的事件也要能过校验——否则客户端会在最需要它的时候丢掉它。
+    assert.doesNotThrow(() => assertBackendEvent(first.value));
+    return iterator.return?.();
+  });
+});
+
+test("a_subscription_that_can_catch_up_is_not_told_to_reload", () => {
+  // 反向：起点还在保留范围内时不能谎报缺口，否则客户端会做无谓的重载。
+  const s = stream({ capacity: 10 });
+  s.appendOne(runEvent("run.started", "proj_1", { runId: "run_1" }));
+  s.appendOne(runEvent("run.status", "proj_1", { runId: "run_1" }));
+  const iterator = s.subscribe(0, "run_1")[Symbol.asyncIterator]();
+  return iterator.next().then((first) => {
+    assert.equal(first.value.kind, "run.started");
+    return iterator.return?.();
+  });
+});

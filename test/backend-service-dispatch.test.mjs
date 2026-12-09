@@ -460,3 +460,50 @@ test("attempt_stop_aborts_only_the_named_node", async () => {
   assert.notEqual(missing.status, "completed", "must not claim it stopped something");
   assert.ok(missing.detail);
 });
+
+test("the_service_provides_what_a_transport_needs", async () => {
+  // 前端 `BackendTransport` 要 snapshot / subscribe / execute / streams / close。
+  // 服务这边对应 snapshot / subscribe / submit / streams / close。这层适配
+  // 由前端写，但每个成员必须真实存在且行为对得上。
+  const { createService } = await import("../dist/backend/service.js");
+  const { EventStream, runEvent } = await import("../dist/backend/event-stream.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-tr-"));
+  try {
+    const events = new EventStream();
+    const service = createService({ root: dir, dataDir: path.join(dir, "data"), events });
+
+    for (const member of ["snapshot", "subscribe", "submit", "streams", "close"]) {
+      assert.equal(typeof service[member], "function", `${member} must exist`);
+    }
+    assert.equal(service.streams(), true);
+
+    const projectId = (await service.snapshot()).projectId;
+    events.appendOne(runEvent("run.started", projectId, { runId: "run_1" }));
+    const iterator = service.subscribe(0, "run_1")[Symbol.asyncIterator]();
+    const first = await iterator.next();
+    assert.equal(first.value.kind, "run.started");
+    await iterator.return();
+
+    service.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("without_an_event_stream_the_client_is_told_to_poll_instead", async () => {
+  // `streams()` 为 false 时前端退回轮询快照。若这里谎报 true，客户端会挂在
+  // 一个永远不会来的事件上——界面永久停在"加载中"。
+  const { createService } = await import("../dist/backend/service.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-tr2-"));
+  try {
+    const service = createService({ root: dir, dataDir: path.join(dir, "data") });
+    assert.equal(service.streams(), false);
+    // 订阅立即结束，不挂住调用方。
+    const seen = [];
+    for await (const event of service.subscribe(0)) seen.push(event);
+    assert.deepEqual(seen, []);
+    service.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

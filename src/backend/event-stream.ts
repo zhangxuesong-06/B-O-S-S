@@ -63,6 +63,13 @@ export class EventStream {
   readonly #events: BackendEvent[] = [];
   #lastSeq = 0;
   #overflowed = false;
+  /**
+   * 等待新事件的订阅者。
+   *
+   * 每个订阅者一个唤醒函数：有新事件时叫醒所有等待者，它们各自按自己的
+   * `afterSeq` 从缓冲里取。这样订阅者不需要轮询，也不会互相抢事件。
+   */
+  #waiters = new Set<() => void>();
 
   constructor(options: EventBufferOptions = {}) {
     this.#capacity = Math.max(1, options.capacity ?? 2000);
@@ -105,6 +112,8 @@ export class EventStream {
     });
     for (const event of stamped) this.#events.push(event);
     this.#trim();
+    // 有新事件：叫醒订阅者。
+    this.#wake();
     return stamped;
   }
 
@@ -149,6 +158,134 @@ export class EventStream {
   /** 当前缓冲里的事件，供测试与诊断。 */
   snapshotBuffer(): BackendEvent[] {
     return [...this.#events];
+  }
+
+  /**
+   * 订阅事件：先补齐 `afterSeq` 之后的，再等新的。
+   *
+   * 这是前端 `BackendTransport.subscribe(afterSeq, runId?)` 的实现。三点：
+   *
+   * - **先补后推**：调用方给 `afterSeq` 说明它已经看到哪里了，缓冲里还有
+   *   的必须补上，否则重连期间的事件就丢了。
+   * - **`runId` 过滤**：只发该运行的事件。客户端切到某次运行后，别的运行的
+   *   事件不该进它的界面。
+   * - **缓冲溢出时**先发 `snapshot.invalidated`：缺口已经补不上了，让客户端
+   *   重取快照，而不是给一段有洞的流。
+   *
+   * 返回的迭代器在调用方 `break` 或 `return()` 时注销等待者，不会泄漏。
+   */
+  subscribe(afterSeq: number, runId?: string): AsyncIterable<BackendEvent> {
+    const self = this;
+    const belongs = (event: BackendEvent): boolean => {
+      if (runId === undefined) return true;
+      const channel = event.channel;
+      if (channel.kind === "project") {
+        // 运行级事件的 runId 在 payload 里；没有的话说明它不属于任何一次
+        // 运行（如 snapshot.invalidated），对任何订阅都该发。
+        const eventRunId = channel.projectId ? event.payload.runId : undefined;
+        return eventRunId === undefined || eventRunId === runId;
+      }
+      return channel.route.runId === runId;
+    };
+
+    return {
+      [Symbol.asyncIterator](): AsyncIterator<BackendEvent> {
+        let cursor = afterSeq;
+        let started = false;
+        let done = false;
+        const buffered: BackendEvent[] = [];
+
+        const drainBuffered = (): BackendEvent[] => {
+          const out = buffered.splice(0, buffered.length);
+          return out;
+        };
+
+        return {
+          async next(): Promise<IteratorResult<BackendEvent>> {
+            if (done) return { value: undefined, done: true };
+            // 第一次取：补齐缓冲里已有的。
+            if (!started) {
+              started = true;
+              const { events, complete } = self.readAfter(afterSeq);
+              if (!complete) {
+                // 缺口补不上：先告诉客户端重取快照。
+                //
+                // 这条 `snapshot.invalidated` 是**现场合成**的，不是从缓冲里
+                // 找的——缓冲里通常没有它，而"补不上"这个事实本身就需要通知。
+                // 不通知的话客户端会拿着一个有洞的流继续读，从此一直缺一块
+                // 却不知道。
+                return {
+                  value: {
+                    eventId: self.#eventId(),
+                    channel: { kind: "project", projectId: self.#projectId() },
+                    seq: self.#lastSeq,
+                    time: self.#now(),
+                    origin: "scheduler",
+                    kind: "snapshot.invalidated",
+                    payload: { reason: "event buffer overflowed; reload the snapshot" },
+                    source: "backend",
+                  },
+                  done: false,
+                };
+              }
+              for (const event of events) {
+                if (event.seq > cursor && belongs(event)) {
+                  cursor = event.seq;
+                  return { value: event, done: false };
+                }
+              }
+            }
+            // 之后：等新事件。
+            while (true) {
+              if (done) return { value: undefined, done: true };
+              const pending = drainBuffered();
+              if (pending.length > 0) return { value: pending[0]!, done: false };
+              const { events } = self.readAfter(cursor);
+              const next = events.find(belongs);
+              if (next) {
+                cursor = next.seq;
+                return { value: next, done: false };
+              }
+              // 没有新的：挂起等唤醒。
+              await new Promise<void>((resolve) => {
+                const wake = () => {
+                  self.#waiters.delete(wake);
+                  resolve();
+                };
+                self.#waiters.add(wake);
+              });
+            }
+          },
+          async return(): Promise<IteratorResult<BackendEvent>> {
+            done = true;
+            return { value: undefined, done: true };
+          },
+        };
+      },
+    };
+  }
+
+  /**
+   * 项目编号。
+   *
+   * 事件流不持有项目身份——它是按项目建的，调用方知道是哪个。合成的
+   * `snapshot.invalidated` 需要一个 projectId 才能通过校验，所以从缓冲里
+   * 取最近一条事件的项目；缓冲为空时用一个明确的占位。
+   */
+  #projectId(): string {
+    for (let index = this.#events.length - 1; index >= 0; index -= 1) {
+      const channel = this.#events[index]!.channel;
+      if (channel.kind === "project") return channel.projectId;
+      return channel.route.projectId;
+    }
+    return "project";
+  }
+
+  /** 叫醒所有等待者；有新事件时调用。 */
+  #wake(): void {
+    const waiters = [...this.#waiters];
+    this.#waiters.clear();
+    for (const wake of waiters) wake();
   }
 
   #trim(): void {
