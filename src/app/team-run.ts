@@ -132,6 +132,9 @@ export interface TeamRunOptions {
   profiles: LiveProfile[];
   budget: LiveBudget;
   cwd: string;
+  /** 真实项目与运行标识；缺省保留独立场景使用的固定值。 */
+  projectId?: string;
+  runId?: string;
   /** 尝试副本的源目录；缺省用 cwd。 */
   sourceRoot?: string;
   /** 源码快照的排除根（数据目录、运行目录等）。 */
@@ -174,13 +177,20 @@ export interface TeamRunResult {
 
 /** 无模型 CLI/持久化回归：形状与 runLiveTeam 相同，但不启动真实进程。 */
 export async function runScriptedTeam(options: {
+  /** 真实项目与运行标识；缺省保留夹具使用的固定值。 */
+  projectId?: string;
+  runId?: string;
   decide: (pending: TeamRunPending) => Promise<TeamRunDecisions>;
   onPending?: (pending: TeamRunPending) => void;
   timeoutMs?: number;
 }): Promise<TeamRunResult> {
+  // 请求引用会随运行一起持久化，并可能进入前端快照；必须指向真实的
+  // 项目与运行，否则按完整 RequestRef 复核的后端会拒绝它。
+  const projectId = options.projectId ?? "proj_scripted_team";
+  const runId = options.runId ?? "run_scripted_team";
   const askRef: RequestRef = {
-    projectId: "proj_scripted_team",
-    runId: "run_scripted_team",
+    projectId,
+    runId,
     revision: 1,
     nodeId: "spec",
     attemptId: "att_scripted_A",
@@ -190,8 +200,8 @@ export async function runScriptedTeam(options: {
     nativeId: "ask-3",
   };
   const permitRef: RequestRef = {
-    projectId: "proj_scripted_team",
-    runId: "run_scripted_team",
+    projectId,
+    runId,
     revision: 1,
     nodeId: "cases",
     attemptId: "att_scripted_B",
@@ -501,9 +511,12 @@ export async function runLiveTeam(
     // 不覆盖用户已有的项目配置；已有配置应自行包含 shell ask 策略。
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
+  // 请求引用与 Assignment 都要带上调用方的真实标识；缺省值只服务独立场景。
+  const projectId = options.projectId ?? "proj_real_team";
+  const runId = options.runId ?? "run_real_team";
   const routeFor = (nodeId: string, sessionId: string) => ({
-    projectId: "proj_real_team",
-    runId: "run_real_team",
+    projectId,
+    runId,
     revision: 1,
     nodeId,
     attemptId: `att_${nodeId}`,
@@ -514,7 +527,7 @@ export async function runLiveTeam(
     role: string,
     writeScopes: string[],
   ) => ({
-    runId: "run_real_team",
+    runId,
     revision: 1,
     nodeId,
     attemptId: `att_${nodeId}`,
