@@ -131,6 +131,13 @@ export interface RunTaskOptions {
    * `onPending` 与运行自身的 status。后端据此发出 `node.status` 事件。
    */
   onNode?: (nodeId: string, status: string) => void | Promise<void>;
+  /**
+   * 登记某个节点的中止控制器。
+   *
+   * `attempt.stop` 通过它让正在跑的那个节点收尾；`null` 表示该节点已结束。
+   * 节点串行执行，所以任一时刻最多一个有效控制器。
+   */
+  onAbort?: (nodeId: string, controller: AbortController | null) => void;
   baseFrom?: string;
   seed?: {
     seedFiles: Array<{ relativePath: string; sourcePath: string }>;
@@ -605,6 +612,7 @@ async function runGraphTask(
       // 轮询快照才知道某个节点动了。
       await options.onNode?.(nodeId, status);
     },
+    ...(options.onAbort ? { onAbort: options.onAbort } : {}),
   });
 
   run.status =

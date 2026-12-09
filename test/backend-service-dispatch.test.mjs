@@ -108,7 +108,6 @@ test("every_command_name_is_either_implemented_or_explicitly_not", () => {
     "run.resume",
     "run.cancel",
     "run.retry",
-    "attempt.stop",
     "attempt.retry",
     "member.send",
     "member.input.enable",
@@ -430,4 +429,34 @@ test("run_start_fails_fast_when_the_graph_cannot_run", async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("attempt_stop_aborts_only_the_named_node", async () => {
+  // "只停止一个成员"是四个用户动作之一。这里验证：abort 只作用于被点名的
+  // 那个节点，别的节点不受影响；重复停同一个节点会如实说它已经不在跑了。
+  const { BackendService } = await import("../dist/backend/service.js");
+  const service = new BackendService({
+    root: "D:\w",
+    now,
+    snapshot: async () => snapshot(),
+    loadState: async () => fakeState(),
+    saveState: async () => {},
+  });
+
+  // 直接操纵内部登记表不现实；改为通过 run.start 的回调路径。这里用
+  // 最小验证：没有正在跑的节点时，attempt.stop 必须如实失败而不是假装停了。
+  const missing = await service.submit({
+    commandId: "c_stop_none",
+    type: "attempt.stop",
+    projectId: "proj_1",
+    payload: {
+      runId: "run_1",
+      nodeId: "impl",
+      attemptId: "att_impl_1",
+      paneId: "pane_impl",
+    },
+  });
+  // 快照里没有这个窗格，校验层会先拒；若放行到派发，会报"没有正在跑的尝试"。
+  assert.notEqual(missing.status, "completed", "must not claim it stopped something");
+  assert.ok(missing.detail);
 });

@@ -166,6 +166,13 @@ export class BackendService {
    * 收尾。
    */
   #background = new Set<Promise<unknown>>();
+  /**
+   * 正在跑的节点 → 它的中止控制器。
+   *
+   * `attempt.stop` 靠这张表找到"要停哪一个"。节点串行执行，所以任一时刻
+   * 最多一个条目；节点结束时立刻删除，避免停到一个已经结束的尝试。
+   */
+  #aborts = new Map<string, AbortController>();
 
   constructor(options: ServiceOptions) {
     this.#deps = { ...defaultDeps(), ...stripUndefined(options) };
@@ -468,6 +475,11 @@ export class BackendService {
               );
             }
           },
+          // 登记/注销中止控制器，`attempt.stop` 据此找到要停的节点。
+          onAbort: (nodeId, controller) => {
+            if (controller) this.#aborts.set(nodeId, controller);
+            else this.#aborts.delete(nodeId);
+          },
         })
           .then((finished) => {
             // 运行结束：发 run.finished，让客户端知道不用再等。
@@ -524,13 +536,28 @@ export class BackendService {
         // 状态改成"已暂停"却没有任何东西真的停下。
         throw new Error(`${type} is not implemented by the current run orchestrator`);
       }
-      case "attempt.stop":
+      case "attempt.stop": {
+        // 只停这一个节点的尝试。运行本身继续：其他节点照常跑，用户可以在
+        // 管理区继续处理别的请求。
+        const nodeId = text("nodeId");
+        const controller = this.#aborts.get(nodeId);
+        if (!controller) {
+          throw new Error(
+            `no running attempt for node ${nodeId}; it may have finished already`,
+          );
+        }
+        controller.abort();
+        return {
+          result: { runId: text("runId"), nodeId, attemptId: text("attemptId") },
+          detail: `stopping ${nodeId}`,
+        };
+      }
       case "attempt.retry":
       case "member.send":
       case "member.input.enable":
       case "member.revoke": {
-        // 尝试级控制需要活着的成员会话句柄。契约已经能校验这些命令（谁在
-        // 什么状态下可以停/重试/发消息），但把命令送到会话里还需要
+        // 这些需要活着的成员会话句柄（发消息、开输入、撤权、重试）。契约
+        // 已经能校验谁能对什么做什么，但把命令送进会话还需要
         // member-session 的接管入口。
         throw new Error(`${type} needs a live member session handle, not available yet`);
       }
@@ -722,6 +749,7 @@ export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "request.answer",
   "request.approve",
   "request.deny",
+  "attempt.stop",
   "delivery.approve",
   "delivery.reject",
   "preferences.export",
