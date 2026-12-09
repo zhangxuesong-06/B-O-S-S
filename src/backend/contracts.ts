@@ -502,6 +502,11 @@ const assertRun = (value: unknown, path: string): RunSnapshot | null => {
       record.verification === null || record.verification === undefined
         ? null
         : assertVerification(record.verification, `${path}.verification`),
+    // 失败原因：可以没有（正常运行时为 null），但给了就必须是非空字符串。
+    reason:
+      record.reason === null || record.reason === undefined
+        ? null
+        : requiredString(record.reason, `${path}.reason`),
   };
   // 修订号不会小于它所依据的图修订号。
   if (run.revision < run.graphRevision) {

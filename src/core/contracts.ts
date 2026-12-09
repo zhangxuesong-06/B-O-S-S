@@ -572,6 +572,11 @@ export interface RunSnapshot {
   createdAt: string;
   /** 宿主组合后的验收结果；尚未执行时为 null。 */
   verification: VerificationSnapshot | null;
+  /**
+   * 运行失败或阻塞的原因，原样显示给用户；正常运行时为 null。
+   * 没有这个字段时，界面只能显示"失败"而说不出为什么。
+   */
+  reason: string | null;
 }
 
 /** 宿主验收（T24）：命令、退出码与输出，供界面如实显示。 */

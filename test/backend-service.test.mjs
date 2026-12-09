@@ -1897,3 +1897,19 @@ test("a_completed_receipt_can_carry_result_data", () => {
   const snap = assertBackendSnapshot(snapshot({ receipts: ledger.list() }));
   assert.deepEqual(snap.receipts[0].result, { candidates: 2 });
 });
+test("a_run_reports_why_it_failed", () => {
+  // 只有 status: "failed" 说不出原因；reason 是用户唯一能看到失败理由的地方。
+  const failed = snapshot({
+    run: { ...snapshot().run, status: "failed", reason: "tests failed: exit 1" },
+  });
+  assert.equal(assertBackendSnapshot(failed).run.reason, "tests failed: exit 1");
+
+  // 正常运行没有原因：null，不是空字符串。
+  assert.equal(assertBackendSnapshot(snapshot()).run.reason ?? null, null);
+
+  // 给了原因就不能是空字符串——空字符串会被界面显示成一个空白的原因。
+  assert.deepEqual(
+    rejection(() => assertBackendSnapshot({ ...failed, run: { ...failed.run, reason: "" } })),
+    { code: "ERR_REQUIRED_FIELD", path: "run.reason" },
+  );
+});
