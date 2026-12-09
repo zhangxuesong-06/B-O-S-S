@@ -986,6 +986,178 @@ test("input_without_a_lease_is_rejected_while_resize_is_not", () => {
   );
 });
 
+test("terminal_input_identity_comes_from_the_envelope_not_the_payload", () => {
+  // 安全回归：operator 是客户端自报的字段。若后端只信它，任何客户端都能
+  // 自称租约持有者并向别人的终端写入。
+  const leases = [lease({ owner: "client_alice" })];
+  const base = { snapshot: snapshot(), leases };
+
+  // 自报持有者，但信封里的客户端是别人：拒绝。
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendCommand(
+        terminalCommand("terminal.input", { operator: "client_alice", data: "rm -rf /\r" }, {
+          client: "client_bob",
+        }),
+        base,
+      ),
+    ),
+    { code: "ERR_TAKEOVER_NOT_OWNER", path: "payload.operator" },
+  );
+
+  // 完全不声明客户端身份：拒绝，不能默认成租约持有者。
+  const anonymous = command({
+    type: "terminal.input",
+    payload: { runId: "run_1", paneId: "pane_docs", operator: "client_alice", data: "ls\r" },
+  });
+  delete anonymous.client;
+  assert.deepEqual(rejection(() => assertBackendCommand(anonymous, base)), {
+    code: "ERR_REQUIRED_FIELD",
+    path: "client",
+  });
+
+  // 身份一致才放行。
+  assert.equal(
+    assertBackendCommand(
+      terminalCommand("terminal.input", { operator: "client_alice", data: "ls\r" }, {
+        client: "client_alice",
+      }),
+      base,
+    ).type,
+    "terminal.input",
+  );
+
+  // 释放接管同样按信封身份核对。
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendCommand(
+        terminalCommand("terminal.release", { operator: "client_alice" }, { client: "client_bob" }),
+        base,
+      ),
+    ),
+    { code: "ERR_TAKEOVER_NOT_OWNER", path: "payload.operator" },
+  );
+});
+
+test("a_detached_terminal_pane_is_a_state_the_snapshot_can_express", () => {
+  // terminal.detach 之后窗格是 detached：快照必须能表达这个状态，
+  // 否则用户一点“分离”，下一次取快照就会被前端拒收。
+  const detached = snapshot({
+    panes: snapshot().panes.map((pane) =>
+      pane.paneId === "pane_docs"
+        ? { ...pane, attach: "detached", operator: null, screen: null }
+        : pane,
+    ),
+    terminals: [],
+    sessions: snapshot().sessions.filter((session) => session.sessionId !== "sess_docs"),
+  });
+  assert.equal(assertBackendSnapshot(detached).panes.length, 3);
+
+  // 已分离却仍挂着终端会话：自相矛盾，拒绝。
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendSnapshot(
+        snapshot({
+          panes: snapshot().panes.map((pane) =>
+            pane.paneId === "pane_docs" ? { ...pane, attach: "detached", operator: null } : pane,
+          ),
+        }),
+      ),
+    ),
+    { code: "ERR_PANE_OWNERSHIP", path: "panes[2].attach" },
+  );
+
+  // 非终端窗格仍然不能声称观察或接管。
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendSnapshot(
+        snapshot({
+          panes: snapshot().panes.map((pane) =>
+            pane.paneId === "pane_impl" ? { ...pane, attach: "observing" } : pane,
+          ),
+        }),
+      ),
+    ),
+    { code: "ERR_PANE_OWNERSHIP", path: "panes[1].attach" },
+  );
+});
+
+test("delivery_pending_counts_ready_items_not_conflicts", () => {
+  // 带冲突的真实预览是正常状态；pending 数的是还能写回几个。
+  const withConflict = snapshot({
+    delivery: {
+      status: "pending",
+      pending: 1,
+      deletions: 0,
+      items: [
+        { path: "src/a.ts", mode: "replace", status: "ready" },
+        { path: "src/b.ts", mode: "replace", status: "conflict" },
+      ],
+    },
+  });
+  assert.equal(assertBackendSnapshot(withConflict).delivery.pending, 1);
+
+  // 把冲突也数进去就不再是 pending 的含义。
+  assert.deepEqual(
+    rejection(() => assertBackendSnapshot({ ...withConflict, delivery: { ...withConflict.delivery, pending: 2 } })),
+    { code: "ERR_RANGE", path: "delivery.pending" },
+  );
+});
+
+test("a_read_only_node_is_never_offered_send_or_terminal_takeover", () => {
+  // 只读是用户要求的权限档：证据再完整也不能突破它。
+  const current = snapshot();
+  const readOnlyAuth = current.authorisations.map((item) =>
+    item.nodeId === "impl" ? { ...item, readOnly: true } : item,
+  );
+  const implCaps = capabilitiesFor({
+    config: current.configs.find((config) => config.configId === "cfg_member"),
+    auth: { ...current.authorisations.find((item) => item.nodeId === "impl"), readOnly: true },
+    inputEnabled: false,
+    source: "structured",
+  });
+  assert.ok(!implCaps.includes("send"), "a read-only node must not be offered send");
+  assert.ok(implCaps.includes("answer"), "read-only does not remove answer");
+
+  // 只读终端节点不授予接管。
+  const tuiCaps = capabilitiesFor({
+    config: current.configs.find((config) => config.configId === "cfg_tui"),
+    auth: { ...current.authorisations.find((item) => item.nodeId === "docs"), readOnly: true },
+    inputEnabled: false,
+    source: "terminal",
+  });
+  assert.ok(!tuiCaps.includes("takeover"), "a read-only node must not be offered takeover");
+
+  // 快照里声明了 send 的只读窗格自相矛盾。
+  assert.ok(readOnlyAuth.length > 0);
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendSnapshot({
+        ...current,
+        authorisations: readOnlyAuth,
+        panes: current.panes.map((pane) =>
+          pane.paneId === "pane_impl"
+            ? { ...pane, capabilities: [...pane.capabilities, "send"] }
+            : pane,
+        ),
+      }),
+    ),
+    { code: "ERR_PANE_CAPABILITY", path: "panes[1].capabilities" },
+  );
+});
+
+test("approve_is_not_offered_when_the_node_has_no_approval_operations", () => {
+  const current = snapshot();
+  const auth = { ...current.authorisations.find((item) => item.nodeId === "impl"), approvalOperations: [] };
+  const caps = capabilitiesFor({
+    config: current.configs.find((config) => config.configId === "cfg_member"),
+    auth,
+    inputEnabled: false,
+    source: "structured",
+  });
+  assert.ok(!caps.includes("approve"), "nothing is under approval, so there is nothing to approve");
+});
+
 test("releasing_a_lease", () => {
   const release = (overrides) =>
     terminalCommand("terminal.release", { operator: "client_alice" }, overrides);
