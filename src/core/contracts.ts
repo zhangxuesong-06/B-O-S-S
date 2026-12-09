@@ -548,7 +548,16 @@ export interface RunListItem {
   status: RunStatus;
 }
 
-export type RunStatus = "starting" | "running" | "paused" | "completed" | "failed" | "blocked";
+export type RunStatus =
+  | "starting"
+  | "running"
+  /** 有请求在等用户决定；运行本身没有停下。 */
+  | "awaiting_user"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "blocked"
+  | "cancelled";
 
 /** 选中的那一次运行。 */
 export interface RunSnapshot {
@@ -558,7 +567,20 @@ export interface RunSnapshot {
   /** 运行当前的图修订号。 */
   revision: number;
   status: RunStatus;
+  /** live=真实会话；team=多成员；synthetic=未启动真实会话。 */
+  mode: "live" | "synthetic" | "team";
   createdAt: string;
+  /** 宿主组合后的验收结果；尚未执行时为 null。 */
+  verification: VerificationSnapshot | null;
+}
+
+/** 宿主验收（T24）：命令、退出码与输出，供界面如实显示。 */
+export interface VerificationSnapshot {
+  command: string | null;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  attempts: number;
 }
 
 /** 一次节点尝试在快照中的状态。 */
@@ -667,7 +689,11 @@ export type PaneStatus =
   | "waiting"
   | "awaiting_user"
   | "awaiting_permission"
-  | "done";
+  | "done"
+  /** 尝试失败：界面必须能与成功区分，不得折叠成 done。 */
+  | "failed"
+  /** 尝试被宿主或权限边界挡住：不是成员失败，但也没有完成。 */
+  | "blocked";
 
 /** 窗格里内嵌的一条待处理请求；与顶层 `requests` 是同一个请求。 */
 export interface PendingApproval {
@@ -797,6 +823,11 @@ export interface CommandReceipt {
   detail: string | null;
   /** 拒绝或失败时的稳定错误码。 */
   code: string | null;
+  /**
+   * 完成后的结果数据（例如 `agent.refresh` 的候选列表、`run.start` 的
+   * runId）。没有结果时为 null；客户端不得把它当成功标志，成功看 status。
+   */
+  result: Record<string, unknown> | null;
 }
 
 /**

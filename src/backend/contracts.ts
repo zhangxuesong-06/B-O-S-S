@@ -55,6 +55,7 @@ import {
   type TakeoverLease,
   type TaskGraphSnapshot,
   type TerminalSession,
+  type VerificationSnapshot,
 } from "../core/contracts.js";
 import {
   ContractError,
@@ -136,6 +137,15 @@ const nullableString = (value: unknown, path: string): string | null => {
   return value;
 };
 
+/** 允许空字符串的文本（命令输出可以什么都没有）；undefined 视为缺失。 */
+const optionalText = (value: unknown, path: string): string => {
+  if (value === undefined || value === null) {
+    fail("ERR_REQUIRED_FIELD", path, "is required");
+  }
+  if (typeof value !== "string") fail("ERR_TYPE", path, "must be a string");
+  return value;
+};
+
 const requiredArray = (value: unknown, path: string): unknown[] => {
   if (value === undefined || value === null) {
     fail("ERR_REQUIRED_FIELD", path, "is required");
@@ -173,6 +183,8 @@ const PANE_STATUSES = [
   "awaiting_user",
   "awaiting_permission",
   "done",
+  "failed",
+  "blocked",
 ] as const;
 const NODE_STATUSES = [
   "pending",
@@ -185,11 +197,14 @@ const NODE_STATUSES = [
 const RUN_STATUSES = [
   "starting",
   "running",
+  "awaiting_user",
   "paused",
   "completed",
   "failed",
   "blocked",
+  "cancelled",
 ] as const;
+const RUN_MODES = ["live", "synthetic", "team"] as const;
 const GRAPH_STATES = ["draft", "confirmed"] as const;
 const WORKSPACE_MODES = ["git", "files", "plain"] as const;
 const EDGE_KINDS = ["depends_on", "provides"] as const;
@@ -206,6 +221,12 @@ const ENTRY_KINDS = [
 const DELIVERY_STATUSES = ["pending", "applied", "denied", "conflict", "blocked"] as const;
 const RECEIPT_STATUSES = ["accepted", "completed", "rejected", "failed"] as const;
 const COMMAND_NAMES: ReadonlySet<string> = new Set(BACKEND_COMMAND_NAMES);
+
+/**
+ * 在项目尚未绑定时可以发送的命令：它们正是"打开项目"与"刷新候选"本身。
+ * 其余命令都必须携带 projectId，否则无从判断针对哪个项目。
+ */
+const BOOTSTRAP_COMMANDS: ReadonlySet<string> = new Set(["project.open", "agent.refresh"]);
 
 const CAPABILITY_STATES = ["unknown", "verified", "failed"] as const;
 
@@ -475,7 +496,12 @@ const assertRun = (value: unknown, path: string): RunSnapshot | null => {
     graphRevision: requiredInteger(record.graphRevision, `${path}.graphRevision`, 1),
     revision: requiredInteger(record.revision, `${path}.revision`, 1),
     status: oneOf(record.status, `${path}.status`, "ERR_TYPE", RUN_STATUSES),
+    mode: oneOf(record.mode, `${path}.mode`, "ERR_TYPE", RUN_MODES),
     createdAt: requiredTime(record.createdAt, `${path}.createdAt`),
+    verification:
+      record.verification === null || record.verification === undefined
+        ? null
+        : assertVerification(record.verification, `${path}.verification`),
   };
   // 修订号不会小于它所依据的图修订号。
   if (run.revision < run.graphRevision) {
@@ -694,6 +720,25 @@ const assertDelivery = (value: unknown, path: string): DeliverySnapshot | null =
   return delivery;
 };
 
+/** 宿主验收结果：命令、退出码与输出。没有执行过时整体为 null。 */
+const assertVerification = (value: unknown, path: string): VerificationSnapshot => {
+  const record = requiredRecord(value, path);
+  return {
+    command:
+      record.command === null
+        ? null
+        : requiredString(record.command, `${path}.command`),
+    exitCode:
+      record.exitCode === null
+        ? null
+        : requiredInteger(record.exitCode, `${path}.exitCode`, 0),
+    // 输出可以为空：命令没有产生 stdout/stderr 是正常情况。
+    stdout: optionalText(record.stdout, `${path}.stdout`),
+    stderr: optionalText(record.stderr, `${path}.stderr`),
+    attempts: requiredInteger(record.attempts, `${path}.attempts`, 0),
+  };
+};
+
 const assertAudit = (value: unknown, path: string): AuditSummary => {
   const record = requiredRecord(value, path);
   // stops 允许 null：后端没有记录停止次数时它就是 null，不得伪造为 0。
@@ -739,6 +784,10 @@ const assertReceipt = (value: unknown, path: string): CommandReceipt => {
     status: oneOf(record.status, `${path}.status`, "ERR_TYPE", RECEIPT_STATUSES),
     detail: nullableString(record.detail, `${path}.detail`),
     code: nullableString(record.code, `${path}.code`),
+    result:
+      record.result === null || record.result === undefined
+        ? null
+        : requiredRecord(record.result, `${path}.result`),
   };
   // 状态与时间必须自洽：已结束的回执才有完成时间，未结束的不能有。
   const settled =
@@ -1286,10 +1335,12 @@ interface CheckScope extends CommandContext {
  */
 export type CheckedCommand<K extends BackendCommandName = BackendCommandName> = Omit<
   BackendCommandEnvelope,
-  "type" | "payload"
+  "type" | "payload" | "projectId"
 > & {
   type: K;
   payload: BackendPayloads[K];
+  /** 引导命令在项目尚未绑定时省略；其余命令一定有值。 */
+  projectId?: string;
 };
 
 /** 每种命令的 payload 校验：收紧并核对该命令自己的字段（它们都在 payload 里）。 */
@@ -1362,11 +1413,12 @@ const checkRunTarget: SharedPayloadCheck<"run.pause" | "run.resume" | "run.cance
 const buildChecked = <K extends BackendCommandName>(
   type: K,
   commandId: string,
-  projectId: string,
+  projectId: string | undefined,
   payload: BackendPayloads[K],
   extras: { expectedRevision?: number; client?: string },
 ): CheckedCommand<K> => {
-  const command: CheckedCommand<K> = { commandId, type, projectId, payload };
+  const command: CheckedCommand<K> = { commandId, type, payload };
+  if (projectId !== undefined) command.projectId = projectId;
   if (extras.expectedRevision !== undefined) command.expectedRevision = extras.expectedRevision;
   if (extras.client !== undefined) command.client = extras.client;
   return command;
@@ -1464,16 +1516,20 @@ const checkRequestDecision: (
   }
 
   // 引用必须属于一个真实窗格，并且是它当前这次尝试上的请求。
-  const pane = pending.paneId === null
+  // 例外：Lead 转发或仅结果运行里的请求不属于任何窗格（paneId 为 null）。
+  // 这类请求仍然可以决定——没有窗格就没有窗格能力可查，归属与代次照样核对。
+  const unowned = pending.paneId === null;
+  const pane = unowned
     ? undefined
     : scope.snapshot.panes.find((item) => item.paneId === pending.paneId);
-  if (!pane) {
-    fail("ERR_PANE_OWNERSHIP", "payload.request", "request does not belong to a pane");
+  if (!unowned && !pane) {
+    fail("ERR_PANE_OWNERSHIP", "payload.request", "request names a pane that is not in this snapshot");
   }
   if (
-    ref.nodeId !== pane.nodeId ||
-    ref.attemptId !== pane.attemptId ||
-    ref.sessionId !== pane.sessionId
+    pane &&
+    (ref.nodeId !== pane.nodeId ||
+      ref.attemptId !== pane.attemptId ||
+      ref.sessionId !== pane.sessionId)
   ) {
     fail("ERR_REQUEST_SCOPE", "payload.request", "must repeat the owning pane identity");
   }
@@ -1487,8 +1543,10 @@ const checkRequestDecision: (
     );
   }
 
-  // 执行时重新核对能力：快照可能已过期。
-  requireCapability(pane, scope.type === "request.answer" ? "answer" : "approve", scope);
+  // 执行时重新核对能力：快照可能已过期。没有窗格的请求没有能力可查。
+  if (pane) {
+    requireCapability(pane, scope.type === "request.answer" ? "answer" : "approve", scope);
+  }
 
   if (scope.type === "request.answer") {
     return { runId, request: ref, text: requiredString(payload.text, "payload.text") };
@@ -1808,8 +1866,15 @@ export function assertBackendCommand(
   const record = requiredRecord(value, "$");
   const commandId = requiredString(record.commandId, "commandId");
   const type = commandNameField(record, "$");
-  const projectId = requiredString(record.projectId, "projectId");
   const payload = requiredRecord(record.payload, "payload");
+
+  // 引导命令在项目尚未绑定时发送，此时没有 projectId 可填：省略是唯一
+  // 正确表达，空字符串不是（它与"真实但为空的标识"无法区分）。
+  const unbound = BOOTSTRAP_COMMANDS.has(type);
+  const projectId =
+    unbound && (record.projectId === undefined || record.projectId === null)
+      ? undefined
+      : requiredString(record.projectId, "projectId");
 
   // 修订号：给出时必须是合法整数，且必须等于快照当前的 revision。
   let expectedRevision: number | undefined;
@@ -1817,8 +1882,8 @@ export function assertBackendCommand(
     expectedRevision = requiredInteger(record.expectedRevision, "expectedRevision", 0);
   }
 
-  // 命令必须针对当前打开的项目。
-  if (projectId !== context.snapshot.projectId) {
+  // 命令必须针对当前打开的项目；引导命令可以没有项目。
+  if (projectId !== undefined && projectId !== context.snapshot.projectId) {
     fail("ERR_PROJECT_MISMATCH", "projectId", "command targets another project");
   }
   if (expectedRevision !== undefined && expectedRevision !== context.snapshot.revision) {
@@ -1931,6 +1996,7 @@ export class CommandReceiptLedger {
       status: "accepted",
       detail: null,
       code: null,
+      result: null,
     };
     this.#receipts.set(commandId, receipt);
     this.#fingerprints.set(commandId, fingerprint);
@@ -1965,6 +2031,7 @@ export class CommandReceiptLedger {
       status: "rejected",
       detail,
       code,
+      result: null,
     };
   }
 
@@ -1989,6 +2056,7 @@ export class CommandReceiptLedger {
       status: "rejected",
       detail,
       code,
+      result: null,
     };
     this.#receipts.set(commandId, receipt);
     return receipt;
@@ -2002,6 +2070,7 @@ export class CommandReceiptLedger {
     status: Exclude<CommandReceiptStatus, "accepted">,
     detail: string | null = null,
     code: string | null = null,
+    result: Record<string, unknown> | null = null,
   ): CommandReceipt {
     const receipt = this.#receipts.get(commandId);
     if (!receipt) {
@@ -2013,6 +2082,7 @@ export class CommandReceiptLedger {
     receipt.status = status;
     receipt.detail = detail;
     receipt.code = code;
+    receipt.result = result;
     receipt.completedAt = this.#now();
     return receipt;
   }
