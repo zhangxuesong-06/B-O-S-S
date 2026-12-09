@@ -160,6 +160,8 @@ const graph = {
     { from: "impl", to: "docs", kind: "provides" },
     { from: "docs", to: "impl", kind: "depends_on" },
   ],
+  blockers: [],
+  issues: [],
 };
 
 /* ---------- 快照条目 ---------- */
@@ -269,7 +271,12 @@ const snapshot = (overrides = {}) => {
     lastSeq: 12,
     generatedAt: now(),
     projectId,
-    project: { projectId, root: "D:\\work\\demo", dataDir: "D:\\data\\proj_1" },
+    project: {
+      projectId,
+      root: "D:\\work\\demo",
+      dataDir: "D:\\data\\proj_1",
+      settings: { filePolicy: "auto", delegation: "auto", memberInput: false, concurrency: 2 },
+    },
     agents: {
       lead: { agentId: "cfg_lead", product: "Lead", version: "1.0", model: "gpt-5", executable: "lead.exe" },
       member: { agentId: "cfg_member", product: "Member", version: "1.0", model: "claude", executable: "member.exe" },
@@ -1911,5 +1918,71 @@ test("a_run_reports_why_it_failed", () => {
   assert.deepEqual(
     rejection(() => assertBackendSnapshot({ ...failed, run: { ...failed.run, reason: "" } })),
     { code: "ERR_REQUIRED_FIELD", path: "run.reason" },
+  );
+});
+test("the_graph_carries_its_blockers_and_validation_issues", () => {
+  // 客户端要能凭快照显示草稿阻塞项和图校验结果，不必自己再校验一遍图。
+  const withIssues = snapshot({
+    graph: {
+      ...graph,
+      blockers: [
+        { code: "BLOCKER_SCOPE_OVERLAP", severity: "warning", message: "两个节点写同一目录", nodeId: "impl", path: "src" },
+      ],
+      issues: [{ code: "ISSUE_MISSING_ACCEPTANCE", severity: "error", message: "缺少验收证据" }],
+    },
+  });
+  const checked = assertBackendSnapshot(withIssues);
+  assert.deepEqual(checked.graph.blockers, [
+    { code: "BLOCKER_SCOPE_OVERLAP", severity: "warning", message: "两个节点写同一目录", nodeId: "impl", path: "src" },
+  ]);
+  // 没有 nodeId / path 时字段应当缺席，而不是空字符串——空串会让客户端以为
+  // 有一条指向空位置的定位信息。
+  assert.deepEqual(checked.graph.issues, [
+    { code: "ISSUE_MISSING_ACCEPTANCE", severity: "error", message: "缺少验收证据" },
+  ]);
+  assert.equal("nodeId" in checked.graph.issues[0], false);
+
+  // 空数组是"没有问题"，与缺字段不是一回事：缺字段说明生产者漏了。
+  assert.deepEqual(assertBackendSnapshot(snapshot()).graph.blockers, []);
+  assert.deepEqual(
+    rejection(() => assertBackendSnapshot(snapshot({ graph: { ...graph, blockers: undefined } }))),
+    { code: "ERR_REQUIRED_FIELD", path: "graph.blockers" },
+  );
+  // 严重程度只有两档：客户端据此决定是警告还是挡住确认。
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendSnapshot(
+        snapshot({ graph: { ...graph, issues: [{ code: "X", severity: "info", message: "m" }] } }),
+      ),
+    ),
+    { code: "ERR_TYPE", path: "graph.issues[0].severity" },
+  );
+});
+
+test("the_project_carries_the_settings_the_settings_page_shows", () => {
+  const settings = { filePolicy: "git", delegation: "required", memberInput: true, concurrency: 3 };
+  const checked = assertBackendSnapshot(snapshot({ project: { ...snapshot().project, settings } }));
+  assert.deepEqual(checked.project.settings, settings);
+
+  // 设置是必填的：缺了它设置页只能显示空白，而空白看起来像"全部默认"。
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendSnapshot(snapshot({ project: { projectId, root: "D:\w", dataDir: "D:\d" } })),
+    ),
+    { code: "ERR_REQUIRED_FIELD", path: "project.settings" },
+  );
+  // 枚举之外的取值必须被拒，否则设置页会显示一个它无法渲染的值。
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendSnapshot(snapshot({ project: { ...snapshot().project, settings: { ...settings, filePolicy: "magic" } } })),
+    ),
+    { code: "ERR_TYPE", path: "project.settings.filePolicy" },
+  );
+  // 并发上限至少 1；0 会让调度器永远排不出任何节点。
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendSnapshot(snapshot({ project: { ...snapshot().project, settings: { ...settings, concurrency: 0 } } })),
+    ),
+    { code: "ERR_RANGE", path: "project.settings.concurrency" },
   );
 });
