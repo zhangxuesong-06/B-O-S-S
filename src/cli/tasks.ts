@@ -442,8 +442,14 @@ export async function deliverRun(
     return { runId, decision: "deny", delivery: run.delivery, operations: [] };
   }
 
-  const approvedPaths =
-    options.selectedPaths && options.selectedPaths.length > 0
+  // 三种形态不得折叠：
+  //   省略 selectedPaths       → 交付全部就绪文件（用户没做选择）
+  //   给出非空列表             → 只交付所列文件
+  //   显式空数组               → 一个文件都不交付（用户明确全不选）
+  // 空数组若被当成"省略"，就会把用户明确的不选择变成"全部写回"。
+  const selectionGiven = options.selectedPaths !== undefined;
+  const approvedPaths: string[] =
+    options.selectedPaths !== undefined
       ? options.selectedPaths
       : preview.items
           .filter((item) => item.status === "ready")
@@ -455,7 +461,7 @@ export async function deliverRun(
     readFile(file)
       .then((data) => createHash("sha256").update(data).digest("hex"))
       .catch(() => null);
-  if (options.selectedPaths && prerequisites.length > 0) {
+  if (selectionGiven && prerequisites.length > 0) {
     const missing: string[] = [];
     for (const relative of prerequisites) {
       if (approvedPaths.includes(relative)) continue;
