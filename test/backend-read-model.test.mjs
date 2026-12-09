@@ -470,3 +470,56 @@ test("a_pending_request_whose_pane_is_not_in_the_snapshot_gets_a_null_pane", () 
   assert.equal(withView.panes[0].pendingApprovals.length, 1);
   assert.equal(withView.panes[0].pendingApprovals[0].ref.nativeId, "7");
 });
+
+test("the_task_summary_separates_blockers_from_validation_issues", async () => {
+  // `TaskSummary.issues` 历史上装的是 `blockers`——字段名与内容不符。前端
+  // 已改成从快照读，但 CLI 的 `task show` 仍输出这个形状。为了不改变既有
+  // 调用方，`issues` 保持原含义，另给 `blockers` 与 `validation`。
+  const { showTask } = await import("../dist/cli/tasks.js");
+  const graph = {
+    graphId: "tg_sum",
+    revision: 1,
+    objective: "o",
+    workspace: { root: "D:\w", mode: "git" },
+    constraints: {},
+    routing: { mode: "auto", pool: "default" },
+    delegation: { mode: "auto", minimumWorkers: 1, workerNodes: ["a"], distinctOwners: [] },
+    nodes: [
+      {
+        id: "a", title: "A", role: "worker", instruction: "i",
+        inputs: [], outputs: [], requiredCapabilities: [],
+        workspacePolicy: "w", permissionProfile: "standard",
+        // 缺验收条件、tempDir 不合法：校验器会报两条错。
+        acceptance: [], readScopes: ["."], writeScopes: ["."],
+        approvalOperations: [], tempDir: "bad",
+      },
+    ],
+    edges: [],
+    finalAcceptance: { mode: "user", requiredEvidence: [] },
+    state: "draft",
+    hash: null,
+    blockers: [{ code: "NEEDS_DECISION", severity: "warning", message: "要用户拍板的事" }],
+  };
+  const state = {
+    version: 1, projectId: "proj_sum", root: "D:\w", dataDir: "D:\d",
+    settings: { filePolicy: "auto", delegation: "auto", memberInput: false, concurrency: 2 },
+    daemon: { instanceId: "d", createdAt: now() },
+    graphs: { tg_sum: graph }, runs: {},
+  };
+  const summary = showTask(state, "tg_sum");
+
+  // 草稿阻塞项：旧名与新名同值，都不含校验问题。
+  assert.deepEqual(summary.issues.map((issue) => issue.code), ["NEEDS_DECISION"]);
+  assert.deepEqual(summary.blockers.map((issue) => issue.code), ["NEEDS_DECISION"]);
+  // 校验结果是另一回事：它说的是图本身哪里不合法。
+  assert.ok(
+    summary.validation.some((issue) => issue.code === "MISSING_ACCEPTANCE"),
+    summary.validation.map((issue) => issue.code).join(","),
+  );
+  assert.ok(summary.validation.some((issue) => issue.code === "MALFORMED_TEMP_DIR"));
+  // 两者不能混：阻塞项里不该出现校验错误，反之亦然。
+  assert.equal(
+    summary.blockers.some((issue) => issue.code === "MISSING_ACCEPTANCE"),
+    false,
+  );
+});
