@@ -7,6 +7,9 @@
 ## 当前进度
 
 > T01–T25 已完成；T26 待实机。写范围与越界拒绝、独立测试验收、运行中同屏、启动失败、未写回 CSV 上追加 TSV（前置门）均已实测；安装包含 VC 运行库、INSTALL.md、T26 手册/自检/证据工具。
+> 前后端架构 Task 6（前端部分）已提交：`e7e8753`（客户端源码）、`dfe6df3`（`dist/` 重建）、`ece3e03`（交接文档）。契约、客户端、视图、终端窗格、`cli-shell.ts`、进程内桥接 `bridge.ts`、`run watch` 视图来源、向导走命令均已落地，7 项 RED 全部转绿；`main.ts` 接线已完成（曾被"团队运行请求引用不带真实 run id"挡住，后端 `a3ea95e` 已修）。全量 279 项 265 通过、13 跳过。
+> 后端契约已冻结、Task 1–3 已完成，本分支已按父子顺序拣选其全部内容（按 patch-id 核实）。四个用户动作的后端支撑齐备，端到端产出经前端校验器全部接受。
+> 未完成：`src/frontend/contracts.ts` 尚未切到 `src/core/contracts.ts`（阻塞于 `projectId` 必填与冻结语义的矛盾，已给后端两个方案）；CLI 仍在用过渡桥接 `bridge.ts`。详见下方最新记录与 `.superpowers/sdd/2026-12-08-frontend-backend-architecture/progress.md`。
 
 | 任务 | 状态 | 说明 |
 | --- | --- | --- |
@@ -37,6 +40,303 @@
 | T25–T26 | ⚠️ T25 通过；T26 工具就位、待 VM | T25：未签名 ZIP（576 文件、哈希全对、私有 Node + MinGit 2.56.1、随包手册/自检/证据工具）。T26：16 项出口门 + `release audit`，回放/testOnly/异构建拒收；两个快照的实跑待独立 VM。 |
 
 ## 工作记录
+
+### 2026-12-09（续二）— 前端客户端落地并提交；抓到三处"测试通过但什么都没证明"
+
+前端改动此前一直未提交，本轮按四批提交：`e7e8753`（前端客户端源码）、`dfe6df3`（`dist/` 重建）、
+`ece3e03`（交接文档）、本条（工作记录）。分支 `frontend/task6-cli-client` 现有 32 个提交。
+
+**前端客户端。** `src/frontend/` 五个新文件：契约、客户端、CLI 外壳、进程内桥接、终端窗格。CLI 的每条命令
+都改走 `FrontendClient`：读快照、按序收事件、提交带完整路由的命令。
+
+**修掉的缺陷**（均在提交说明里逐条写明）：
+
+- 已决定的请求从未被消费：同一条许可可被反复批准，且堆叠的条目会被**下一个无关请求**取走。
+- `startRun` 把后台运行的 `running` 当最终状态，启动后才发生的失败会被报成"仍在运行"。
+- `consumePending` 的回执早于状态落盘返回。
+- 无界重载循环耗尽 3.7 GB 堆；现在连续三次不推进就停。
+- 接线引入的两处回归：`release audit` 100% 失败、首页选项 1 永远失败。
+- 窗格状态只认五档，`failed` / `blocked` 被显示成 `running`——**失败看起来像还在跑**。两处独立折叠
+  （桥接白名单 `bridge.ts`、校验器谓词 `contracts.ts`）都修了，各有一条测试。
+
+**三处"通过但没证明"的假绿灯**，都用反证法确认：
+
+| 情形 | 反证 | 结果 |
+| --- | --- | --- |
+| 后端端到端测试的"全绿" | 换成故意报错的校验器 | 仍通过 → 前端校验器根本没被用上（已报后端，它修了 `56b3c81`） |
+| 我的探针 | 读错 `validateSnapshot` 返回形状 | 两组都显示"无错误"，差点得出相反结论 |
+| `paneStatusOf` | 注入 `paneId !== null` 条件 | 测试失败 → 钉住退化风险 |
+
+第一条的根因值得记：**相对路径按导入它的文件解析，不是按 cwd**。后端工作树里 `test/` 上两级正好有兄弟目录
+`B-O-S-S`，我的树里没有 → `catch(() => null)` 静默回退到后端自己的校验器 → 照样绿。两层同一侧写的校验器
+验不出"两边对不上"。
+
+**后端内容已全部具备**（按 patch-id 核实，不按提交说明——cherry-pick 后哈希变了）：`cda3f79`、`fb08d1a`、
+`444a20e`、`c84f9b6`、`c08f825`、`75afec9`、`93bb891`、`e82ae9b`、`e1dea81`、`56b3c81`、`766e7e6`。
+`38ee552` 与 `fa35adb` 是 `WORKLOG.md`，拣选会覆盖本会话的未提交记录，已手工合入本文件。
+
+**验证：** `tsc --noEmit` exit 0；`npm run build` exit 0；全量 **279 项、265 通过、13 跳过**，唯一失败是
+`package_bundles_mingit`（T25）的 `EBUSY: unlink .../unpacked/node/node.exe`——本轮三次结果为
+"全量失败 → 单独失败 → 单独通过（29.7 秒）"，是 Windows 偶发文件锁；它只依赖 `dist/workspace/git-client.js`，
+而 `src/workspace/` 本会话一行未碰，与前端改动无关。后端此前在同一台机器上遇到过同一失败。
+
+**遗留：**
+
+- `src/frontend/contracts.ts` 仍是前端自己的契约副本，尚未切到 `src/core/contracts.ts`。前端独有导出 18 个，
+  其中 6 个改名对应、10 个前端专有保留、2 个待后端确认。
+- 切类型有一个阻塞点：共享类型 `BackendCommandEnvelope.projectId: string` 必填，但后端**自己的校验器**
+  （`src/backend/contracts.ts`）允许引导命令省略，冻结语义也要求省略。已给后端 A/B 两个方案，未自行放宽。
+- CLI 仍在用过渡桥接 `bridge.ts`。后端已补齐 `subscribe` / `snapshot(query?)` / `streams` / `close`，
+  适配层只剩 `submit` ↔ `execute` 一个名字差异。
+- `dist-package/t25-git-1796795737536.zip`（91MB，测试产物）未跟踪，等用户决定是否删除。
+
+### 2026-12-09（续）— 四个用户动作跑通，并修掉三个会伤到用户的缺陷
+
+前端会话拣选 Task 1–3 后开始联调，过程中暴露出三处真实缺陷。
+
+**`run.start` 后台化。** 原来 `runTask` 是阻塞调用，回执是"运行已结束"而不是"运行已启动"，界面拿不到运行中的
+状态。现在 `onStarted` 一交出 runId 就回执（`status: "running"`, `background: true`），运行在后台继续。
+
+配套修了 `saveProjectState`：原来直接 `writeFile` 到 `project.json`，非原子。后台运行与命令并发写时，读者会读到
+半截 JSON——而 `loadProjectState` 的 catch 分支会**新建空状态并覆盖**，整个项目的图和运行凭空消失。改成先写临时
+文件再 `rename`。
+
+**`attempt.stop` 可用。** `runSoloAgent` 接受 `AbortSignal`，被停的尝试结果是 `blocked` + `"stopped by user"`，
+不是 `failed`——用户主动停，不是成员出错。两处细节：idle 等待要能被中止唤醒（原来按下停止要等满 1.5 秒，实测
+1774ms → 407ms）；循环有多条 break 路径，退出后要再判一次中止，否则会被后面的 `outcome` 判定覆盖成 completed。
+
+**读模型的 `issues` 字段曾是假的。** 写死成空数组，理由是"不该每次快照跑图校验"——不成立，`validateGraph` 是纯
+函数。后果是客户端的 `task validate` 对**任何坏图都报"没问题"**。改为现算。写测试时发现我的夹具图本身有 4 个
+校验错误，说明之前那些"健康图"测试跑在坏图上。
+
+**运行中快照曾被整份拒绝。** 运行刚启动、节点还没写 `view.json` 时，读模型给请求算出一个不存在的窗格 id。契约
+要求"声明了 paneId 的请求必须引用存在的窗格"，于是前端拒绝整份快照——**用户连任务图都打不开**。改为只在该窗格
+确实存在时才声明。
+
+这条缺陷两个独立单元测试都碰不到（"请求能通过校验"和"窗格能通过校验"各自都过），只有组合才失败。因此新增
+`test/four-user-actions.test.mjs`：真实服务 + 真实读模型 + 真实文件系统，再用前端自己的校验器检查每一份产出。
+
+- 需要活着的成员会话句柄的命令（`attempt.retry`、`member.send/input.enable/revoke`）与运行级控制
+  （`run.pause/resume/cancel/retry`）返回 `failed` 并说明原因。契约能校验"谁能停什么"，但没有可调用的执行入口。
+
+### 2026-12-09 — 前后端架构 Task 1–3（后端）
+
+分支 `backend/contracts-snapshot-events`，17 个提交，基线 `main@6bb15a0`。全部工作在独立工作树
+`D:\DSH WorkSpace\B-O-S-S-backend` 内完成，未改动共享树。
+
+**Task 1 公共契约。** `src/core/contracts.ts` 相对基线全部是新增；`src/backend/contracts.ts` 是运行时校验器
+（约 2200 行），`ContractError { code, path }` 带稳定错误码。经过三轮独立审查，修掉 9 处缺陷，其中几处会让真实
+用户动作直接失效：
+
+- 交付选择的三种形态被折叠：显式空数组（用户什么都没选）被当成"全部就绪"写回全部文件。
+- `runScriptedTeam` / `runLiveTeam` / `runSoloAgent` 持久化固定运行标识，前端拿到请求引用后校验失败，成员的
+  请求进不了管理区。
+- 终端命令的身份取自客户端自报的 `payload.operator`，信封的 `client` 从未被读——任何客户端都能冒名顶替租约持有者。
+- `attempt.retry` 没有按 `resume` 证据设限；`readOnly` 与 `approvalOperations` 校验了却不生效。
+
+**Task 2 应用服务。** `src/backend/service.ts` 是唯一接收 `BackendCommand` 的地方：去重与校验留在契约层，服务把
+校验过的命令翻译成既有领域调用，永远返回回执——拒绝、失败、完成，从不抛异常（客户端把异常记成 `unknown`，
+用户就看不到原因）。
+
+这一步真正修掉的缺陷是**决定没有地址**。图运行里每个节点共用同一个决定文件，`waitForSoloDecision` 取共享队列
+的首项：两个成员同时等许可时，用户批准乙、甲却拿到批准。改为按 `requestKey` 寻址，`decideRun` / `answerRun` 增加
+可选 `RequestRef`，不传时保持旧队列行为（`run decide <runId>` 与 T14 依赖它）。
+
+自查又发现四处：
+
+- **同一条决定被发放给两个成员**——读-改-写没有互斥，两个轮询者各自读到同一份内容、各自取走同一条队列项。
+  实测一条决定 + 两个等待者，两边都拿到 `approve`。加按文件路径的互斥后只剩一个拿到，另一个超时。去掉锁能复现。
+- **三条命令返回 `completed` 却什么都没改**：`task.update` 只回读版本号、`artifact.preview` 把 viewPath 当产物
+  预览、`verification.run` 只读已有结果。改为 `failed` 并说明原因，移出 `IMPLEMENTED_COMMANDS`。
+- **终端命令被标成 `rejected` 但已经受理过**：契约里 `rejected` 意味着不占用 commandId，这会让账本自相矛盾，
+  也会让客户端重试被当成重放。改为 `failed`。
+- `waitForSoloDecision` 的注释写"给出 key 时绝不从队列里取"，实现却回退到队列。回退是必要的，改注释说清代价。
+
+**Task 3 快照与事件流。** `read-model.ts` 把 `project.json` 与 `view.json` 物化成 `BackendSnapshot`。从状态文件读
+而不是 SQLite：CLI 路径上从未打开过 SQLite，把快照唯一来源设成 SQLite 会让 CLI 什么也拿不到。
+
+前端指出的阻塞项在这里解决：`UiPane.status` 只有五档、契约有七档。视图里窗格仍是 `running` 而运行已失败时，
+读模型给 `failed`；被宿主挡住给 `blocked`。能力不从"有窗格"推断——调用方没给证据时补一条空证据条目，只给
+observe / stop / revoke。
+
+`event-stream.ts` 提供序号连续、可按 `afterSeq` 重放、按 `eventId` 去重的事件流。缓冲溢出时标记不完整，而不是
+静默丢事件。`BACKEND_EVENT_KINDS` 导出 20 个种类，与前端清单逐字一致，`assertBackendEvent` 拒绝未知种类——
+前端遇到不认识的种类会静默丢弃，后端多发一个名字等于那条事件从未发生。
+
+写读模型测试时被自己的校验器抓出三处真实缺陷：`delivery.pending` 必须等于 `items` 里 ready 的条数（只给计数不给
+清单会被拒）、声明了 `paneId` 的请求必须同时嵌在该窗格的 `pendingApprovals` 里（否则用户在两处看到不同东西）、
+运行选择测试误以为覆盖了 `runId` 其实没有。
+
+**验证。** 后端全套 208 项：195 通过 / 0 失败 / 13 跳过（跳过的是需要真实 Agent 或原生宿主的用例）。
+跨端验证 6/6：后端读模型产出的快照与事件，用**前端的真实校验器**（`validateSnapshot` / `validateEvent` /
+`isKnownEventKind`）检查全部通过。
+
+**已知未完成，不假装做了：**
+
+- `run.start` 是阻塞调用：`runTask` 要等整个运行结束才返回回执，客户端拿不到"runId 已生成、运行在后台继续"的
+  即时响应。需要把运行改成后台任务，属编排层改动。
+- 需要活着的成员会话或运行句柄的命令（`run.pause/resume/cancel/retry`、`attempt.stop/retry`、
+  `member.send/input.enable/revoke`）返回 `failed` 并说明原因。契约能校验"谁能停什么"，但没有可调用的执行入口。
+- `task.update`（无改图入口）、`artifact.preview`（运行不记产物清单）、`verification.run`（验收由运行本身执行）
+  同上。
+- 终端（Task 7）未做：`terminal.*` 一律如实返回不可用。
+
+### 2026-12-09 — 整分支审查：两份独立报告 + 自查，已修 7 处（含 2 处我引入的回归与 1 处越权批准路径）
+
+**审查方式**：派两个独立审查代理（客户端+契约、桥接+CLI 接线），报告落盘在 `.superpowers/sdd/2026-12-08-frontend-backend-architecture/review-*.md`；同时自己审 `src/ui/*`。**每条结论都先自己复现再动手**——两份报告互相矛盾处不少，未复现的不改。
+
+**已修（每条先写失败测试）**
+
+| 问题 | 性质 | 修复 |
+| --- | --- | --- |
+| `boss release audit` 100% 失败 | **我接线引入的回归** | 该分支没调 `client.open()`，而 `release.audit` 不是引导命令 → 必然 `no project is open`。它本就是只读验收表与 ZIP、不绑定项目的命令，改为不经客户端、直接调 `auditReleasePackage`。新增 T26 `release_audit_command_runs_without_a_bound_project`。 |
+| 主界面"新建任务"必然失败 | **我接线引入的回归** | `home.ts` 创建客户端后从未 `open()`，选项 1 直接 `send` 抛错。改为进入菜单循环前 `await client.open()`。 |
+| 桥接不消费已决定的请求 | **安全后果** | 三个决定分支只写决定文件，不从 `run.pendingRequests` 移除、不落盘。实测同一请求可被批准两次（`permitQueue: ["approve","approve"]`）；`waitForSoloDecision` 是 shift 消费，堆叠条目会被**下一个不相关的权限请求**消费——等于批准用户没看过的操作。新增 `consumePending`（移除请求、队列空时状态回 `running`、落盘）。新增 T13 `bridge_consumes_a_decided_request`。 |
+| 自动重载无退避无上限 | 资源耗尽 | 快照 `lastSeq` 不前进时缺口判定永远成立。实测 1.5 秒内 5000 次重载、5001 次快照调用；不加硬上限会把堆耗尽（3.7 GB）后进程死亡。改为三条自动重载路径统一走 `#autoReload()`：连续 3 次不前进即停止并置 `stale`；`snapshot.invalidated` 参与去重并按序号拦住重放。新增 T13 `reload_that_does_not_advance_converges`、`replayed_invalidation_does_not_reload_again`。 |
+| 订阅者抛错拖垮客户端 | 连带故障 | `#notify()` 无隔离：一个渲染 bug 就杀掉事件流并把客户端永久置 `stale`，此后所有命令被拒。改为逐个订阅者 try/catch，计入 `stats.rejected`。新增 T13 `a_throwing_subscriber_does_not_break_the_client`。 |
+| `close()` 之后仍向传输提交命令 | 生命周期 | 回执曾为 `completed`。改为返回 `unknown`（`client is closed`）且不执行。新增 T13 `commands_are_refused_after_close`。 |
+| `screen` 内部结构未校验 | 静默损坏 | `lines: "not-an-array"` 被接受并展开成字符数组。改为校验 `columns`/`rows` 为正整数、`lines` 为字符串数组、`alternateScreen` 为布尔。新增 T13 `a_malformed_screen_buffer_is_rejected`。 |
+| 空白文本变成命令 | 自查发现 | `managementCommands` 会产生 `text: ""` 的 `request.answer`（无守卫，到命令出口才抛错，与 `sendMember` 不一致）和 `text: "   "` 的 `member.send`。两者改为 trim 后返回空数组。新增 T13 `blank_text_never_becomes_a_command`。 |
+
+**复现不成立、未改**（记录在台账，避免后来者照报告误改）：
+- "重载期间事件被静默丢弃"：我的探针显示三条事件都在（`["六","七","九"]`）；`#stopSubscription()` 同步置旧闭包 `stopped`，旧循环会退出。报告夹具很可能重载后的快照本就没有条目。
+- "`open()` 失败后半开"：`#load()` 在 `#snapshot` 赋值前抛错，`snapshot` 读不到、`send` 也发不出。
+
+**已复现但未修**：`main.ts` 的 `run decide` / `run answer` 用 `find()` 取第一条同类请求——多节点团队运行有多条同类待决时 CLI 无法消歧。这需要先定 CLI 契约（裸 `run decide <run-id>` 该作用于哪条请求），不该用静默的 `find()` 掩盖。
+
+**验证**：`tsc --noEmit` exit 0；`npm run build` exit 0；`npm test` **144 项，131 通过、0 失败、13 跳过**（退出码 0）。前端改动仍未提交（用户未要求）。
+
+**仍待**：契约冻结后切到 `src/core/contracts.ts`（后端 `63be729` 的 validator/types 两份审查还在跑）；`run decide` 多请求消歧的 CLI 契约。
+
+### 2026-12-09 — 后端修复已拣选，`main.ts` 接线完成，Task 6 的 7 项 RED 全部转绿
+
+**后端修复**（`a3ea95e`，分支 `backend/contracts-snapshot-events`）：`runTask` 把 `state.projectId` 与真实 `runId` 传给团队运行、图运行和单会话；`runScriptedTeam` / `runLiveTeam` / `runSoloAgent` 接受真实标识，缺省保留旧夹具值。范围比我报告的更宽——第三处是 `runSoloAgent` 用 `path.basename(runRoot)` 当 `runId`，图运行里运行目录名是节点名，于是每个节点的 RequestRef 都指向不存在的运行。
+
+**本会话的处理**
+
+- 拣选前核实提交：5 个文件（`src/app/{team-run,solo-run,graph-team}.ts`、`src/cli/tasks.ts`、新增 `test/run-identity.test.mjs`），都不在前端边界内，且这 5 个文件在我这边是干净的。拣选为 `73682e6`（分支 `frontend/task6-cli-client`）。
+- 从备份重新接线 `src/cli/main.ts`：全部命令经前端客户端发出；`run decide` 在没有待决许可请求时拒绝，`run answer` 在没有待决问题时拒绝。
+- 按后端定的语义改 `projectId`：**缺失 = 未绑定项目，空字符串 = 非法**。`CommandEnvelope.projectId` 改为可选；`FrontendClient.send()` 在未打开快照时省略该键，且只允许 `project.open` / `agent.refresh`；`bootstrap_commands_open_a_project` 改为断言"没有这个键"而不是 `""`。
+
+**验证**：`tsc --noEmit` exit 0；`npm run build` exit 0；`npm test` **136 项，123 通过、0 失败、13 跳过**（退出码 0）。比后端报告的 137 项少 1 项：差在 `test/backend-service.test.mjs`，它属于后端的契约提交（`0083b71`、`63be729`），动的是共享类型 `src/core/contracts.ts`，按约定在契约冻结前不拣选。
+
+**Task 6 状态**：7 项 RED 全部转绿；CLI 的每个命令都已走前端客户端。**仍待**：契约冻结后把 `src/frontend/contracts.ts` 切到 `src/core/contracts.ts`（后端修正版 `63be729` 的独立审查还在跑）；整分支审查（未做）。前端改动仍未提交。
+
+### 2026-12-09 — 已向后端会话报告团队运行请求引用缺陷；T14 交付测试修正后全量 117 通过
+
+**向后端会话报告**（`sess_473d40b6…`「避免与前端会话冲突的工作协调」，已核实为后端会话，消息已被接受）：
+
+- 缺陷：`src/app/team-run.ts` 的 `runScriptedTeam` / `runLiveTeam` 把 RequestRef 写死为 `run_scripted_team` / `run_real_team`、`proj_scripted_team` / `proj_real_team`，而项目状态里的运行是真实 `run_<uuid>`；`src/cli/tasks.ts` 第 276–292 行把它们写进 `run.pendingRequests`。
+- 后果：前端快照校验与命令出口都拒绝这类请求，CLI 无法经前端客户端走通团队运行路径；这些引用也是 T12 路由送回决定的标识，run id 错误即指向不存在的运行。
+- 请求：让团队运行持久化带真实 `runId`/`projectId` 的 RequestRef，并确认 `test/scenarios/live-team.mjs` 的期望。
+
+**本轮修 T14 `cli_deliver_writes_only_what_was_approved`（测试自身两处错误）**
+
+- 局部辅助函数 `cli` 遮蔽了模块级的 CLI 路径（`path.resolve("dist/cli/main.js")`），子进程根本没启动 → 改名 `boss`。
+- 串行三次交付的期望写错：已写回的 `a.txt` 与预览基线不符，真实行为是报 `conflict` 且不覆盖。改成**三次独立运行**（各自独立项目与预览），分别验证拒绝 0 写、`--only` 只写 1 个、全量写 2 个；并断言未完成运行 `run_bad` 退出码 1。
+
+**验证**：`tsc --noEmit` exit 0；`npm run build` exit 0；`npm test` 132 项，**117 通过、2 失败、13 跳过**。
+
+**仍为 RED（2 项，均等后端）**
+
+- `bootstrap_commands_open_a_project`：等后端确认未绑定项目命令（`project.open` / `agent.refresh`）的 `projectId` 语义。
+- T14 `run_decide_without_a_pending_request_is_refused`：等后端修团队运行请求引用；修好后从 `.superpowers/sdd/2026-12-08-frontend-backend-architecture/main.ts.client-wiring.bak` 重新接线 `main.ts`。
+
+**仍未做**：整分支审查。
+
+### 2026-12-09 — 接手会话未响应，本会话续做：桥接、视图来源、向导走命令已落地；`main.ts` 接线被一个后端数据缺陷挡住
+
+**验证**：`tsc --noEmit` exit 0；`npm run build` exit 0；`npm test` 132 项，**116 通过、3 失败、13 跳过**（12-08 收尾为 112 通过 / 7 失败）。未提交。
+
+**新 GREEN（4 项）**
+
+| 测试 | 落地内容 |
+| --- | --- |
+| `bridge_snapshot_of_a_legacy_run_is_valid_and_observe_only`、`bridge_runs_the_task_flow_through_commands` | 新增 `src/frontend/bridge.ts`：`createInProcessBackend({ root?, dataDir?, discover? })` 实现 `BackendTransport`，包装现有 `tasks.ts`/`agents.ts`/`preferences.ts`/`settings.ts`/`workspace.ts`/`release.ts`/`model-catalog.ts`，**不修改它们**。只读查询（`task show`/`task validate`/`settings show`）从快照读，不发命令。`terminal.*`、`attempt.stop`、`attempt.retry`、`member.*` 一律拒绝。`streams()` 返回 false（事件只在进程内）。 |
+| `view_sources_follow_a_run` | `src/cli/watch-tui.ts` 新增 `fileViewSource(viewPath)` 与 `clientViewSource(client, runId)`（都是 `{ start, read, close }`）；`watchTui` 现在接受路径或来源。 |
+| `goal_wizard_runs_everything_through_commands` | `src/cli/setup.ts` 的 `runGoalWizard(client, goal, prompt, autoApprove, template)` 全程走命令：`task.create → task.confirm → run.start → request.approve → delivery.approve`；`runSetup` 与 `runHome` 改为构造客户端。主界面菜单本身仍读项目状态（其输出被 T14 断言）。 |
+
+**顺带修正**
+
+- `startRun` 在 `run.started` 事件到达时就报起始行（随后失败的运行也能看到它启动过），且不会报两次。
+- `legacyWatch` 补上 `team` 与 `verification`。
+- `createDecisionPrompter` 与 `decideDelivery` 在 `autoApprove` 下完全不提问。
+- `test/T13.test.mjs` 自身的 bug：模块级辅助函数 `legacyProjectState` 用了 `path.join`，但 `path` 只在测试体内导入；补了模块级 `import path` / `import os`。
+
+**发现（阻塞 `main.ts` 接线）：团队运行持久化的请求引用不属于该运行——后端负责文件的缺陷**
+
+把 `src/cli/main.ts` 改成经前端客户端发命令后，T14 的 `team_cli_user_decision`、`live_run_failure_and_blocked`、`run_decide_without_a_pending_request_is_refused` 变红，报错：
+
+```
+backend snapshot rejected: requests[0].request.runId: does not belong to run run_<uuid>
+```
+
+在 T14 数据目录的 `project.json` 里核对属实：`src/app/team-run.ts` 的脚本化与现场团队运行把请求引用写死为 `runId: "run_scripted_team"` / `"run_real_team"`、`projectId: "proj_scripted_team"` / `"proj_real_team"`，而项目状态里的运行是真实的 `run_<uuid>`。旧 CLI 从不看请求引用（`decideRun`/`answerRun` 只按 runId 追加决定文件），所以从未暴露；前端契约正确地拦下了它。而且命令出口还要求 `request.runId === command.runId`，前端**根本无法**为这类请求发出决定命令。
+
+这不只是校验问题：这些引用正是 T12 路由把决定送回原调用所用的标识，run id 错了就指向不存在的运行。
+
+**处理**：`src/cli/main.ts` 已恢复到已提交版本（接线稿备份在 `.superpowers/sdd/2026-12-08-frontend-backend-architecture/main.ts.client-wiring.bak`），不让既有绿灯测试变红；`home.ts`、`setup.ts` 的客户端接线保留（通过）。**需要用户或后端会话决定**：修 `src/app/team-run.ts` 让引用带真实 run id（或授权本会话改该文件），然后从备份重新接线 `main.ts`。
+
+**仍为 RED（3 项）**
+
+- `bootstrap_commands_open_a_project`：等后端确认未绑定项目命令语义（不变）。
+- T14 `run_decide_without_a_pending_request_is_refused`：被上述缺陷挡住（拒绝逻辑本身是纯前端的）。
+- T14 `cli_deliver_writes_only_what_was_approved`：测试自身两处错误（局部 `cli` 遮蔽模块级 CLI 路径；"先部分批准再全量批准"应报 `conflict` 且不覆盖），需改成三次独立运行。
+
+**仍未做**：整分支审查。
+
+### 2026-12-09 — Task 6 前端部分交接给另一个 agent
+
+新增交接文档 [docs/HANDOVER-2026-12-09-task6-frontend.md](docs/HANDOVER-2026-12-09-task6-frontend.md)，内容：
+
+- 一句话现状与验证基线（复核过：`tsc --noEmit` exit 0、`npm run build` exit 0、`npm test` 132 项 112 通过 / 7 失败 / 13 跳过，与 12-08 收尾一致）。
+- 已完成模块的可用 API 清单（契约、客户端、`cli-shell`、视图、管理区、关系图、终端窗格、布局）。
+- 7 个 RED 测试逐项的精确期望与建议做法（含测试行号）；其中 `bootstrap_commands_open_a_project` 标为等后端确认语义、不按猜测实现。
+- 挂起项与暂定形状（命令信封、`payload.requestRef`、回执状态）。
+- 文件边界（后端负责 vs 前端负责；`src/cli/tasks.ts` 留到联调，且 T14 有两处直接导入它的 `deliverRun`）。
+- 工作区陷阱：`core.autocrlf=true` 使 `dist/core/contracts.*` 显示为已修改但 `git diff` 为空（行尾假改动，不要提交）；`dist/` 被跟踪，改源码后必须先 `npm run build` 再跑测试；Agent 发现约 40 秒，测试要注入。
+- 建议续做顺序：`bridge.ts` → `watch-tui.ts` → `setup.ts` → `main.ts`/`home.ts` → 修 T14 `cli_deliver` 测试 → 全绿后整分支审查（未做过）→ 台账与本文件。
+
+本次未改动任何源码与测试，仅新增文档。
+
+### 2026-12-08 — 前后端架构 Task 6 前端部分：契约、客户端、视图与终端窗格已落地；CLI 接线未完
+
+**范围**：按 [实施计划](docs/superpowers/plans/2026-12-08-frontend-backend-architecture.md) 做前端部分（Task 6，加 Task 1 前端侧契约与 Task 8 窗格来源模型）。分支 `frontend/task6-cli-client`，**未提交**（用户未要求）。后端会话中途额度不足被中断，需要后端信息的工作已按用户要求后延。
+
+**已落地并有测试覆盖**
+
+| 文件 | 内容 |
+| --- | --- |
+| `src/frontend/contracts.ts` | 前端侧契约：快照、事件、命令、回执、信封；快照与事件校验。只从 `src/core/contracts.ts` 取 `Route`/`RequestRef`。 |
+| `src/ui/transcript.ts` | 视图从后端快照建立、按事件归并；头部显示运行状态、工作区、Lead、成员模型与未决请求数；`run.started` 切换到新运行（清掉别的运行的窗格与未归属请求，保留同运行的窗格，重放不重复计数）。 |
+| `src/ui/management.ts` | 管理区动作翻译成命令：决定带完整 RequestRef，副作用命令带运行/节点/尝试/窗格路由，按窗格能力门控。 |
+| `src/ui/relationships.ts` | 关系视图：Lead、成员节点、依赖、尝试与产物。 |
+| `src/frontend/terminal-pane.ts` | 屏幕缓冲渲染、只读观察与接管租约；只有 `terminal.input` 需要租约，`terminal.resize` 不需要。 |
+| `src/frontend/client.ts` | 传输无关客户端：先取快照再从 `lastSeq` 订阅、eventId 去重（有界窗口）、序号缺口重载、命令按 commandId 去重、回执不匹配或传输失败报 `unknown`、快照过期时拒发命令。 |
+| `src/frontend/cli-shell.ts` | `startRun`、`legacyWatch`、`createDecisionPrompter`、`decideDelivery`。 |
+
+**本轮修正的行为**
+
+- 成员输入状态改为镜像后端（`inputEnabled && capabilities.includes("send")`）。原先一律置 `false`，与后端决定 3（"允许开启输入"与"当前允许发送"是两个事实）矛盾。
+- `run.started` 不再只登记请求：会切换头部、清掉别的运行的窗格与未归属请求，未决数按视图里实际登记的请求计（重放同一事件不再累加）。
+- `startRun` 的起始行取自 `run.started` 事件，而不是回执里的运行（回执里的运行已是结束状态）；等待期间别的运行结束不算这次启动的结果。
+- 客户端新增 `sync()`：命令回执之前发布的事件按约定先于回执送达，回执到手时可能还在队列里，提问或报起始行之前先收齐。
+
+**验证**：`tsc --noEmit` 通过；`npm run build` 通过；`npm test` 132 项，112 通过、7 失败、13 跳过。失败全部在 T13/T14，没有波及既有测试。
+
+**未完成（7 项 RED）及原因**
+
+- `src/frontend/bridge.ts` 未写（进程内后端适配器）：`bridge_snapshot_of_a_legacy_run_is_valid_and_observe_only`、`bridge_runs_the_task_flow_through_commands`。
+- `bootstrap_commands_open_a_project`：除桥接外，还需要后端确认"未绑定项目的命令"（`project.open`/`agent.refresh` 的 `projectId`）语义；不按猜测实现。
+- `src/cli/setup.ts` 的 `runGoalWizard` 仍直接调 `src/cli/tasks.ts`：`goal_wizard_runs_everything_through_commands`。
+- `src/cli/watch-tui.ts` 还没有 `fileViewSource`/`clientViewSource`：`view_sources_follow_a_run`。
+- `run_decide_without_a_pending_request_is_refused`：CLI 在没有待决许可请求时仍接受 `run decide`。这个拒绝可以完全做在前端（查快照里的待决许可），不需要改后端负责的 `src/cli/tasks.ts`。
+- `cli_deliver_writes_only_what_was_approved`：测试本身有两处错误——局部辅助函数也叫 `cli`，遮蔽了模块级的 CLI 路径（子进程根本没跑）；"先部分批准再全量批准"的期望写错了，真实行为是已写回的文件报 `conflict` 且不覆盖，只写其余文件。应改成三次独立运行分别验证拒绝、只写选中、全部写完。
+- `src/cli/main.ts`、`src/cli/home.ts` 仍直接调编排函数（Task 6 第 1 步在这两个文件里还没做）。
+
+**后延（等后端恢复）**：把 `src/frontend/contracts.ts` 切到共享类型；未绑定项目命令的语义；四方样本联调；Tasks 2–5/7/9/10。当前用的命令信封 `{ commandId, type, projectId, payload }` 与请求事件的 `payload.requestRef` 来自转发的协调消息和一次只读查看后端提交 `0083b71`，后端当时自述"契约未冻结"，冻结后需复核。
+
+**交接**：台账 `.superpowers/sdd/2026-12-08-frontend-backend-architecture/progress.md` 记有每条裁定、挂起项与每个 RED 的原因。明天从 `bridge.ts` 开始，然后 `watch-tui.ts` 视图来源、`setup.ts`/`main.ts`/`home.ts` 接线，最后两个 T14 测试。
 
 ### 2026-12-08 — 重新明确前后端边界与终端接入路线
 
