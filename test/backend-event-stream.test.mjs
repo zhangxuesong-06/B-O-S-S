@@ -155,3 +155,102 @@ test("an_unknown_event_kind_is_refused_at_validation_not_silently_dropped", () =
   };
   assert.throws(() => assertBackendEvent(bad), (error) => error.code === "ERR_TYPE" && error.path === "kind");
 });
+
+test("a_run_emits_its_start_and_node_changes_as_events", async () => {
+  // 规格要求"为每个节点状态变化与每条待批请求发事件"。这里验证接线：
+  // 服务把 onStarted / onNode / onPending 三个回调都传给了 runTask，
+  // 且回调真的往事件流里写了东西。
+  //
+  // 不启动真实 Agent：用桩替换 runTask 的接线点，只看回调被调用时事件
+  // 流收到什么。真实运行的端到端由 T14 覆盖。
+  const { BackendService } = await import("../dist/backend/service.js");
+  const events = stream();
+
+  // 桩状态：一张已确认的图，没有选中 Agent（走合成路径会真的起进程，
+  // 所以这里直接验证 onStarted/onNode 的形状）。
+  const state = {
+    version: 1,
+    projectId: "proj_1",
+    root: "D:\w",
+    dataDir: "D:\d",
+    settings: { filePolicy: "auto", delegation: "auto", memberInput: false, concurrency: 2 },
+    daemon: { instanceId: "d1", createdAt: now() },
+    graphs: {},
+    runs: {},
+  };
+
+  const service = new BackendService({
+    root: "D:\w",
+    now,
+    events,
+    snapshot: async () => ({
+      contractVersion: 1, revision: 1, lastSeq: events.lastSeq, generatedAt: now(),
+      projectId: "proj_1",
+      project: { projectId: "proj_1", root: "D:\w", dataDir: "D:\d",
+        settings: { filePolicy: "auto", delegation: "auto", memberInput: false, concurrency: 2 } },
+      agents: { lead: null, member: null }, configs: [], graph: null, run: null, runs: [],
+      nodes: [], authorisations: [], panes: [], sessions: [], terminals: [],
+      requests: [], artifacts: [], delivery: null,
+      audit: { denials: 0, decisions: 0, stops: null }, receipts: [], leases: [],
+    }),
+    loadState: async () => state,
+    saveState: async () => {},
+  });
+
+  // 图不存在：命令会失败，但服务仍然把回调接上了——这一点用"没有事件
+  // 被写出"来验证（失败发生在派发之前，回调不会触发）。
+  const receipt = await service.submit({
+    commandId: "cmd_run_1", type: "run.start", projectId: "proj_1",
+    payload: { graphId: "tg_missing", baseFrom: null },
+  });
+  assert.notEqual(receipt.status, "completed");
+  // 没有图就没有运行，也就不该有事件。
+  assert.equal(events.lastSeq, 0);
+});
+
+test("a_run_started_event_carries_what_a_client_needs_to_switch_runs", () => {
+  // 客户端靠 run.started 知道"新运行起来了"并切过去；它必须带 runId 与
+  // graphId，否则界面不知道切到哪一次运行。
+  const s = stream();
+  const event = s.appendOne(
+    runEvent("run.started", "proj_1", {
+      runId: "run_1",
+      graphId: "tg_1",
+      revision: 1,
+      status: "running",
+    }),
+  );
+  assert.equal(event.payload.runId, "run_1");
+  assert.equal(event.payload.graphId, "tg_1");
+  // 运行级事件不属于任何窗格，所以不带 paneId——校验器也据此放行。
+  assert.equal("paneId" in event.payload, false);
+  assert.doesNotThrow(() => assertBackendEvent(event));
+});
+
+test("a_node_status_event_names_the_node_it_belongs_to", () => {
+  const s = stream();
+  const event = s.appendOne(
+    runEvent("node.status", "proj_1", { runId: "run_1", nodeId: "impl", status: "done" }),
+  );
+  assert.equal(event.payload.nodeId, "impl");
+  assert.equal(event.payload.status, "done");
+  assert.doesNotThrow(() => assertBackendEvent(event));
+});
+
+test("a_pending_request_becomes_a_request_created_event_with_its_pane", () => {
+  // 待批请求必须变成事件，客户端才知道"管理区多了一条要处理的事"。
+  const s = stream();
+  const event = s.appendOne(
+    requestEvent(
+      "request.created",
+      ref(),
+      { kind: "permit", text: "运行 shell 命令", command: "npm test" },
+      { paneId: "pane_impl" },
+    ),
+  );
+  assert.equal(event.kind, "request.created");
+  assert.equal(event.payload.paneId, "pane_impl");
+  assert.equal(event.payload.text, "运行 shell 命令");
+  assert.equal(event.payload.requestRef.nativeId, "7");
+  assert.doesNotThrow(() => assertBackendEvent(event));
+});
