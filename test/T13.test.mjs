@@ -1,16 +1,33 @@
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import { makeRequestRef } from "../dist/messaging/ask-user.js";
 import { requestKey } from "../dist/core/validate.js";
-import { computeLayout } from "../dist/ui/layout.js";
-import { listApprovals } from "../dist/ui/management.js";
-import { buildRelationships } from "../dist/ui/relationships.js";
+import { FrontendClient } from "../dist/frontend/client.js";
+import { pickPendingRequest, startRun } from "../dist/frontend/cli-shell.js";
+import { assertCommandRoutable as clientCommandCheck } from "../dist/frontend/contracts.js";
 import {
+  createTerminalPane,
+  reduceTerminalPane,
+  renderTerminalPane,
+  terminalCommands,
+} from "../dist/frontend/terminal-pane.js";
+import { computeLayout } from "../dist/ui/layout.js";
+import { findApproval, listApprovals, managementCommands } from "../dist/ui/management.js";
+import {
+  buildNodeRelationships,
+  buildRelationships,
+  renderRelationships,
+} from "../dist/ui/relationships.js";
+import {
+  applyBackendEvent,
   createViewState,
   handleUiAction,
   reduceView,
   renderView,
+  viewFromSnapshot,
 } from "../dist/ui/transcript.js";
 
 const resultLine = (name, expected, actual, extra = {}) =>
@@ -254,4 +271,2861 @@ test("host_denial_shown_as_attributable_entry", () => {
   console.log(
     resultLine("host_denial_shown_as_attributable_entry", actual, actual),
   );
+});
+// ---- 前端客户端、后端契约与终端窗格（前后端架构 Task 6 / Task 8 前端侧） ----
+
+const requestRef = (over = {}) => ({
+  projectId: "proj_1",
+  runId: "run_1",
+  revision: 1,
+  nodeId: "implement",
+  attemptId: "att_impl_1",
+  sessionId: "sess_impl",
+  kind: "permit",
+  connectionEpoch: 1,
+  nativeId: "7",
+  ...over,
+});
+
+const runHeader = (over = {}) => ({
+  runId: "run_1",
+  graphId: "tg_1",
+  revision: 1,
+  status: "running",
+  workspace: "D:\\work",
+  lead: { agentId: "cand_dsh", product: "DeepSeek Harness", model: null },
+  member: { agentId: "cand_opencode", product: "OpenCode", model: "magpie/m" },
+  unresolvedRequests: 0,
+  mode: "live",
+  ...over,
+});
+
+const paneSnapshot = (over = {}) => ({
+  paneId: "pane_implement",
+  runId: "run_1",
+  nodeId: "implement",
+  attemptId: "att_impl_1",
+  sessionId: "sess_impl",
+  agentId: "cand_opencode",
+  role: "implementation",
+  product: "OpenCode",
+  source: "structured",
+  status: "running",
+  attach: "detached",
+  capabilities: ["observe", "approve", "answer", "stop", "revoke", "retry"],
+  inputEnabled: false,
+  entries: [
+    { id: "e1", kind: "message", text: "开始写导出", time: "10:00", source: "member", progress: true },
+  ],
+  pendingApprovals: [],
+  lastProgressAt: "10:00",
+  screen: null,
+  manualTakeover: false,
+  operator: null,
+  ...over,
+});
+
+const snapshotFixture = (over = {}) => ({
+  contractVersion: 1,
+  revision: 3,
+  lastSeq: 5,
+  project: { projectId: "proj_1", root: "D:\\work", dataDir: "C:\\data\\proj_1" },
+  agents: {
+    member: {
+      agentId: "cand_opencode",
+      product: "OpenCode",
+      version: "2.3.0",
+      model: "magpie/m",
+      executable: "C:\\opencode.exe",
+    },
+    lead: {
+      agentId: "cand_dsh",
+      product: "DeepSeek Harness",
+      version: "1.0",
+      model: null,
+      executable: "C:\\dsh.exe",
+    },
+  },
+  graph: {
+    graphId: "tg_1",
+    revision: 1,
+    objective: "导出 CSV",
+    state: "confirmed",
+    hash: "abc",
+    nodes: [
+      { nodeId: "spec", title: "分析", role: "analysis", readScopes: ["."], writeScopes: [] },
+      { nodeId: "implement", title: "实现", role: "implementation", readScopes: ["src/"], writeScopes: ["src/export/"] },
+      { nodeId: "cases", title: "用例", role: "test-author", readScopes: ["src/"], writeScopes: ["tests/"] },
+    ],
+    edges: [
+      { from: "spec", to: "implement", kind: "depends_on" },
+      { from: "spec", to: "cases", kind: "depends_on" },
+      { from: "implement", to: "cases", kind: "provides" },
+    ],
+  },
+  run: runHeader(),
+  nodes: [
+    { nodeId: "spec", title: "分析", role: "analysis", status: "completed", dependsOn: [], attemptIds: ["att_spec_1"], artifactIds: [], paneIds: ["pane_spec"], writeScopes: [], readScopes: ["."] },
+    { nodeId: "implement", title: "实现", role: "implementation", status: "running", dependsOn: ["spec"], attemptIds: ["att_impl_1"], artifactIds: ["art_1"], paneIds: ["pane_implement"], writeScopes: ["src/export/"], readScopes: ["src/"] },
+    { nodeId: "cases", title: "用例", role: "test-author", status: "pending", dependsOn: ["spec"], attemptIds: [], artifactIds: [], paneIds: [], writeScopes: ["tests/"], readScopes: ["src/"] },
+  ],
+  panes: [paneSnapshot()],
+  requests: [],
+  artifacts: [
+    { artifactId: "art_1", nodeId: "implement", attemptId: "att_impl_1", path: "src/export/a.ts", sha256: "deadbeef", verified: true },
+  ],
+  delivery: {
+    status: "pending",
+    pending: 1,
+    deletions: 0,
+    detail: "等待用户批准后写回",
+    items: [{ path: "src/export/a.ts", status: "ready", mode: "replace" }],
+  },
+  audit: { denials: 0, decisions: 0, stops: 0 },
+  ...over,
+});
+
+const backendEvent = (seq, kind, payload, over = {}) => ({
+  eventId: `evt_${seq}`,
+  seq,
+  time: `2026-12-08T10:${String(seq).padStart(2, "0")}:00.000Z`,
+  origin: "member",
+  source: "structured",
+  kind,
+  payload,
+  ...over,
+});
+
+/** 记录型传输：快照可替换、事件可排队、命令全部记下来。 */
+const fakeTransport = (snapshot, events = []) => {
+  const calls = { execute: [], subscribe: [], snapshots: [] };
+  let current = null;
+  let open;
+  const opened = new Promise((resolve) => {
+    open = resolve;
+  });
+  let receiptFor = () => ({ status: "completed" });
+  const transport = {
+    calls,
+    snapshots: [snapshot],
+    setReceipt(fn) {
+      receiptFor = fn;
+    },
+    /** 事件闸门：没放行之前订阅停在初始事件上，测试可以先观察初始状态。 */
+    deliver() {
+      open();
+    },
+    push(event) {
+      const sub = current;
+      if (!sub || sub.closed) return;
+      if (sub.waiting) {
+        const resolve = sub.waiting;
+        sub.waiting = null;
+        resolve({ value: structuredClone(event), done: false });
+      } else {
+        sub.queue.push(event);
+      }
+    },
+    async snapshot(runId) {
+      calls.snapshots.push(runId);
+      const next = transport.snapshots.length > 1 ? transport.snapshots.shift() : transport.snapshots[0];
+      return structuredClone(next);
+    },
+    subscribe(afterSeq) {
+      calls.subscribe.push(afterSeq);
+      // 真实后端按 afterSeq 补齐：每次订阅都从这里之后的事件重放。
+      const sub = {
+        queue: events.filter((event) => event.seq > afterSeq).map((event) => structuredClone(event)),
+        waiting: null,
+        closed: false,
+      };
+      current = sub;
+      const closeSub = () => {
+        sub.closed = true;
+        if (sub.waiting) {
+          const resolve = sub.waiting;
+          sub.waiting = null;
+          resolve({ value: undefined, done: true });
+        }
+      };
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              await opened;
+              if (sub.queue.length > 0) return { value: sub.queue.shift(), done: false };
+              if (sub.closed) return { value: undefined, done: true };
+              return new Promise((resolve) => {
+                sub.waiting = resolve;
+              });
+            },
+            return() {
+              closeSub();
+              return Promise.resolve({ value: undefined, done: true });
+            },
+          };
+        },
+      };
+    },
+    async execute(command) {
+      calls.execute.push(structuredClone(command));
+      return {
+        commandId: command.commandId,
+        type: command.type,
+        acceptedAt: "2026-12-08T10:00:00.000Z",
+        completedAt: "2026-12-08T10:00:01.000Z",
+        detail: null,
+        ...receiptFor(command),
+      };
+    },
+    close() {
+      if (current) current.closed = true;
+      if (current && current.waiting) {
+        const resolve = current.waiting;
+        current.waiting = null;
+        resolve({ value: undefined, done: true });
+      }
+      open();
+    },
+  };
+  return transport;
+};
+
+test("find_approval_requires_the_full_route", () => {
+  // 同一原生编号、同一会话标识，但属于不同运行：必须按完整路由区分。
+  const refA = requestRef({ runId: "run_A", attemptId: "att_A", sessionId: "sess_same" });
+  const refB = requestRef({ runId: "run_B", attemptId: "att_B", sessionId: "sess_same" });
+  const view = createViewState(
+    [
+      { ...pane("pane_A", "spec"), pendingApprovals: [{ ref: refA, title: "A" }] },
+      { ...pane("pane_B", "cases"), pendingApprovals: [{ ref: refB, title: "B" }] },
+    ],
+    runHeader(),
+  );
+  const found = findApproval(view, refB);
+  assert.equal(found?.paneId, "pane_B");
+  assert.equal(found?.request.runId, "run_B");
+  assert.equal(
+    findApproval(view, requestRef({ runId: "run_C", attemptId: "att_C", sessionId: "sess_same" })),
+    null,
+  );
+});
+
+test("management_commands_carry_the_original_request_ref", () => {
+  const ask = requestRef({ kind: "ask", nodeId: "spec", attemptId: "att_spec_1", sessionId: "sess_spec" });
+  const permit = requestRef({ kind: "permit" });
+  const view = createViewState(
+    [
+      { ...pane("pane_spec", "spec"), runId: "run_1", attemptId: "att_spec_1", pendingApprovals: [{ ref: ask, title: "要保留末尾换行吗？" }] },
+      { ...pane("pane_impl", "implementation"), runId: "run_1", attemptId: "att_impl_1", pendingApprovals: [{ ref: permit, title: "写入 src/export/a.ts", command: "edit src/export/a.ts" }] },
+    ],
+    runHeader({ status: "awaiting_user", unresolvedRequests: 2 }),
+  );
+
+  assert.deepEqual(managementCommands(view, { type: "answer", requestRef: ask, text: "保留末尾换行" }), [
+    { type: "request.answer", runId: "run_1", request: ask, text: "保留末尾换行" },
+  ]);
+  assert.deepEqual(managementCommands(view, { type: "approve", requestRef: permit }), [
+    { type: "request.approve", runId: "run_1", request: permit },
+  ]);
+  assert.deepEqual(managementCommands(view, { type: "reject", requestRef: permit }), [
+    { type: "request.deny", runId: "run_1", request: permit },
+  ]);
+
+  // 同原生编号、不同会话：不得路由到任何窗格。
+  const impostor = requestRef({ kind: "permit", sessionId: "sess_other", attemptId: "att_other" });
+  assert.deepEqual(managementCommands(view, { type: "approve", requestRef: impostor }), []);
+  // 澄清不能用批准/拒绝代替，许可不能用回答代替。
+  assert.deepEqual(managementCommands(view, { type: "approve", requestRef: ask }), []);
+  assert.deepEqual(managementCommands(view, { type: "answer", requestRef: permit, text: "x" }), []);
+
+  // 副作用命令带完整路由；缺少路由的窗格不产生命令。
+  const route = { runId: "run_1", nodeId: "implementation", attemptId: "att_impl_1", paneId: "pane_impl" };
+  assert.deepEqual(managementCommands(view, { type: "stop", paneId: "pane_impl" }), [{ type: "attempt.stop", ...route }]);
+  assert.deepEqual(managementCommands(view, { type: "revoke", paneId: "pane_impl" }), [{ type: "member.revoke", ...route }]);
+  assert.deepEqual(managementCommands(view, { type: "retry", paneId: "pane_impl" }), [{ type: "attempt.retry", ...route }]);
+  assert.deepEqual(managementCommands(view, { type: "stop", paneId: "pane_spec" }), [
+    { type: "attempt.stop", runId: "run_1", nodeId: "spec", attemptId: "att_spec_1", paneId: "pane_spec" },
+  ]);
+  assert.deepEqual(managementCommands(view, { type: "stop", paneId: "pane_missing" }), []);
+  assert.deepEqual(managementCommands(view, { type: "stop", paneId: "pane_A" }), []);
+
+  // 浏览动作永远不产生命令。
+  for (const action of [
+    { type: "scroll", paneId: "pane_impl", delta: 1 },
+    { type: "search", paneId: "pane_impl", query: "CSV" },
+    { type: "expand", paneId: "pane_impl" },
+    { type: "focusPane", paneId: "pane_impl" },
+  ]) {
+    assert.deepEqual(managementCommands(view, action), []);
+  }
+});
+
+test("blank_text_never_becomes_a_command", () => {
+  // 空白回答与空白补充不产生命令：它们在管理区就该被拦下，
+  // 而不是生成命令后到命令出口才抛错（那样调用方拿到的会是异常）。
+  const ask = requestRef({ kind: "ask", nodeId: "spec", attemptId: "att_spec_1", sessionId: "sess_spec" });
+  const view = createViewState(
+    [
+      {
+        ...pane("pane_spec", "spec"),
+        runId: "run_1",
+        attemptId: "att_spec_1",
+        capabilities: ["observe", "answer", "send"],
+        inputEnabled: true,
+        pendingApprovals: [{ ref: ask, title: "要保留末尾换行吗？" }],
+      },
+    ],
+    runHeader({ status: "awaiting_user", unresolvedRequests: 1 }),
+  );
+
+  const actual = {
+    emptyAnswer: managementCommands(view, { type: "answer", requestRef: ask, text: "" }),
+    blankAnswer: managementCommands(view, { type: "answer", requestRef: ask, text: "   " }),
+    emptySend: managementCommands(view, { type: "sendMember", paneId: "pane_spec", text: "" }),
+    blankSend: managementCommands(view, { type: "sendMember", paneId: "pane_spec", text: "   " }),
+    // 有内容的回答与补充照常产生命令。
+    realAnswer: managementCommands(view, { type: "answer", requestRef: ask, text: "保留" }),
+    realSend: managementCommands(view, { type: "sendMember", paneId: "pane_spec", text: "补充" }),
+  };
+  assert.deepEqual(actual, {
+    emptyAnswer: [],
+    blankAnswer: [],
+    emptySend: [],
+    blankSend: [],
+    realAnswer: [{ type: "request.answer", runId: "run_1", request: ask, text: "保留" }],
+    realSend: [
+      {
+        type: "member.send",
+        runId: "run_1",
+        nodeId: "spec",
+        attemptId: "att_spec_1",
+        paneId: "pane_spec",
+        text: "补充",
+      },
+    ],
+  });
+});
+
+test("frontend_client_subscribes_from_snapshot_and_dedupes", async () => {
+  const snapshot = snapshotFixture({ lastSeq: 5 });
+  const permit = requestRef();
+  const toolEntry = { id: "e2", kind: "tool", text: "读取 src/export/a.ts", time: "10:06", source: "member", progress: true };
+  const events = [
+    backendEvent(6, "pane.entry", { paneId: "pane_implement", entry: toolEntry }),
+    // 同一 eventId 重复投递：必须去重。
+    backendEvent(6, "pane.entry", { paneId: "pane_implement", entry: toolEntry }),
+    backendEvent(7, "request.created", {
+      paneId: "pane_implement",
+      requestRef: permit,
+      text: "写入 src/export/a.ts",
+      command: "edit src/export/a.ts",
+      scope: "D:\\work",
+    }),
+    backendEvent(
+      8,
+      "scope.denied",
+      {
+        paneId: "pane_implement",
+        nativeId: "call_9",
+        operation: "write",
+        target: "src/other.ts",
+        reason: "outside the node's write scope",
+        repeated: false,
+      },
+      { origin: "host" },
+    ),
+    backendEvent(9, "run.status", { status: "awaiting_user" }, { origin: "scheduler", source: "backend" }),
+    // 路由不完整的请求事件：计入 rejected，不进管理区，也不挡住后面的序号。
+    backendEvent(10, "request.created", { paneId: "pane_implement", requestRef: requestRef({ nativeId: "" }), text: "坏请求" }),
+    backendEvent(11, "run.finished", { runId: "run_1", status: "completed" }, { origin: "scheduler", source: "backend" }),
+  ];
+  const transport = fakeTransport(snapshot, events);
+  const client = new FrontendClient(transport);
+
+  const opened = await client.open();
+  assert.equal(opened.lastSeq, 5);
+  assert.deepEqual(transport.calls.subscribe, [5]);
+  transport.deliver();
+  // 以“运行已结束”为准：坏事件（序号 10）被拒后不计数，事件数不是稳定的等待条件。
+  await client.waitFor(() => client.finished !== null);
+
+  const view = client.view;
+  const pane = view.panes[0];
+  const actual = {
+    entries: pane.entries.map((entry) => entry.text),
+    lastKind: pane.entries.at(-1).kind,
+    pending: listApprovals(view).length,
+    runStatus: view.run.status,
+    // 运行结束不清空管理区：请求只有被决定或过期才离开。
+    unresolved: view.run.unresolvedRequests,
+    viewLastSeq: view.lastSeq,
+    finished: client.finished?.runId,
+    duplicates: client.stats.duplicates,
+    rejected: client.stats.rejected,
+    commands: transport.calls.execute.length,
+    source: pane.source,
+  };
+  assert.deepEqual(actual, {
+    entries: [
+      "开始写导出",
+      "读取 src/export/a.ts",
+      "宿主拒绝 write src/other.ts · outside the node's write scope",
+    ],
+    lastKind: "denial",
+    pending: 1,
+    runStatus: "completed",
+    unresolved: 1,
+    viewLastSeq: 11,
+    finished: "run_1",
+    duplicates: 1,
+    rejected: 1,
+    commands: 0,
+    source: "structured",
+  });
+  await client.close();
+});
+
+test("browsing_and_subscribing_send_zero_commands", async () => {
+  const transport = fakeTransport(snapshotFixture(), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+
+  client.browse({ type: "scroll", paneId: "pane_implement", delta: 2 });
+  client.browse({ type: "search", paneId: "pane_implement", query: "导出" });
+  client.browse({ type: "expand", paneId: "pane_implement" });
+  client.browse({ type: "focusPane", paneId: "pane_implement" });
+  const pane = client.view.panes[0];
+  const afterBrowsing = {
+    commands: transport.calls.execute.length,
+    scrollOffset: pane.scrollOffset,
+    search: pane.search,
+    expanded: pane.expanded,
+    inputEnabled: pane.inputEnabled,
+  };
+  assert.deepEqual(afterBrowsing, {
+    commands: 0,
+    scrollOffset: 2,
+    search: "导出",
+    expanded: true,
+    inputEnabled: false,
+  });
+
+  // 成员输入默认关闭：直接发送不产生命令。
+  const hidden = await client.act({ type: "sendMember", paneId: "pane_implement", text: "不应该发出" });
+  assert.deepEqual(hidden, []);
+  assert.equal(transport.calls.execute.length, 0);
+  await client.close();
+});
+
+test("event_gap_forces_a_snapshot_reload", async () => {
+  const first = snapshotFixture({ lastSeq: 5, revision: 3 });
+  const reloaded = snapshotFixture({
+    lastSeq: 8,
+    revision: 4,
+    // 快照是权威数据：序号 6 的消息已经包含在里面。
+    panes: [
+      paneSnapshot({
+        entries: [
+          { id: "e1", kind: "message", text: "开始写导出", time: "10:00", source: "member", progress: true },
+          { id: "e2", kind: "message", text: "第一条", time: "10:06", source: "member", progress: true },
+        ],
+        lastProgressAt: "10:06",
+      }),
+      paneSnapshot({
+        paneId: "pane_cases",
+        nodeId: "cases",
+        role: "test-author",
+        source: "result-only",
+        capabilities: ["observe"],
+        entries: [],
+        lastProgressAt: null,
+      }),
+    ],
+  });
+  const transport = fakeTransport(first, [
+    backendEvent(6, "pane.entry", {
+      paneId: "pane_implement",
+      entry: { id: "e2", kind: "message", text: "第一条", time: "10:06", source: "member", progress: true },
+    }),
+    // 7、8 缺失：客户端不能把 9 直接接在 6 后面。
+    backendEvent(9, "pane.status", { paneId: "pane_cases", status: "running" }),
+  ]);
+  transport.snapshots = [first, reloaded];
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  await client.waitFor(() => client.view.panes[1]?.status === "running");
+
+  assert.equal(client.stats.reloads, 1);
+  // 重连从新快照的序号开始，而不是从旧序号重放。
+  assert.deepEqual(transport.calls.subscribe, [5, 8]);
+  assert.equal(client.snapshot.revision, 4);
+  assert.equal(client.view.panes.length, 2);
+  assert.equal(client.view.panes[1].status, "running");
+  assert.equal(client.view.panes[0].entries.at(-1).text, "第一条");
+  await client.close();
+});
+
+test("duplicate_command_id_is_sent_once_and_rejection_keeps_the_view", async () => {
+  const permit = requestRef();
+  const snapshot = snapshotFixture({
+    run: runHeader({ status: "awaiting_user", unresolvedRequests: 1 }),
+    panes: [
+      paneSnapshot({
+        status: "awaiting_permission",
+        pendingApprovals: [{ ref: permit, title: "写入 src/export/a.ts", command: "edit src/export/a.ts" }],
+      }),
+    ],
+    requests: [
+      {
+        request: permit,
+        paneId: "pane_implement",
+        kind: "permit",
+        text: "写入 src/export/a.ts",
+        command: "edit src/export/a.ts",
+        scope: null,
+        status: "pending",
+      },
+    ],
+  });
+  const transport = fakeTransport(snapshot, []);
+  transport.setReceipt(() => ({ status: "rejected", detail: "request is not pending" }));
+  const client = new FrontendClient(transport);
+  await client.open();
+
+  const receipts = await client.act({ type: "approve", requestRef: permit });
+  const again = await client.send({
+    type: "request.approve",
+    runId: "run_1",
+    request: permit,
+    commandId: receipts[0].commandId,
+  });
+  const actual = {
+    executed: transport.calls.execute.length,
+    status: receipts[0].status,
+    sameReceipt: again.commandId === receipts[0].commandId,
+    stillPending: listApprovals(client.view).length,
+    routedRequest:
+      requestKey(transport.calls.execute[0].payload.request) === requestKey(permit),
+    envelope: {
+      keys: Object.keys(transport.calls.execute[0]).sort(),
+      type: transport.calls.execute[0].type,
+      projectId: transport.calls.execute[0].projectId,
+      sameCommandId: transport.calls.execute[0].commandId === receipts[0].commandId,
+    },
+  };
+  assert.deepEqual(actual, {
+    executed: 1,
+    status: "rejected",
+    sameReceipt: true,
+    stillPending: 1,
+    routedRequest: true,
+    envelope: {
+      keys: ["commandId", "payload", "projectId", "type"],
+      type: "request.approve",
+      projectId: "proj_1",
+      sameCommandId: true,
+    },
+  });
+  await client.close();
+});
+
+test("terminal_pane_requires_a_takeover_lease_for_input", () => {
+  const terminal = paneSnapshot({
+    paneId: "pane_term",
+    nodeId: "cases",
+    attemptId: "att_cases_1",
+    sessionId: "sess_cases",
+    role: "test-author",
+    source: "terminal",
+    attach: "observing",
+    capabilities: ["observe", "takeover"],
+    entries: [],
+    lastProgressAt: null,
+    screen: { columns: 40, rows: 3, lines: ["$ hello", "world", ""], alternateScreen: false },
+  });
+
+  let state = createTerminalPane(terminal);
+  // 只读观察：任何输入都不产生命令。
+  assert.deepEqual(terminalCommands(state, { type: "input", data: "ls\r" }), []);
+
+  state = reduceTerminalPane(
+    state,
+    backendEvent(6, "terminal.takeover", { paneId: "pane_term", operator: "alice" }, { origin: "user", source: "terminal" }),
+  );
+  assert.deepEqual(terminalCommands(state, { type: "input", data: "ls\r" }), [
+    { type: "terminal.input", runId: "run_1", paneId: "pane_term", operator: "alice", data: "ls\r" },
+  ]);
+  assert.deepEqual(terminalCommands(state, { type: "resize", columns: 80, rows: 10 }), [
+    { type: "terminal.resize", runId: "run_1", paneId: "pane_term", columns: 80, rows: 10 },
+  ]);
+
+  state = reduceTerminalPane(
+    state,
+    backendEvent(7, "terminal.released", { paneId: "pane_term" }, { origin: "user", source: "terminal" }),
+  );
+  assert.deepEqual(terminalCommands(state, { type: "input", data: "ls\r" }), []);
+  assert.deepEqual(terminalCommands(state, { type: "detach" }), [
+    { type: "terminal.detach", runId: "run_1", paneId: "pane_term" },
+  ]);
+  // 租约释放后回到只读观察；只有断开连接才变成未连接。
+  assert.equal(state.attach, "observing");
+  assert.equal(state.operator, null);
+  const detached = reduceTerminalPane(state, backendEvent(8, "terminal.detached", { paneId: "pane_term" }));
+  assert.equal(detached.attach, "detached");
+  // 其他窗格的事件不影响本窗格。
+  const untouched = reduceTerminalPane(state, backendEvent(9, "terminal.takeover", { paneId: "pane_other", operator: "bob" }));
+  assert.equal(untouched.attach, "observing");
+
+  // 无法解析的终端提示只显示人工接管状态，不伪造结构化请求。
+  const manual = createTerminalPane({ ...terminal, manualTakeover: true });
+  const lines = renderTerminalPane(manual, { columns: 40, rows: 6 });
+  const view = createViewState([{ ...pane("pane_term", "test-author"), source: "terminal", attach: "observing", manualTakeover: true }]);
+  const actual = {
+    banner: lines[0].includes("人工接管"),
+    showsScreen: lines.some((line) => line.includes("$ hello")),
+    inputBlocked: terminalCommands(manual, { type: "input", data: "y" }),
+    synthesizedRequests: listApprovals(view).length,
+  };
+  assert.deepEqual(actual, {
+    banner: true,
+    showsScreen: true,
+    inputBlocked: [],
+    synthesizedRequests: 0,
+  });
+});
+
+test("view_renders_header_identity_and_capability_limits", () => {
+  const terminal = paneSnapshot({
+    paneId: "pane_term",
+    nodeId: "cases",
+    attemptId: "att_cases_1",
+    sessionId: "sess_cases",
+    role: "test-author",
+    source: "terminal",
+    attach: "observing",
+    capabilities: ["observe", "takeover"],
+    entries: [],
+    lastProgressAt: null,
+    screen: { columns: 40, rows: 3, lines: ["$ hello", "world", ""], alternateScreen: false },
+  });
+  const resultOnly = paneSnapshot({
+    paneId: "pane_spec",
+    nodeId: "spec",
+    attemptId: "att_spec_1",
+    sessionId: "sess_spec",
+    role: "analysis",
+    source: "result-only",
+    capabilities: ["observe"],
+    entries: [],
+    lastProgressAt: null,
+  });
+  const view = viewFromSnapshot(
+    snapshotFixture({
+      run: runHeader({ status: "awaiting_user", unresolvedRequests: 1 }),
+      panes: [paneSnapshot(), resultOnly, { ...terminal, manualTakeover: true }],
+    }),
+  );
+  const frame = renderView(view, { columns: 160, rows: 24 });
+  const text = frame.lines.join("\n");
+  const narrow = renderView(view, { columns: 40, rows: 12 });
+  const legacy = renderView(createViewState([pane("pane_A", "spec")]), { columns: 40, rows: 12 });
+  const legacyText = legacy.lines.join("\n");
+
+  const actual = {
+    headerRun: frame.lines[0].includes("run_1") && frame.lines[0].includes("awaiting_user"),
+    headerPending: frame.lines[0].includes("未决请求 1"),
+    headerWorkspace: frame.lines[1].includes("D:\\work"),
+    headerLead: frame.lines[1].includes("DeepSeek Harness"),
+    headerMember: frame.lines[1].includes("OpenCode") && frame.lines[1].includes("magpie/m"),
+    sources: ["结构化", "仅结果", "终端"].every((label) => text.includes(label)),
+    identity: ["run run_1", "node implement", "attempt att_impl_1", "agent cand_opencode"].every((id) => text.includes(id)),
+    terminalObserve: text.includes("只读观察"),
+    terminalScreen: text.includes("$ hello"),
+    manualNotice: text.includes("未生成结构化请求"),
+    structuredEntry: text.includes("开始写导出"),
+    narrowKeepsPanes: narrow.panes.length,
+    legacyUnknownIdentity: legacyText.includes("未知"),
+    legacyHeader: legacy.lines[0].startsWith("B-O-S-S  panes=1"),
+  };
+  assert.deepEqual(actual, {
+    headerRun: true,
+    headerPending: true,
+    headerWorkspace: true,
+    headerLead: true,
+    headerMember: true,
+    sources: true,
+    identity: true,
+    terminalObserve: true,
+    terminalScreen: true,
+    manualNotice: true,
+    structuredEntry: true,
+    narrowKeepsPanes: 3,
+    legacyUnknownIdentity: true,
+    legacyHeader: true,
+  });
+});
+
+test("relationships_show_lead_members_dependencies_attempts_and_artifacts", () => {
+  const snapshot = snapshotFixture();
+  const nodes = buildNodeRelationships(snapshot);
+  const implement = nodes.find((node) => node.nodeId === "implement");
+  const text = renderRelationships(snapshot).join("\n");
+  const actual = {
+    dependsOn: implement.dependsOn,
+    attemptIds: implement.attemptIds,
+    artifactIds: implement.artifactIds,
+    mentionsLead: text.includes("DeepSeek Harness"),
+    mentionsMember: text.includes("OpenCode"),
+    mentionsEdge: text.includes("spec") && text.includes("implement") && text.includes("等待上游"),
+    mentionsAttempt: text.includes("att_impl_1"),
+    mentionsArtifact: text.includes("src/export/a.ts"),
+  };
+  assert.deepEqual(actual, {
+    dependsOn: ["spec"],
+    attemptIds: ["att_impl_1"],
+    artifactIds: ["art_1"],
+    mentionsLead: true,
+    mentionsMember: true,
+    mentionsEdge: true,
+    mentionsAttempt: true,
+    mentionsArtifact: true,
+  });
+});
+
+test("expired_request_leaves_the_management_area", () => {
+  const permit = requestRef();
+  let view = createViewState(
+    [{ ...pane("pane_impl", "implementation"), pendingApprovals: [{ ref: permit, title: "写入" }] }],
+    runHeader({ status: "awaiting_user", unresolvedRequests: 1 }),
+  );
+  view = reduceView(view, {
+    type: "request.expired",
+    paneId: "pane_impl",
+    requestRef: permit,
+    reason: "连接已断开",
+    time: "10:10",
+  });
+  const paneView = view.panes[0];
+  assert.deepEqual(
+    {
+      pending: listApprovals(view).length,
+      entry: paneView.entries.at(-1).text,
+      source: paneView.entries.at(-1).source,
+      status: paneView.status,
+    },
+    { pending: 0, entry: "请求已过期：连接已断开", source: "host", status: "running" },
+  );
+});
+
+test("terminal_takeover_is_explicit_and_capability_gated", () => {
+  const terminal = paneSnapshot({
+    paneId: "pane_term",
+    nodeId: "cases",
+    attemptId: "att_cases_1",
+    sessionId: "sess_cases",
+    role: "test-author",
+    source: "terminal",
+    attach: "observing",
+    capabilities: ["observe", "takeover"],
+    entries: [],
+    lastProgressAt: null,
+    screen: { columns: 40, rows: 3, lines: ["$ hello", "world", ""], alternateScreen: false },
+  });
+  const observing = createTerminalPane(terminal);
+  const held = reduceTerminalPane(
+    observing,
+    backendEvent(6, "terminal.takeover", { paneId: "pane_term", operator: "alice" }, { origin: "user", source: "terminal" }),
+  );
+  const detached = reduceTerminalPane(observing, backendEvent(7, "terminal.detached", { paneId: "pane_term" }));
+  const observeOnly = createTerminalPane({ ...terminal, capabilities: ["observe"] });
+
+  const actual = {
+    requestTakeover: terminalCommands(observing, { type: "takeover", operator: "alice" }),
+    takeoverWithoutOperator: terminalCommands(observing, { type: "takeover", operator: "" }),
+    release: terminalCommands(held, { type: "release" }),
+    secondTakeover: terminalCommands(held, { type: "takeover", operator: "bob" }),
+    attach: terminalCommands(detached, { type: "attach" }),
+    takeoverWhileDetached: terminalCommands(detached, { type: "takeover", operator: "alice" }),
+    detachWhileDetached: terminalCommands(detached, { type: "detach" }),
+    observeOnlyTakeover: terminalCommands(observeOnly, { type: "takeover", operator: "alice" }),
+    browsing: terminalCommands(held, { type: "scroll", delta: 1 }),
+    anonymousLeaseIgnored: reduceTerminalPane(
+      observing,
+      backendEvent(8, "terminal.takeover", { paneId: "pane_term" }, { origin: "user", source: "terminal" }),
+    ).attach,
+    releasedIdentity: [held.attach, held.operator],
+  };
+  assert.deepEqual(actual, {
+    requestTakeover: [{ type: "terminal.takeover", runId: "run_1", paneId: "pane_term", operator: "alice" }],
+    takeoverWithoutOperator: [],
+    release: [{ type: "terminal.release", runId: "run_1", paneId: "pane_term", operator: "alice" }],
+    secondTakeover: [],
+    attach: [{ type: "terminal.attach", runId: "run_1", paneId: "pane_term" }],
+    takeoverWhileDetached: [],
+    detachWhileDetached: [],
+    observeOnlyTakeover: [],
+    browsing: [],
+    anonymousLeaseIgnored: "observing",
+    releasedIdentity: ["taken-over", "alice"],
+  });
+});
+
+test("transport_failure_is_reported_as_unknown", async () => {
+  const transport = fakeTransport(snapshotFixture(), []);
+  transport.execute = async () => {
+    throw new Error("pipe closed");
+  };
+  const client = new FrontendClient(transport);
+  await client.open();
+
+  const receipt = await client.send({ type: "delivery.approve", runId: "run_1" });
+  assert.deepEqual(
+    { type: receipt.type, status: receipt.status, detail: receipt.detail, completedAt: receipt.completedAt },
+    { type: "delivery.approve", status: "unknown", detail: "pipe closed", completedAt: null },
+  );
+  await client.close();
+});
+
+test("client_rejects_a_snapshot_it_cannot_trust", async () => {
+  // 契约版本不一致：拒绝连接。
+  const wrongVersion = new FrontendClient(fakeTransport(snapshotFixture({ contractVersion: 2 }), []));
+  await assert.rejects(wrongVersion.open(), /contractVersion/);
+
+  // 请求的会话不属于它声称的窗格：拒绝连接。
+  const crossed = snapshotFixture({
+    requests: [
+      {
+        request: requestRef({ sessionId: "sess_other" }),
+        paneId: "pane_implement",
+        kind: "permit",
+        text: "写入",
+        command: null,
+        scope: null,
+        status: "pending",
+      },
+    ],
+  });
+  const wrongOwner = new FrontendClient(fakeTransport(crossed, []));
+  await assert.rejects(wrongOwner.open(), /does not match owning pane/);
+
+  // 窗格缺少尝试标识：没有完整路由就不能显示成可控会话。
+  const noAttempt = snapshotFixture({ panes: [paneSnapshot({ attemptId: "" })] });
+  const incomplete = new FrontendClient(fakeTransport(noAttempt, []));
+  await assert.rejects(incomplete.open(), /panes\[0\]\.attemptId/);
+
+  // 健康的快照可以打开，且不会自行发出任何命令。
+  const healthy = fakeTransport(snapshotFixture(), []);
+  const client = new FrontendClient(healthy);
+  await client.open();
+  assert.equal(healthy.calls.execute.length, 0);
+  await client.close();
+});
+
+test("capability_limits_gate_commands", () => {
+  const permit = requestRef();
+  const observeOnly = createViewState(
+    [
+      {
+        ...pane("pane_impl", "implementation"),
+        runId: "run_1",
+        attemptId: "att_impl_1",
+        agentId: "cand_opencode",
+        source: "result-only",
+        capabilities: ["observe"],
+        pendingApprovals: [{ ref: permit, title: "写入" }],
+      },
+    ],
+    runHeader(),
+  );
+  const full = createViewState(
+    [
+      {
+        ...pane("pane_impl", "implementation"),
+        runId: "run_1",
+        attemptId: "att_impl_1",
+        agentId: "cand_opencode",
+        source: "structured",
+        capabilities: ["observe", "approve", "answer", "stop", "revoke", "retry", "send"],
+        canSend: true,
+      },
+    ],
+    runHeader(),
+  );
+
+  const actual = {
+    observeOnlyApprove: managementCommands(observeOnly, { type: "approve", requestRef: permit }),
+    observeOnlyStop: managementCommands(observeOnly, { type: "stop", paneId: "pane_impl" }),
+    fullStop: managementCommands(full, { type: "stop", paneId: "pane_impl" }),
+    sendWhileDisabled: managementCommands(full, { type: "sendMember", paneId: "pane_impl", text: "x" }),
+    enableInput: managementCommands(full, { type: "toggleMemberInput", paneId: "pane_impl" }),
+  };
+  assert.deepEqual(actual, {
+    observeOnlyApprove: [],
+    observeOnlyStop: [],
+    fullStop: [
+      { type: "attempt.stop", runId: "run_1", nodeId: "implementation", attemptId: "att_impl_1", paneId: "pane_impl" },
+    ],
+    sendWhileDisabled: [],
+    enableInput: [
+      { type: "member.input.enable", runId: "run_1", nodeId: "implementation", attemptId: "att_impl_1", paneId: "pane_impl", enabled: true },
+    ],
+  });
+
+  const enabled = reduceView(full, { type: "memberInput", paneId: "pane_impl", enabled: true });
+  assert.deepEqual(managementCommands(enabled, { type: "sendMember", paneId: "pane_impl", text: "x" }), [
+    { type: "member.send", runId: "run_1", nodeId: "implementation", attemptId: "att_impl_1", paneId: "pane_impl", text: "x" },
+  ]);
+  // 旧式窗格没有能力记录：仍按完整路由产生命令，由后端复核。
+  const legacy = createViewState([
+    { ...pane("pane_impl", "implementation"), runId: "run_1", attemptId: "att_impl_1" },
+  ]);
+  assert.equal(managementCommands(legacy, { type: "stop", paneId: "pane_impl" }).length, 1);
+
+  // 路由不完整的命令在离开前端之前就被拦下。
+  assert.throws(
+    () => clientCommandCheck({ type: "attempt.stop", runId: "run_1", nodeId: "implementation", attemptId: "", paneId: "pane_impl" }),
+    /attempt\.stop.*attemptId/,
+  );
+  assert.throws(
+    () => clientCommandCheck({ type: "request.approve", runId: "run_1", request: requestRef({ nativeId: "" }) }),
+    /request\.approve.*nativeId/,
+  );
+});
+
+test("client_routes_terminal_input_only_under_a_lease", async () => {
+  const terminal = paneSnapshot({
+    paneId: "pane_term",
+    nodeId: "cases",
+    attemptId: "att_cases_1",
+    sessionId: "sess_cases",
+    role: "test-author",
+    source: "terminal",
+    attach: "observing",
+    capabilities: ["observe", "takeover"],
+    entries: [],
+    lastProgressAt: null,
+    screen: { columns: 40, rows: 2, lines: ["$ ", ""], alternateScreen: false },
+  });
+  const transport = fakeTransport(snapshotFixture({ panes: [terminal] }), [
+    backendEvent(6, "terminal.takeover", { paneId: "pane_term", operator: "alice" }, { origin: "user", source: "terminal" }),
+    backendEvent(
+      7,
+      "pane.screen",
+      { paneId: "pane_term", screen: { columns: 40, rows: 2, lines: ["$ ls", "a.txt"], alternateScreen: false } },
+      { source: "terminal" },
+    ),
+  ]);
+  const client = new FrontendClient(transport);
+  await client.open();
+
+  // 事件还没放行：此时只有快照里的只读观察状态。
+  const before = await client.terminal("pane_term", { type: "input", data: "ls\r" });
+  transport.deliver();
+  await client.waitFor(() => client.stats.events === 2);
+  const after = await client.terminal("pane_term", { type: "input", data: "ls\r" });
+  const paneView = client.view.panes[0];
+  const actual = {
+    before: before.length,
+    after: after.map((receipt) => receipt.type),
+    executed: transport.calls.execute.length,
+    operator: transport.calls.execute[0]?.payload.operator,
+    screen: paneView.screen?.lines,
+    attach: paneView.attach,
+  };
+  assert.deepEqual(actual, {
+    before: 0,
+    after: ["terminal.input"],
+    executed: 1,
+    operator: "alice",
+    screen: ["$ ls", "a.txt"],
+    attach: "taken-over",
+  });
+  await client.close();
+});
+
+test("request_events_keep_the_management_area_consistent", () => {
+  const permit = requestRef();
+  const ask = requestRef({ kind: "ask", nativeId: "9" });
+  let view = viewFromSnapshot(snapshotFixture());
+  const created = {
+    eventId: "evt_6",
+    seq: 6,
+    time: "10:06",
+    origin: "member",
+    source: "structured",
+    kind: "request.created",
+    payload: {
+      paneId: "pane_implement",
+      requestRef: permit,
+      text: "写入 src/export/a.ts",
+      command: "edit src/export/a.ts",
+      scope: null,
+    },
+  };
+  const counts = () => ({
+    pending: listApprovals(view).length,
+    unresolved: view.run.unresolvedRequests,
+  });
+
+  // 同一请求被两条事件重复登记：管理区只出现一次，计数只加一次。
+  view = applyBackendEvent(view, created);
+  view = applyBackendEvent(view, { ...created, eventId: "evt_7", seq: 7 });
+  const afterCreated = counts();
+
+  view = applyBackendEvent(
+    view,
+    backendEvent(8, "request.decided", { paneId: "pane_implement", requestRef: permit, decision: "approve" }),
+  );
+  const afterDecided = counts();
+
+  view = applyBackendEvent(
+    view,
+    backendEvent(9, "request.created", { paneId: "pane_implement", requestRef: ask, text: "要保留末尾换行吗？" }),
+  );
+  view = applyBackendEvent(
+    view,
+    backendEvent(10, "request.expired", { paneId: "pane_implement", requestRef: ask, reason: "连接已断开" }),
+  );
+  const afterExpired = counts();
+
+  // 路由不完整的请求事件：视图原样返回，连本地修订号都不变。
+  const incomplete = backendEvent(11, "request.created", {
+    paneId: "pane_implement",
+    requestRef: requestRef({ attemptId: "" }),
+    text: "坏请求",
+  });
+  const unchanged = applyBackendEvent(view, incomplete) === view;
+  // 旧字段名 payload.request 不再被读取：事件原样返回，不进管理区。
+  const legacyField =
+    applyBackendEvent(view, {
+      ...created,
+      eventId: "evt_legacy",
+      seq: 99,
+      payload: { paneId: "pane_implement", request: permit, text: "旧字段" },
+    }) === view;
+
+  // 后端在 run.status 里给出的未决数是权威值。
+  view = applyBackendEvent(
+    view,
+    backendEvent(12, "run.status", { status: "completed", unresolvedRequests: 0 }, { origin: "scheduler", source: "backend" }),
+  );
+  const actual = {
+    afterCreated,
+    afterDecided,
+    afterExpired,
+    unchanged,
+    legacyField,
+    afterStatus: { ...counts(), status: view.run.status },
+  };
+  assert.deepEqual(actual, {
+    afterCreated: { pending: 1, unresolved: 1 },
+    afterDecided: { pending: 0, unresolved: 0 },
+    afterExpired: { pending: 0, unresolved: 0 },
+    unchanged: true,
+    legacyField: true,
+    afterStatus: { pending: 0, unresolved: 0, status: "completed" },
+  });
+});
+
+test("event_dedupe_window_is_bounded", async () => {
+  const events = Array.from({ length: 600 }, (_, index) =>
+    backendEvent(index + 1, "pane.heartbeat", { paneId: "pane_implement" }),
+  );
+  const transport = fakeTransport(snapshotFixture({ lastSeq: 0 }), events);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  await client.waitFor(() => client.stats.events === 600);
+
+  // 最老的事件标识已被淘汰；重放它时由序号拦住，不会再次应用。
+  transport.push(events[0]);
+  await client.waitFor(() => client.stats.stale === 1);
+  // 最新的事件仍在窗口内：按重复处理。
+  transport.push(events[599]);
+  await client.waitFor(() => client.stats.duplicates === 1);
+
+  const actual = {
+    events: client.stats.events,
+    stale: client.stats.stale,
+    duplicates: client.stats.duplicates,
+    entries: client.view.panes[0].entries.length,
+    lastSeq: client.view.lastSeq,
+  };
+  assert.deepEqual(actual, {
+    events: 600,
+    stale: 1,
+    duplicates: 1,
+    entries: 1,
+    lastSeq: 600,
+  });
+  await client.close();
+});
+
+test("pane_entry_keeps_host_denial_kind", () => {
+  const view = viewFromSnapshot(snapshotFixture());
+  const denial = {
+    id: "e9",
+    kind: "denial",
+    text: "宿主拒绝 write src/other.ts · outside the node's write scope",
+    time: "10:09",
+    source: "host:call_9",
+    progress: false,
+  };
+  const next = applyBackendEvent(
+    view,
+    backendEvent(6, "pane.entry", { paneId: "pane_implement", entry: denial }, { origin: "host" }),
+  );
+  const entry = next.panes[0].entries.at(-1);
+  assert.deepEqual(
+    { kind: entry.kind, source: entry.source, id: entry.id, progress: entry.progress, status: next.panes[0].status },
+    { kind: "denial", source: "host:call_9", id: "e9", progress: false, status: "running" },
+  );
+  // 没有来源的“拒绝”条目不能冒充宿主拒绝：原样返回，不进窗格。
+  const unsigned = applyBackendEvent(
+    view,
+    backendEvent(7, "pane.entry", { paneId: "pane_implement", entry: { ...denial, source: undefined } }),
+  );
+  assert.equal(unsigned, view);
+});
+
+test("unowned_requests_stay_in_the_management_area", async () => {
+  // Lead 转发或仅结果运行里的请求不属于任何窗格：仍然要能在管理区决定。
+  const ask = requestRef({ kind: "ask", nodeId: "spec", attemptId: "att_spec_1", sessionId: "sess_spec", nativeId: "3" });
+  const permit = requestRef();
+  const snapshot = snapshotFixture({
+    run: runHeader({ status: "awaiting_user", unresolvedRequests: 2 }),
+    panes: [],
+    requests: [
+      { request: ask, paneId: null, kind: "ask", text: "要保留末尾换行吗？", command: null, scope: null, status: "pending" },
+      { request: permit, paneId: null, kind: "permit", text: "运行一次语法检查", command: "node --check test/csv.test.cjs", scope: "C:/scripted", status: "pending" },
+    ],
+  });
+  const transport = fakeTransport(snapshot, []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  const view = client.view;
+
+  const answer = managementCommands(view, { type: "answer", requestRef: ask, text: "保留末尾换行" });
+  const approve = managementCommands(view, { type: "approve", requestRef: permit });
+  const wrongKind = managementCommands(view, { type: "approve", requestRef: ask });
+  const impostor = managementCommands(view, { type: "approve", requestRef: requestRef({ attemptId: "att_other" }) });
+  const receipts = await client.act({ type: "answer", requestRef: ask, text: "保留末尾换行" });
+
+  transport.push(backendEvent(6, "request.decided", { paneId: "", requestRef: ask, decision: "answer" }));
+  transport.push(backendEvent(7, "request.closed", { paneId: "", requestRef: permit, reason: "已由其他客户端处理" }, { origin: "host" }));
+  await client.waitFor(() => client.stats.events === 2);
+
+  assert.deepEqual(
+    {
+      panes: view.panes.length,
+      paneIds: listApprovals(view).map((approval) => approval.paneId),
+      answer,
+      approve,
+      wrongKind,
+      impostor,
+      receipts: receipts.map((receipt) => [receipt.type, receipt.status]),
+      pendingAfter: listApprovals(client.view).length,
+      unresolvedAfter: client.view.run.unresolvedRequests,
+      commands: transport.calls.execute.length,
+    },
+    {
+      panes: 0,
+      paneIds: [null, null],
+      answer: [{ type: "request.answer", runId: "run_1", request: ask, text: "保留末尾换行" }],
+      approve: [{ type: "request.approve", runId: "run_1", request: permit }],
+      wrongKind: [],
+      impostor: [],
+      receipts: [["request.answer", "completed"]],
+      pendingAfter: 0,
+      unresolvedAfter: 0,
+      commands: 1,
+    },
+  );
+  await client.close();
+});
+
+test("incomplete_pane_route_is_observe_only", async () => {
+  // 路由不完整的窗格只能只读：可以显示，但不能产生任何副作用命令。
+  const observeOnly = new FrontendClient(
+    fakeTransport(
+      snapshotFixture({
+        panes: [paneSnapshot({ attemptId: "", sessionId: "", agentId: "", capabilities: ["observe"] })],
+      }),
+      [],
+    ),
+  );
+  await observeOnly.open();
+  assert.deepEqual(managementCommands(observeOnly.view, { type: "stop", paneId: "pane_implement" }), []);
+  assert.deepEqual(managementCommands(observeOnly.view, { type: "revoke", paneId: "pane_implement" }), []);
+  assert.equal(observeOnly.view.panes[0].attemptId, "");
+  await observeOnly.close();
+
+  // 声称可控却没有完整路由：拒绝打开。
+  const controllable = new FrontendClient(
+    fakeTransport(snapshotFixture({ panes: [paneSnapshot({ attemptId: "", capabilities: ["observe", "stop"] })] }), []),
+  );
+  await assert.rejects(controllable.open(), /panes\[0\]\.attemptId/);
+
+  // 窗格里的请求不属于这个窗格的路由：拒绝打开。
+  const crossed = snapshotFixture({
+    panes: [paneSnapshot({ pendingApprovals: [{ ref: requestRef({ attemptId: "att_other" }), title: "写入" }] })],
+  });
+  await assert.rejects(new FrontendClient(fakeTransport(crossed, [])).open(), /panes\[0\]\.pendingApprovals\[0\]\.ref/);
+});
+
+test("snapshot_invalidation_reloads_and_resubscribes", async () => {
+  const first = snapshotFixture({ lastSeq: 5, revision: 3 });
+  const reloaded = snapshotFixture({
+    lastSeq: 6,
+    revision: 4,
+    panes: [
+      paneSnapshot(),
+      paneSnapshot({
+        paneId: "pane_cases",
+        nodeId: "cases",
+        attemptId: "att_cases_1",
+        sessionId: "sess_cases",
+        role: "test-author",
+        entries: [],
+        lastProgressAt: null,
+      }),
+    ],
+  });
+  const transport = fakeTransport(first, [
+    backendEvent(6, "snapshot.invalidated", { runId: "run_1" }, { origin: "backend", source: "backend" }),
+  ]);
+  transport.snapshots = [first, reloaded];
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  await client.waitFor(() => client.stats.reloads === 1);
+  transport.push(backendEvent(7, "pane.status", { paneId: "pane_cases", status: "running" }));
+  await client.waitFor(() => client.view.panes[1]?.status === "running");
+
+  assert.deepEqual(
+    {
+      subscribe: transport.calls.subscribe,
+      revision: client.snapshot.revision,
+      panes: client.view.panes.length,
+      reloadFailures: client.stats.reloadFailures,
+    },
+    { subscribe: [5, 6], revision: 4, panes: 2, reloadFailures: 0 },
+  );
+  await client.close();
+});
+
+test("start_run_reports_started_then_final_through_receipts", async () => {
+  const { startRun } = await import("../dist/frontend/cli-shell.js");
+  const command = { type: "run.start", graphId: "tg_1", baseFrom: null };
+
+  // (a) 完成回执：起始行来自 run.started 事件，结束状态来自回执。
+  {
+    const transport = fakeTransport(snapshotFixture(), [
+      backendEvent(
+        6,
+        "run.started",
+        { run: { runId: "run_2", graphId: "tg_1", revision: 1, status: "running", pendingRequests: [], createdAt: "2026-12-08T10:06:00.000Z" } },
+        { origin: "scheduler", source: "backend" },
+      ),
+    ]);
+    const inner = transport.execute.bind(transport);
+    transport.execute = async (cmd) => {
+      // 让订阅先把已排队的事件处理完，再回回执。
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return inner(cmd);
+    };
+    transport.setReceipt(() => ({
+      status: "completed",
+      result: { run: { runId: "run_2", graphId: "tg_1", revision: 1, daemonCount: 1, pendingRequests: [], status: "completed" } },
+    }));
+    const client = new FrontendClient(transport);
+    await client.open();
+    transport.deliver();
+    const started = [];
+    const outcome = await startRun(client, command, (run) => started.push(run));
+    assert.deepEqual(
+      {
+        started: started.map((run) => [run.runId, run.status, run.createdAt]),
+        runId: outcome.runId,
+        status: outcome.status,
+        executed: transport.calls.execute.length,
+      },
+      { started: [["run_2", "running", "2026-12-08T10:06:00.000Z"]], runId: "run_2", status: "completed", executed: 1 },
+    );
+    await client.close();
+  }
+
+  // (b) 正式后端：命令先被接受，结束状态随 run.finished 事件到达。
+  {
+    const transport = fakeTransport(snapshotFixture(), []);
+    transport.setReceipt(() => ({ status: "accepted", completedAt: null }));
+    const client = new FrontendClient(transport);
+    await client.open();
+    transport.deliver();
+    const started = [];
+    const pending = startRun(client, command, (run) => started.push(run.runId), 2_000);
+    transport.push(
+      backendEvent(6, "run.started", { run: { runId: "run_3", status: "running", pendingRequests: [] } }, { origin: "scheduler", source: "backend" }),
+    );
+    transport.push(backendEvent(7, "run.finished", { runId: "run_3", status: "blocked" }, { origin: "scheduler", source: "backend" }));
+    const outcome = await pending;
+    assert.deepEqual(
+      { started, runId: outcome.runId, status: outcome.status },
+      { started: ["run_3"], runId: "run_3", status: "blocked" },
+    );
+    await client.close();
+  }
+
+  // (c) 拒绝与未知：不产生起始行，直接报错。
+  for (const [status, detail] of [
+    ["rejected", "task graph must be confirmed before run"],
+    ["unknown", "pipe closed"],
+  ]) {
+    const transport = fakeTransport(snapshotFixture(), []);
+    transport.setReceipt(() => ({ status, detail }));
+    const client = new FrontendClient(transport);
+    await client.open();
+    const started = [];
+    await assert.rejects(
+      startRun(client, command, (run) => started.push(run.runId)),
+      new RegExp(detail),
+    );
+    assert.deepEqual(started, []);
+    await client.close();
+  }
+
+  // (d) 同一个客户端连续启动两次：第二次的起始行与结束状态都必须来自新运行。
+  {
+    const transport = fakeTransport(snapshotFixture(), []);
+    transport.setReceipt(() => ({ status: "accepted", completedAt: null }));
+    const client = new FrontendClient(transport);
+    await client.open();
+    transport.deliver();
+    const started = [];
+    const startedEvent = (seq, runId) =>
+      backendEvent(seq, "run.started", { run: { runId, status: "running", pendingRequests: [] } }, { origin: "scheduler", source: "backend" });
+    const finishedEvent = (seq, runId, status) =>
+      backendEvent(seq, "run.finished", { runId, status }, { origin: "scheduler", source: "backend" });
+
+    const first = startRun(client, command, (run) => started.push(run.runId), 2_000);
+    transport.push(startedEvent(6, "run_A"));
+    transport.push(finishedEvent(7, "run_A", "completed"));
+    const firstOutcome = await first;
+
+    const second = startRun(client, command, (run) => started.push(run.runId), 2_000);
+    transport.push(startedEvent(8, "run_B"));
+    transport.push(finishedEvent(9, "run_B", "blocked"));
+    const secondOutcome = await second;
+
+    assert.deepEqual(
+      {
+        started,
+        first: [firstOutcome.runId, firstOutcome.status],
+        second: [secondOutcome.runId, secondOutcome.status],
+      },
+      { started: ["run_A", "run_B"], first: ["run_A", "completed"], second: ["run_B", "blocked"] },
+    );
+    await client.close();
+  }
+});
+
+test("run_started_switches_the_view_to_the_new_run", () => {
+  const permitB = requestRef({ runId: "run_2", attemptId: "att_2", sessionId: "sess_2", nativeId: "1" });
+  const view = viewFromSnapshot(snapshotFixture());
+  const switched = applyBackendEvent(
+    view,
+    backendEvent(
+      6,
+      "run.started",
+      {
+        run: {
+          runId: "run_2",
+          graphId: "tg_1",
+          revision: 2,
+          status: "running",
+          pendingRequests: [{ request: permitB, text: "写入 b.ts", command: null }],
+        },
+      },
+      { origin: "scheduler", source: "backend" },
+    ),
+  );
+  // 同一事件重放：不重复登记请求，不重复计数。
+  const replayed = applyBackendEvent(
+    switched,
+    backendEvent(
+      7,
+      "run.started",
+      {
+        run: {
+          runId: "run_2",
+          graphId: "tg_1",
+          revision: 2,
+          status: "running",
+          pendingRequests: [{ request: permitB, text: "写入 b.ts", command: null }],
+        },
+      },
+      { origin: "scheduler", source: "backend" },
+    ),
+  );
+  const joined = applyBackendEvent(
+    replayed,
+    backendEvent(
+      8,
+      "pane.joined",
+      {
+        pane: paneSnapshot({
+          paneId: "pane_2",
+          runId: "run_2",
+          nodeId: "cases",
+          attemptId: "att_2",
+          sessionId: "sess_2",
+          agentId: "cand_opencode",
+          role: "test-author",
+          entries: [],
+          lastProgressAt: null,
+        }),
+      },
+      { origin: "scheduler", source: "backend" },
+    ),
+  );
+  // 还没有运行的项目收到 run.started：建立头部，窗格为空。
+  const fresh = applyBackendEvent(
+    viewFromSnapshot(snapshotFixture({ run: null, panes: [], nodes: [], requests: [] })),
+    backendEvent(6, "run.started", { run: { runId: "run_3", status: "running", pendingRequests: [] } }, { origin: "scheduler", source: "backend" }),
+  );
+
+  assert.deepEqual(
+    {
+      panesAfterStart: switched.panes.length,
+      active: switched.activePaneId,
+      header: [switched.run.runId, switched.run.graphId, switched.run.revision, switched.run.status, switched.run.unresolvedRequests],
+      unowned: switched.unowned.map((approval) => approval.ref.runId),
+      replayed: [replayed.unowned.length, replayed.run.unresolvedRequests],
+      panesAfterJoin: joined.panes.map((pane) => [pane.id, pane.runId, pane.status]),
+      approvals: listApprovals(joined).map((approval) => approval.paneId),
+      fresh: [fresh.run.runId, fresh.run.status, fresh.panes.length],
+    },
+    {
+      panesAfterStart: 0,
+      active: "",
+      header: ["run_2", "tg_1", 2, "running", 1],
+      unowned: ["run_2"],
+      replayed: [1, 1],
+      panesAfterJoin: [["pane_2", "run_2", "running"]],
+      approvals: [null],
+      fresh: ["run_3", "running", 0],
+    },
+  );
+});
+
+test("goal_wizard_runs_everything_through_commands", async () => {
+  const { runGoalWizard } = await import("../dist/cli/setup.js");
+  const permit = requestRef();
+  const delivered = snapshotFixture({
+    run: runHeader({ runId: "run_new", status: "completed", unresolvedRequests: 0 }),
+    panes: [],
+    nodes: [],
+    requests: [],
+    delivery: {
+      status: "pending",
+      pending: 1,
+      deletions: 0,
+      detail: "等待用户批准后写回",
+      items: [{ path: "a.ts", status: "ready", mode: "replace" }],
+    },
+  });
+  const runOnce = async (autoApprove) => {
+    const transport = fakeTransport(snapshotFixture(), []);
+    transport.snapshots = [snapshotFixture(), delivered];
+    const inner = transport.execute.bind(transport);
+    transport.execute = async (envelope) => {
+      if (envelope.type === "run.start") {
+        // 运行中冒出一个许可请求；回执在它被处理之后才到。
+        transport.push(
+          backendEvent(6, "request.created", {
+            paneId: "",
+            requestRef: permit,
+            text: "写入 a.ts",
+            command: "edit a.ts",
+            scope: null,
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return inner(envelope);
+    };
+    transport.setReceipt((envelope) => {
+      switch (envelope.type) {
+        case "task.create":
+          return { status: "completed", result: { task: { graphId: "tg_new", revision: 1, nodeCount: 1, state: "draft" } } };
+        case "task.confirm":
+          return { status: "completed", result: { plan: { graphId: "tg_new", revision: 1, hash: "h" } } };
+        case "run.start":
+          return { status: "completed", result: { run: { runId: "run_new", status: "completed", pendingRequests: [] } } };
+        case "request.approve":
+          return { status: "completed" };
+        case "delivery.approve":
+          return { status: "completed", result: { delivery: { status: "applied" } } };
+        default:
+          return { status: "rejected", detail: `unexpected ${envelope.type}` };
+      }
+    });
+    const client = new FrontendClient(transport);
+    await client.open();
+    transport.deliver();
+    const asked = [];
+    const prompt = async (question, fallback) => {
+      asked.push(question);
+      return fallback === "n" ? "y" : "";
+    };
+    const log = console.log;
+    console.log = () => {};
+    try {
+      await runGoalWizard(client, "修正一个错字", prompt, autoApprove, "single-edit");
+    } finally {
+      console.log = log;
+    }
+    const types = transport.calls.execute.map((envelope) => envelope.type);
+    await client.close();
+    return { types, asked: asked.length };
+  };
+
+  assert.deepEqual(
+    { interactive: await runOnce(false), automatic: await runOnce(true) },
+    {
+      interactive: {
+        types: ["task.create", "task.confirm", "run.start", "request.approve", "delivery.approve"],
+        asked: 2,
+      },
+      automatic: {
+        types: ["task.create", "task.confirm", "run.start", "request.approve", "delivery.approve"],
+        asked: 0,
+      },
+    },
+  );
+});
+
+
+const withTempDir = async (prefix) => {
+  const { mkdtemp } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  return mkdtemp(path.join(os.tmpdir(), prefix));
+};
+
+const legacyProjectState = (project, dataDir, runRoot) => {
+  const createdAt = "2026-12-08T09:00:00.000Z";
+  const permit = requestRef({
+    projectId: "proj_bridge",
+    runId: "run_legacy",
+    nodeId: "edit",
+    attemptId: "att_solo",
+    sessionId: "sess_solo",
+  });
+  return {
+    permit,
+    state: {
+      version: 1,
+      projectId: "proj_bridge",
+      root: project,
+      dataDir,
+      settings: { filePolicy: "auto", delegation: "auto", memberInput: false, concurrency: 2 },
+      agent: {
+        candidateId: "cand_opencode",
+        product: "OpenCode",
+        executable: "C:/opencode.exe",
+        argv: ["acp"],
+        transport: "acp",
+        version: "2.3.0",
+        profile: "default",
+        identityHash: "cand_opencode",
+        selectedAt: createdAt,
+        requestedModel: "magpie/m",
+      },
+      leadAgent: null,
+      daemon: { instanceId: "d1", createdAt },
+      graphs: {
+        tg_legacy: {
+          graphId: "tg_legacy",
+          revision: 1,
+          objective: "修正一个错字",
+          workspace: { root: project, mode: "files" },
+          constraints: {},
+          routing: { mode: "auto", pool: "" },
+          delegation: { mode: "auto", minimumWorkers: 1, workerNodes: ["edit"], distinctOwners: [] },
+          nodes: [
+            {
+              id: "edit",
+              title: "修改",
+              role: "lead",
+              instruction: "只改错字",
+              inputs: [],
+              outputs: [],
+              requiredCapabilities: [],
+              workspacePolicy: "files",
+              permissionProfile: "workspace-write",
+              acceptance: ["差异可审阅"],
+              readScopes: ["."],
+              writeScopes: ["."],
+              approvalOperations: [],
+              tempDir: "tmp/edit",
+            },
+          ],
+          edges: [],
+          finalAcceptance: { mode: "user", requiredEvidence: [] },
+          state: "confirmed",
+          hash: "hash",
+        },
+      },
+      runs: {
+        run_legacy: {
+          runId: "run_legacy",
+          graphId: "tg_legacy",
+          revision: 1,
+          status: "awaiting_user",
+          pendingRequests: [{ request: permit, text: "写入 readme.md", command: "edit readme.md" }],
+          createdAt,
+          mode: "live",
+          viewPath: path.join(runRoot, "view.json"),
+          fenceEvidence: ["fence:test"],
+        },
+      },
+    },
+  };
+};
+
+test("bridge_snapshot_of_a_legacy_run_is_valid_and_observe_only", async () => {
+  const { createInProcessBackend } = await import("../dist/frontend/bridge.js");
+  const { validateSnapshot } = await import("../dist/frontend/contracts.js");
+  const { saveProjectState } = await import("../dist/cli/settings.js");
+  const { mkdir, readFile, writeFile } = await import("node:fs/promises");
+  const path = await import("node:path");
+  const root = await withTempDir("boss-t13-bridge-");
+  const project = path.join(root, "project");
+  const dataDir = path.join(root, "data");
+  const runRoot = path.join(root, "run");
+  await mkdir(project, { recursive: true });
+  await mkdir(runRoot, { recursive: true });
+  const { permit, state } = legacyProjectState(project, dataDir, runRoot);
+  await saveProjectState(state);
+  // 旧式 view.json：窗格没有尝试、会话与 Agent 标识。
+  await writeFile(
+    path.join(runRoot, "view.json"),
+    JSON.stringify({
+      panes: [
+        {
+          id: "pane_lead",
+          role: "lead",
+          product: "OpenCode",
+          nodeId: "edit",
+          status: "awaiting_permission",
+          entries: [
+            { id: "pane_lead:1", kind: "message", text: "开始", time: "10:00", source: "member", progress: true },
+            { id: "pane_lead:2", kind: "denial", text: "宿主拒绝 write x", time: "10:01", source: "host:call_1", progress: false },
+            { id: "pane_lead:3", kind: "summary", text: "决定：approve", time: "10:02", source: "management", progress: true },
+          ],
+          lastProgressAt: "10:02",
+          pendingApprovals: [{ ref: permit, title: "写入 readme.md", command: "edit readme.md" }],
+          inputEnabled: false,
+          canSend: false,
+          scrollOffset: 0,
+          search: "",
+          expanded: false,
+        },
+      ],
+      activePaneId: "pane_lead",
+      focus: "transcript",
+      revision: 7,
+    }),
+    "utf8",
+  );
+
+  const client = new FrontendClient(createInProcessBackend({ root: project, dataDir }));
+  const snapshot = await client.open({ runId: "run_legacy" });
+  const pane = snapshot.panes[0];
+  const view = client.view;
+  const actual = {
+    problems: validateSnapshot(snapshot),
+    pane: {
+      source: pane.source,
+      attach: pane.attach,
+      capabilities: pane.capabilities,
+      attemptId: pane.attemptId,
+      agentId: pane.agentId,
+      runId: pane.runId,
+      pendingApprovals: pane.pendingApprovals.length,
+      entries: pane.entries.length,
+    },
+    header: {
+      runId: snapshot.run.runId,
+      status: snapshot.run.status,
+      unresolved: snapshot.run.unresolvedRequests,
+      workspace: snapshot.run.workspace,
+      member: snapshot.run.member?.product,
+      mode: snapshot.run.mode,
+    },
+    requests: snapshot.requests.map((request) => [request.paneId, request.kind, request.status, request.text]),
+    stop: managementCommands(view, { type: "stop", paneId: "pane_lead" }),
+    approve: managementCommands(view, { type: "approve", requestRef: permit }),
+    audit: snapshot.audit,
+    node: [snapshot.nodes[0].nodeId, snapshot.nodes[0].status, snapshot.nodes[0].paneIds],
+    project: [snapshot.project.projectId, snapshot.project.daemonCount],
+  };
+  assert.deepEqual(actual, {
+    problems: [],
+    pane: {
+      source: "structured",
+      attach: "detached",
+      capabilities: ["observe"],
+      attemptId: "",
+      agentId: "",
+      runId: "run_legacy",
+      pendingApprovals: 0,
+      entries: 3,
+    },
+    header: {
+      runId: "run_legacy",
+      status: "awaiting_user",
+      unresolved: 1,
+      workspace: project,
+      member: "OpenCode",
+      mode: "live",
+    },
+    requests: [[null, "permit", "pending", "写入 readme.md"]],
+    stop: [],
+    approve: [{ type: "request.approve", runId: "run_legacy", request: permit }],
+    audit: { denials: 1, decisions: 1, stops: null },
+    node: ["edit", "awaiting_user", ["pane_lead"]],
+    project: ["proj_bridge", 1],
+  });
+
+  // 决定经命令回执落到决定文件；后端按完整 RequestRef 复核。
+  const approved = await client.send({ type: "request.approve", runId: "run_legacy", request: permit });
+  const decisions = JSON.parse(await readFile(path.join(dataDir, "runs", "run_legacy", "decisions.json"), "utf8"));
+  const stale = await client.send({
+    type: "request.approve",
+    runId: "run_legacy",
+    request: requestRef({ projectId: "proj_bridge", runId: "run_legacy", nodeId: "edit", attemptId: "att_other", sessionId: "sess_solo" }),
+  });
+  const unsupported = await client.send({ type: "attempt.stop", runId: "run_legacy", nodeId: "edit", attemptId: "att_solo", paneId: "pane_lead" });
+  assert.deepEqual(
+    {
+      approved: approved.status,
+      queue: decisions.permitQueue,
+      stale: [stale.status, stale.detail],
+      unsupported: [unsupported.status, unsupported.detail],
+    },
+    {
+      approved: "completed",
+      queue: ["approve"],
+      stale: ["rejected", "request is not pending"],
+      unsupported: ["rejected", "attempt.stop is not supported by the in-process backend"],
+    },
+  );
+  await client.close();
+});
+
+test("bridge_keeps_a_failed_or_blocked_pane_from_showing_as_running", async () => {
+  // 契约的 PaneStatus 有七档，其中 failed / blocked 是后端补的：失败必须能与
+  // 成功区分，不得折叠。桥接读旧 view.json 时若只认前五档、把未知状态一律
+  // 映射成 running，用户看到的会是"成员还在跑"，而它其实已经失败了。
+  const { createInProcessBackend } = await import("../dist/frontend/bridge.js");
+  const { validateSnapshot } = await import("../dist/frontend/contracts.js");
+  const { saveProjectState } = await import("../dist/cli/settings.js");
+  const { mkdir, writeFile } = await import("node:fs/promises");
+  const path = await import("node:path");
+  const root = await withTempDir("boss-t13-bridge-status-");
+  const project = path.join(root, "project");
+  const dataDir = path.join(root, "data");
+  const runRoot = path.join(root, "run");
+  await mkdir(project, { recursive: true });
+  await mkdir(runRoot, { recursive: true });
+  const { state } = legacyProjectState(project, dataDir, runRoot);
+  await saveProjectState(state);
+  const bare = (id, status) => ({
+    id,
+    role: "worker",
+    product: "OpenCode",
+    nodeId: "edit",
+    status,
+    entries: [],
+    lastProgressAt: null,
+    pendingApprovals: [],
+    inputEnabled: false,
+    canSend: false,
+    scrollOffset: 0,
+    search: "",
+    expanded: false,
+  });
+  await writeFile(
+    path.join(runRoot, "view.json"),
+    JSON.stringify({
+      panes: [bare("pane_failed", "failed"), bare("pane_blocked", "blocked")],
+      activePaneId: "pane_failed",
+      focus: "transcript",
+      revision: 7,
+    }),
+    "utf8",
+  );
+
+  const client = new FrontendClient(createInProcessBackend({ root: project, dataDir }));
+  const snapshot = await client.open({ runId: "run_legacy" });
+
+  assert.deepEqual(
+    {
+      statuses: snapshot.panes.map((pane) => [pane.paneId, pane.status]),
+      // 折叠成 running 会让失败看起来像"还在跑"。
+      foldedToRunning: snapshot.panes.some((pane) => pane.status === "running"),
+      problems: validateSnapshot(snapshot),
+    },
+    {
+      statuses: [
+        ["pane_failed", "failed"],
+        ["pane_blocked", "blocked"],
+      ],
+      foldedToRunning: false,
+      problems: [],
+    },
+  );
+  await client.close();
+});
+
+test("bridge_runs_the_task_flow_through_commands", async () => {
+  const { createInProcessBackend } = await import("../dist/frontend/bridge.js");
+  const { startRun, legacyWatch } = await import("../dist/frontend/cli-shell.js");
+  const { validateSnapshot } = await import("../dist/frontend/contracts.js");
+  const { mkdir } = await import("node:fs/promises");
+  const path = await import("node:path");
+  const root = await withTempDir("boss-t13-flow-");
+  const project = path.join(root, "project");
+  const dataDir = path.join(root, "data");
+  await mkdir(project, { recursive: true });
+
+  const client = new FrontendClient(createInProcessBackend({ root: project, dataDir }));
+  const opened = await client.open();
+  const created = await client.send({ type: "task.create", template: "single-edit", goal: "修正一个错字" });
+  const graphId = created.result.task.graphId;
+  const stale = await client.send({ type: "task.confirm", graphId, revision: 99 });
+  const confirmed = await client.send({ type: "task.confirm", graphId, revision: created.result.task.revision });
+  const started = [];
+  const outcome = await startRun(client, { type: "run.start", graphId, baseFrom: null }, (run) => started.push(run));
+  const watched = legacyWatch(await client.reload({ runId: outcome.runId }));
+  const other = await client.send({ type: "task.create", template: "single-edit", goal: "另一个任务" });
+  const refused = await client.send({ type: "run.start", graphId: other.result.task.graphId, baseFrom: null });
+
+  assert.deepEqual(
+    {
+      opened: [opened.run, opened.panes.length, validateSnapshot(opened).length],
+      created: [created.status, created.result.daemonCount, created.result.task.nodeCount],
+      stale: [stale.status, stale.detail],
+      confirmed: [confirmed.status, confirmed.result.plan.graphId === graphId, confirmed.result.plan.hash.length],
+      started: started.map((run) => [run.runId === outcome.runId, run.status, run.pendingRequests.length]),
+      outcome: [outcome.runId.startsWith("run_"), outcome.status],
+      watched: {
+        runId: watched.runId === outcome.runId,
+        status: watched.status,
+        daemonCount: watched.daemonCount,
+        pending: watched.pendingRequests.length,
+        keys: Object.keys(watched).sort(),
+      },
+      refused: [refused.status, refused.detail],
+      events: client.stats.events,
+    },
+    {
+      opened: [null, 0, 0],
+      created: ["completed", 1, 1],
+      stale: ["rejected", "stale revision: expected 1, got 99"],
+      confirmed: ["completed", true, 64],
+      started: [[true, "awaiting_user", 1]],
+      outcome: [true, "awaiting_user"],
+      watched: {
+        runId: true,
+        status: "awaiting_user",
+        daemonCount: 1,
+        pending: 1,
+        keys: ["daemonCount", "daemonInstanceId", "graphId", "mode", "pendingRequests", "reason", "revision", "runId", "status"],
+      },
+      refused: ["rejected", "task graph must be confirmed before run"],
+      events: 1,
+    },
+  );
+  await client.close();
+});
+
+test("shell_projects_a_snapshot_to_the_legacy_watch_shape", async () => {
+  const { legacyWatch } = await import("../dist/frontend/cli-shell.js");
+  const permit = requestRef();
+  const snapshot = snapshotFixture({
+    run: runHeader({ status: "completed", unresolvedRequests: 1, reason: "ok" }),
+    requests: [
+      { request: permit, paneId: null, kind: "permit", text: "写入", command: "edit a.ts", scope: null, status: "pending" },
+    ],
+  });
+  const watched = legacyWatch(snapshot);
+  assert.deepEqual(
+    {
+      keys: Object.keys(watched).sort(),
+      runId: watched.runId,
+      pending: watched.pendingRequests,
+      delivery: watched.delivery,
+      panes: watched.view.panes,
+      showsHeader: watched.view.lines[0].includes("run_1"),
+      showsEntry: watched.view.lines.some((line) => line.includes("开始写导出")),
+    },
+    {
+      keys: ["daemonCount", "delivery", "graphId", "mode", "pendingRequests", "reason", "revision", "runId", "status", "view"],
+      runId: "run_1",
+      pending: [{ request: permit, text: "写入", command: "edit a.ts" }],
+      delivery: { pending: 1, deletions: 0, status: "pending", detail: "等待用户批准后写回" },
+      panes: 1,
+      showsHeader: true,
+      showsEntry: true,
+    },
+  );
+});
+
+test("commands_cross_the_transport_in_an_envelope", async () => {
+  const permit = requestRef();
+  const snapshot = snapshotFixture({
+    run: runHeader({ status: "awaiting_user", unresolvedRequests: 1 }),
+    panes: [
+      paneSnapshot({
+        status: "awaiting_permission",
+        pendingApprovals: [{ ref: permit, title: "写入 src/export/a.ts" }],
+      }),
+    ],
+    requests: [
+      {
+        request: permit,
+        paneId: "pane_implement",
+        kind: "permit",
+        text: "写入 src/export/a.ts",
+        command: null,
+        scope: null,
+        status: "pending",
+      },
+    ],
+  });
+
+  // 未打开快照：没有 projectId，不允许发送。
+  const closed = new FrontendClient(fakeTransport(snapshot, []));
+  await assert.rejects(closed.send({ type: "delivery.approve", runId: "run_1" }), /no project/);
+
+  const transport = fakeTransport(snapshot, []);
+  transport.setReceipt(() => ({ status: "failed", detail: "写回失败", code: "ERR_APPLY" }));
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  const [receipt] = await client.act({ type: "approve", requestRef: permit });
+  const envelope = transport.calls.execute[0];
+
+  // 重载失败后本地视图可能过期：拒绝发送，直到重新取到快照。
+  const healthy = transport.snapshot;
+  transport.snapshot = async () => {
+    throw new Error("disk gone");
+  };
+  transport.push(backendEvent(9, "run.status", { status: "running" }, { origin: "scheduler", source: "backend" }));
+  await client.waitFor(() => client.stale === true);
+  const refused = await client.send({ type: "delivery.reject", runId: "run_1" });
+  const executedWhileStale = transport.calls.execute.length;
+  transport.snapshot = healthy;
+  await client.reload();
+  const afterReload = client.stale;
+  const accepted = await client.send({ type: "delivery.reject", runId: "run_1" });
+
+  assert.deepEqual(
+    {
+      envelope: {
+        keys: Object.keys(envelope).sort(),
+        type: envelope.type,
+        projectId: envelope.projectId,
+        commandId: envelope.commandId === receipt.commandId,
+        payload: envelope.payload,
+      },
+      receipt: [receipt.status, receipt.detail, receipt.code],
+      refused: [refused.status, refused.detail],
+      executedWhileStale,
+      afterReload,
+      accepted: accepted.status,
+      executed: transport.calls.execute.length,
+    },
+    {
+      envelope: {
+        keys: ["commandId", "payload", "projectId", "type"],
+        type: "request.approve",
+        projectId: "proj_1",
+        commandId: true,
+        payload: { runId: "run_1", request: permit },
+      },
+      receipt: ["failed", "写回失败", "ERR_APPLY"],
+      refused: ["rejected", "snapshot is stale; reload required"],
+      executedWhileStale: 1,
+      afterReload: false,
+      accepted: "failed",
+      executed: 2,
+    },
+  );
+  await client.close();
+});
+
+test("input_state_is_mirrored_from_the_backend", () => {
+  // 后端决定 #3：允许开启输入（capabilities 含 send）与当前允许发送（inputEnabled）是两个事实。
+  const on = paneSnapshot({ inputEnabled: true, capabilities: ["observe", "send"] });
+  const off = paneSnapshot({ paneId: "pane_other", inputEnabled: false, capabilities: ["observe", "send"] });
+  const view = viewFromSnapshot(snapshotFixture({ panes: [on, off] }));
+  assert.deepEqual(
+    {
+      enabled: view.panes.map((pane) => pane.inputEnabled),
+      sendToOn: managementCommands(view, { type: "sendMember", paneId: "pane_implement", text: "补充" }),
+      sendToOff: managementCommands(view, { type: "sendMember", paneId: "pane_other", text: "补充" }),
+      enableOff: managementCommands(view, { type: "toggleMemberInput", paneId: "pane_other" }),
+    },
+    {
+      enabled: [true, false],
+      sendToOn: [
+        { type: "member.send", runId: "run_1", nodeId: "implement", attemptId: "att_impl_1", paneId: "pane_implement", text: "补充" },
+      ],
+      sendToOff: [],
+      enableOff: [
+        { type: "member.input.enable", runId: "run_1", nodeId: "implement", attemptId: "att_impl_1", paneId: "pane_other", enabled: true },
+      ],
+    },
+  );
+});
+
+test("terminal_resize_needs_no_lease", () => {
+  // 后端决定 #4：只有 terminal.input 需要租约；观察者也可以调整尺寸。
+  const terminal = paneSnapshot({
+    paneId: "pane_term",
+    nodeId: "cases",
+    attemptId: "att_cases_1",
+    sessionId: "sess_cases",
+    role: "test-author",
+    source: "terminal",
+    attach: "observing",
+    capabilities: ["observe", "takeover"],
+    entries: [],
+    lastProgressAt: null,
+    screen: { columns: 40, rows: 3, lines: ["$ hello", "world", ""], alternateScreen: false },
+  });
+  const observing = createTerminalPane(terminal);
+  const detached = createTerminalPane({ ...terminal, attach: "detached" });
+  const resize = { type: "terminal.resize", runId: "run_1", paneId: "pane_term", columns: 100, rows: 30 };
+  assert.deepEqual(
+    {
+      observing: terminalCommands(observing, { type: "resize", columns: 100, rows: 30 }),
+      detached: terminalCommands(detached, { type: "resize", columns: 100, rows: 30 }),
+      invalid: terminalCommands(observing, { type: "resize", columns: 0, rows: 30 }),
+      input: terminalCommands(observing, { type: "input", data: "ls\r" }),
+    },
+    { observing: [resize], detached: [], invalid: [], input: [] },
+  );
+});
+
+test("bootstrap_commands_open_a_project", async () => {
+  const { createInProcessBackend } = await import("../dist/frontend/bridge.js");
+  const { mkdir } = await import("node:fs/promises");
+  const path = await import("node:path");
+  const root = await withTempDir("boss-t13-open-");
+  const project = path.join(root, "project");
+  const dataDir = path.join(root, "data");
+  await mkdir(project, { recursive: true });
+
+  const backend = createInProcessBackend({
+    dataDir,
+    discover: async () => [
+      {
+        id: "cand_test",
+        product: "OpenCode",
+        kind: "agent",
+        sources: ["test"],
+        launcher: "C:/opencode.exe",
+        entrypoint: "C:/opencode.exe",
+        entryState: "present",
+        version: "2.3.0",
+      },
+    ],
+  });
+  const envelopes = [];
+  const inner = backend.execute.bind(backend);
+  backend.execute = async (envelope) => {
+    envelopes.push(structuredClone(envelope));
+    return inner(envelope);
+  };
+  const client = new FrontendClient(backend);
+
+  // 未绑定项目：只有 project.open 与 agent.refresh 可以发送。
+  await assert.rejects(
+    client.send({ type: "task.create", template: "single-edit", goal: "x" }),
+    /no project is open/,
+  );
+  const refreshed = await client.send({ type: "agent.refresh" });
+  const opened = await client.send({ type: "project.open", root: project });
+  const snapshot = await client.open();
+  const after = await client.send({ type: "task.create", template: "single-edit", goal: "修正一个错字" });
+
+  assert.deepEqual(
+    {
+      refreshed: refreshed.status,
+      agents: refreshed.result.agents.map((agent) => [agent.candidateId, agent.launchable]),
+      opened: opened.status,
+      projectRoot: snapshot.project.root,
+      projectId: snapshot.project.projectId.startsWith("proj_"),
+      run: snapshot.run,
+      after: [after.status, after.result.task.nodeCount],
+      // 未绑定项目时信封省略 projectId（不写空字符串）。
+      envelopes: envelopes.map((envelope) => [
+        envelope.type,
+        "projectId" in envelope ? envelope.projectId : null,
+      ]),
+    },
+    {
+      refreshed: "completed",
+      agents: [["cand_test", true]],
+      opened: "completed",
+      projectRoot: project,
+      projectId: true,
+      run: null,
+      after: ["completed", 1],
+      // 引导命令在绑定项目之前发出：没有 projectId 这个键。
+      envelopes: [
+        ["agent.refresh", null],
+        ["project.open", null],
+        ["task.create", snapshot.project.projectId],
+      ],
+    },
+  );
+  await client.close();
+});
+
+test("view_sources_follow_a_run", async () => {
+  const { fileViewSource, clientViewSource } = await import("../dist/cli/watch-tui.js");
+  const { writeFile } = await import("node:fs/promises");
+  const path = await import("node:path");
+  const root = await withTempDir("boss-t13-tui-");
+  const viewPath = path.join(root, "view.json");
+
+  // 文件来源：读不到时返回 null，读到后原样返回。
+  const file = fileViewSource(viewPath);
+  await file.start();
+  const missing = await file.read();
+  await writeFile(
+    viewPath,
+    JSON.stringify({
+      panes: [
+        {
+          ...pane("pane_A", "spec"),
+          entries: [{ id: "1", kind: "message", text: "来自文件", time: "10:00", source: "member", progress: true }],
+        },
+      ],
+      activePaneId: "pane_A",
+      focus: "transcript",
+      revision: 2,
+    }),
+    "utf8",
+  );
+  const fromFile = await file.read();
+  file.close();
+
+  // 事件来源：只读后端快照与事件，不碰 view.json。
+  const transport = fakeTransport(snapshotFixture({ lastSeq: 0 }), []);
+  const client = new FrontendClient(transport);
+  const live = clientViewSource(client, "run_1");
+  await live.start();
+  transport.deliver();
+  transport.push(
+    backendEvent(1, "pane.entry", {
+      paneId: "pane_implement",
+      entry: { id: "e2", kind: "message", text: "来自事件", time: "10:01", source: "member", progress: true },
+    }),
+  );
+  await client.waitFor(() => client.view.panes[0].entries.length === 2);
+  const fromEvents = await live.read();
+  live.close();
+
+  assert.deepEqual(
+    {
+      missing,
+      fileText: fromFile.panes[0].entries[0].text,
+      liveText: fromEvents.panes[0].entries.at(-1).text,
+      closed: client.stats.events,
+    },
+    { missing: null, fileText: "来自文件", liveText: "来自事件", closed: 1 },
+  );
+});
+
+test("decision_prompter_answers_each_request_once", async () => {
+  const { createDecisionPrompter } = await import("../dist/frontend/cli-shell.js");
+  const permit = requestRef();
+  const ask = requestRef({ kind: "ask", nativeId: "9" });
+  const transport = fakeTransport(snapshotFixture(), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  const asked = [];
+  const prompter = createDecisionPrompter(
+    client,
+    async (question, fallback) => {
+      asked.push(question);
+      return fallback === "n" ? "y" : "保留末尾换行";
+    },
+    false,
+  );
+  const created = (seq, requestRefValue, text, command) =>
+    backendEvent(seq, "request.created", { paneId: "", requestRef: requestRefValue, text, command, scope: null });
+  transport.push(created(6, permit, "写入 src/export/a.ts", "edit src/export/a.ts"));
+  // 同一请求换事件编号再报一次：不重复提问。
+  transport.push(created(7, permit, "写入 src/export/a.ts", "edit src/export/a.ts"));
+  transport.push(created(8, ask, "要保留末尾换行吗？", null));
+  await prompter.drain();
+
+  const actual = {
+    asked: asked.length,
+    commands: transport.calls.execute.map((envelope) => [
+      envelope.type,
+      requestKey(envelope.payload.request),
+      envelope.payload.text ?? null,
+    ]),
+    pending: listApprovals(client.view).length,
+  };
+  assert.deepEqual(actual, {
+    asked: 2,
+    commands: [
+      ["request.approve", requestKey(permit), null],
+      ["request.answer", requestKey(ask), "保留末尾换行"],
+    ],
+    pending: 2,
+  });
+  await client.close();
+});
+
+test("bridge_consumes_a_decided_request", async () => {
+  // 后端是运行状态的唯一写入方：决定之后该请求必须离开待决列表并落盘。
+  // 否则同一请求可以被无限次批准，决定队列里堆叠的条目会被下一个不相关的
+  // 权限请求错误消费（waitForSoloDecision 是 shift 消费）。
+  const { createInProcessBackend } = await import("../dist/frontend/bridge.js");
+  const { saveProjectState } = await import("../dist/cli/settings.js");
+  const { mkdir, readFile } = await import("node:fs/promises");
+  const path = await import("node:path");
+  const root = await withTempDir("boss-t13-consume-");
+  const project = path.join(root, "project");
+  const dataDir = path.join(root, "data");
+  const runRoot = path.join(root, "run");
+  await mkdir(project, { recursive: true });
+  await mkdir(runRoot, { recursive: true });
+  const { permit, state } = legacyProjectState(project, dataDir, runRoot);
+  await saveProjectState(state);
+
+  const client = new FrontendClient(createInProcessBackend({ root: project, dataDir }));
+  await client.open({ runId: "run_legacy" });
+  const before = (await client.reload({ runId: "run_legacy" })).requests.length;
+  const first = await client.send({ type: "request.approve", runId: "run_legacy", request: permit });
+  const afterSnapshot = await client.reload({ runId: "run_legacy" });
+  // 同一请求再决定一次：后端按完整 RequestRef 复核，必须拒绝。
+  const second = await client.send({ type: "request.approve", runId: "run_legacy", request: permit });
+  const decisions = JSON.parse(
+    await readFile(path.join(dataDir, "runs", "run_legacy", "decisions.json"), "utf8"),
+  );
+  const persisted = JSON.parse(await readFile(path.join(dataDir, "project.json"), "utf8"));
+
+  assert.deepEqual(
+    {
+      before,
+      first: first.status,
+      after: afterSnapshot.requests.length,
+      status: afterSnapshot.run.status,
+      unresolved: afterSnapshot.run.unresolvedRequests,
+      second: [second.status, second.detail],
+      queue: decisions.permitQueue,
+      persistedPending: persisted.runs.run_legacy.pendingRequests.length,
+    },
+    {
+      before: 1,
+      first: "completed",
+      after: 0,
+      // 队列已空：不再显示"等待用户"。
+      status: "running",
+      unresolved: 0,
+      second: ["rejected", "request is not pending"],
+      queue: ["approve"],
+      persistedPending: 0,
+    },
+  );
+  await client.close();
+});
+
+test("reload_that_does_not_advance_converges", async () => {
+  // 重载不能保证消除不一致：快照的 lastSeq 不前进时，缺口判定会永远成立。
+  // 客户端必须收敛（有限次重载后停止并标记 stale），否则会打满 CPU 并把
+  // 后端用快照请求打爆。实测未加保护时 1.5 秒内 5000 次重载、堆耗尽。
+  const stuck = snapshotFixture({ lastSeq: 2, revision: 3 });
+  const transport = fakeTransport(stuck, [
+    backendEvent(6, "pane.entry", {
+      paneId: "pane_implement",
+      entry: { id: "e6", kind: "message", text: "六", time: "10:06", source: "member", progress: true },
+    }),
+  ]);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  // 给足时间：收敛后不应再有重载。
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const afterSettle = {
+    reloads: client.stats.reloads,
+    snapshots: transport.calls.snapshots.length,
+    stale: client.stale,
+  };
+  // 收敛后命令被拒，直到调用方重新取快照。
+  const refused = await client.send({ type: "delivery.approve", runId: "run_1" });
+  await client.close();
+
+  assert.deepEqual(
+    { afterSettle, refused: [refused.status, refused.detail] },
+    {
+      afterSettle: { reloads: 3, snapshots: 4, stale: true },
+      refused: ["rejected", "snapshot is stale; reload required"],
+    },
+  );
+});
+
+test("replayed_invalidation_does_not_reload_again", async () => {
+  // snapshot.invalidated 也必须参与去重：同一个作废事件重放不能再次触发重载。
+  const first = snapshotFixture({ lastSeq: 5, revision: 3 });
+  const reloaded = snapshotFixture({ lastSeq: 6, revision: 4 });
+  const transport = fakeTransport(first, [
+    backendEvent(6, "snapshot.invalidated", { runId: "run_1" }, { origin: "backend", source: "backend" }),
+  ]);
+  transport.snapshots = [first, reloaded];
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  await client.waitFor(() => client.stats.reloads === 1);
+  // 同一个 eventId 再投递一次。
+  transport.push(
+    backendEvent(6, "snapshot.invalidated", { runId: "run_1" }, { origin: "backend", source: "backend" }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  assert.deepEqual(
+    {
+      reloads: client.stats.reloads,
+      // 序号不晚于当前快照：按"序号不前进"拦住（重载会清空去重窗口，
+      // 所以这里不是 duplicates）。
+      stale: client.stats.stale,
+      subscribe: transport.calls.subscribe,
+    },
+    { reloads: 1, stale: 1, subscribe: [5, 6] },
+  );
+  await client.close();
+});
+
+test("a_throwing_subscriber_does_not_break_the_client", async () => {
+  // 订阅者回调抛错（渲染 bug）不能杀掉事件流，也不能把客户端永久置为 stale：
+  // 那会让此后所有命令被拒，而问题其实只在一个订阅者身上。
+  const transport = fakeTransport(snapshotFixture(), [
+    backendEvent(6, "pane.entry", {
+      paneId: "pane_implement",
+      entry: { id: "e6", kind: "message", text: "六", time: "10:06", source: "member", progress: true },
+    }),
+    backendEvent(7, "pane.entry", {
+      paneId: "pane_implement",
+      entry: { id: "e7", kind: "message", text: "七", time: "10:07", source: "member", progress: true },
+    }),
+  ]);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  const seen = [];
+  client.onChange(() => {
+    throw new Error("渲染 bug");
+  });
+  client.onChange((_snapshot, view) => {
+    seen.push(view.panes[0].entries.length);
+  });
+  await client.waitFor(() => client.view.panes[0].entries.length === 3);
+
+  // 事件流没断：两个事件都应用了，另一个订阅者照常收到通知。
+  assert.deepEqual(
+    {
+      entries: client.view.panes[0].entries.map((entry) => entry.text),
+      seen: seen.at(-1),
+      stale: client.stale,
+      reconnects: client.stats.reconnects,
+      reloadFailures: client.stats.reloadFailures,
+      events: client.stats.events,
+    },
+    { entries: ["开始写导出", "六", "七"], seen: 3, stale: false, reconnects: 0, reloadFailures: 0, events: 2 },
+  );
+  await client.close();
+});
+
+test("commands_are_refused_after_close", async () => {
+  // 关闭之后不再向传输提交命令：传输可能已经释放，提交结果不可信。
+  const transport = fakeTransport(snapshotFixture(), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  await client.close();
+  const receipt = await client.send({ type: "delivery.approve", runId: "run_1" });
+
+  assert.deepEqual(
+    { status: receipt.status, executed: transport.calls.execute.length },
+    { status: "unknown", executed: 0 },
+  );
+});
+
+test("a_malformed_screen_buffer_is_rejected", async () => {
+  // 不可信快照必须"拒绝打开"，而不是打开后静默损坏（字符串会被展开成字符）。
+  const bad = snapshotFixture({
+    panes: [
+      paneSnapshot({
+        source: "terminal",
+        screen: { columns: 40, rows: 3, lines: "not-an-array", alternateScreen: false },
+      }),
+    ],
+  });
+  const client = new FrontendClient(fakeTransport(bad, []));
+  await assert.rejects(client.open(), /backend snapshot rejected: panes\[0\]\.screen/);
+});
+
+test("an_empty_delivery_selection_writes_nothing", async () => {
+  const { saveProjectState } = await import("../dist/cli/settings.js");
+
+  // 冻结契约：selectedPaths 省略 = 交付全部就绪文件；空数组 = 不交付任何文件。
+  // 两者是不同意图，不得折叠。
+  //
+  // 三处都修好了：桥接按"键是否存在"判断（不再用 length > 0）；`main.ts` 对解析
+  // 不出文件名的 `--only` 报参数错误；后端 `deliverRun` 也按"键是否存在"判断
+  // （`74fd6f6`）。零操作的状态是 blocked，不是 applied。
+  const { createInProcessBackend } = await import("../dist/frontend/bridge.js");
+  const { mkdir, writeFile, readFile } = await import("node:fs/promises");
+  const path = await import("node:path");
+  const crypto = await import("node:crypto");
+  const root = await withTempDir("boss-t13-empty-delivery-");
+  const project = path.join(root, "project");
+  const workspace = path.join(root, "workspace");
+  const dataDir = path.join(root, "data");
+  for (const dir of [project, workspace, dataDir]) await mkdir(dir, { recursive: true });
+  await writeFile(path.join(project, "a.txt"), "old\n", "utf8");
+  await writeFile(path.join(project, "b.txt"), "old\n", "utf8");
+  await writeFile(path.join(workspace, "a.txt"), "new-a\n", "utf8");
+  await writeFile(path.join(workspace, "b.txt"), "new-b\n", "utf8");
+  const sha = (text) =>
+    crypto.createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+  const item = (name, after) => ({
+    relativePath: name,
+    targetPath: path.join(project, name),
+    mode: "replace",
+    beforeSha256: sha("old\n"),
+    afterSha256: sha(after),
+    status: "ready",
+  });
+  const previewFile = path.join(root, "preview.json");
+  await writeFile(
+    previewFile,
+    JSON.stringify({
+      root: project,
+      workspace,
+      deletions: [],
+      skippedHostFiles: [],
+      items: [item("a.txt", "new-a\n"), item("b.txt", "new-b\n")],
+    }),
+    "utf8",
+  );
+  const createdAt = new Date().toISOString();
+  await saveProjectState({
+    version: 1,
+    projectId: "proj_empty_selection",
+    root: project,
+    dataDir,
+    settings: { filePolicy: "auto", delegation: "auto", memberInput: false, concurrency: 2 },
+    daemon: { instanceId: "d", createdAt },
+    graphs: {},
+    runs: {
+      run_done: {
+        runId: "run_done",
+        graphId: "g",
+        revision: 1,
+        status: "completed",
+        pendingRequests: [],
+        createdAt,
+        fenceEvidence: ["fence:test"],
+        delivery: { previewPath: previewFile, pending: 2, deletions: 0, status: "pending" },
+      },
+    },
+  });
+
+  const client = new FrontendClient(createInProcessBackend({ root: project, dataDir }));
+  await client.open({ runId: "run_done" });
+  const files = async () => [
+    await readFile(path.join(project, "a.txt"), "utf8"),
+    await readFile(path.join(project, "b.txt"), "utf8"),
+  ];
+
+  // 显式空数组：不交付任何文件。
+  const empty = await client.send({
+    type: "delivery.approve",
+    runId: "run_done",
+    selectedPaths: [],
+  });
+  const afterEmpty = await files();
+
+  await client.close();
+
+  // 前端侧：桥接必须把空数组原样交给交付入口（不能丢成省略）。
+  // 用一个只读探针确认这一点，与交付入口的折叠分开判断。
+  const { createInProcessBackend: probeBackend } = await import("../dist/frontend/bridge.js");
+  let delivered = "not called";
+  const probe = probeBackend({ root: project, dataDir });
+  const inner = probe.execute.bind(probe);
+  probe.execute = async (envelope) => {
+    delivered = envelope.payload.selectedPaths;
+    return inner(envelope);
+  };
+  const probeClient = new FrontendClient(probe);
+  await probeClient.open({ runId: "run_done" });
+  await probeClient.send({ type: "delivery.approve", runId: "run_done", selectedPaths: [] });
+  await probeClient.close();
+  assert.deepEqual(delivered, [], "桥接必须把显式空数组原样交给交付入口");
+
+  const applied = (empty.result?.result?.operations ?? []).filter(
+    (op) => op.status === "applied",
+  ).length;
+  const deliveryStatus = empty.result?.result?.delivery?.status;
+
+  assert.deepEqual(
+    { status: empty.status, applied, files: afterEmpty, deliveryStatus },
+    // 零操作不能显示成"已按批准写回"：后端零操作返回 blocked 并说明原因。
+    { status: "completed", applied: 0, files: ["old\n", "old\n"], deliveryStatus: "blocked" },
+  );
+});
+
+test("omitted_and_named_delivery_selections_still_write", async () => {
+  const { saveProjectState } = await import("../dist/cli/settings.js");
+
+  // 省略（全部就绪）与指定一个文件（只写那一个）不能被空选择的修复带坏。
+  const { createInProcessBackend } = await import("../dist/frontend/bridge.js");
+  const { mkdir, writeFile, readFile } = await import("node:fs/promises");
+  const path = await import("node:path");
+  const crypto = await import("node:crypto");
+  const sha = (text) =>
+    crypto.createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+  const prepare = async (label) => {
+    const root = await withTempDir(`boss-t13-delivery-${label}-`);
+    const project = path.join(root, "project");
+    const workspace = path.join(root, "workspace");
+    const dataDir = path.join(root, "data");
+    for (const dir of [project, workspace, dataDir]) await mkdir(dir, { recursive: true });
+    await writeFile(path.join(project, "a.txt"), "old\n", "utf8");
+    await writeFile(path.join(project, "b.txt"), "old\n", "utf8");
+    await writeFile(path.join(workspace, "a.txt"), "new-a\n", "utf8");
+    await writeFile(path.join(workspace, "b.txt"), "new-b\n", "utf8");
+    const item = (name, after) => ({
+      relativePath: name,
+      targetPath: path.join(project, name),
+      mode: "replace",
+      beforeSha256: sha("old\n"),
+      afterSha256: sha(after),
+      status: "ready",
+    });
+    const previewFile = path.join(root, "preview.json");
+    await writeFile(
+      previewFile,
+      JSON.stringify({
+        root: project,
+        workspace,
+        deletions: [],
+        skippedHostFiles: [],
+        items: [item("a.txt", "new-a\n"), item("b.txt", "new-b\n")],
+      }),
+      "utf8",
+    );
+    const createdAt = new Date().toISOString();
+    await saveProjectState({
+      version: 1,
+      projectId: `proj_${label}`,
+      root: project,
+      dataDir,
+      settings: { filePolicy: "auto", delegation: "auto", memberInput: false, concurrency: 2 },
+      daemon: { instanceId: "d", createdAt },
+      graphs: {},
+      runs: {
+        run_done: {
+          runId: "run_done",
+          graphId: "g",
+          revision: 1,
+          status: "completed",
+          pendingRequests: [],
+          createdAt,
+          fenceEvidence: ["fence:test"],
+          delivery: { previewPath: previewFile, pending: 2, deletions: 0, status: "pending" },
+        },
+      },
+    });
+    return { project, dataDir };
+  };
+  const files = async (project) => [
+    await readFile(path.join(project, "a.txt"), "utf8"),
+    await readFile(path.join(project, "b.txt"), "utf8"),
+  ];
+
+  const omitted = await prepare("omitted");
+  const omittedClient = new FrontendClient(
+    createInProcessBackend({ root: omitted.project, dataDir: omitted.dataDir }),
+  );
+  await omittedClient.open({ runId: "run_done" });
+  const omittedReceipt = await omittedClient.send({
+    type: "delivery.approve",
+    runId: "run_done",
+  });
+  const omittedFiles = await files(omitted.project);
+  await omittedClient.close();
+
+  const named = await prepare("named");
+  const namedClient = new FrontendClient(
+    createInProcessBackend({ root: named.project, dataDir: named.dataDir }),
+  );
+  await namedClient.open({ runId: "run_done" });
+  const namedReceipt = await namedClient.send({
+    type: "delivery.approve",
+    runId: "run_done",
+    selectedPaths: ["a.txt"],
+  });
+  const namedFiles = await files(named.project);
+  await namedClient.close();
+
+  assert.deepEqual(
+    {
+      omitted: [omittedReceipt.status, omittedFiles],
+      named: [namedReceipt.status, namedFiles],
+    },
+    {
+      omitted: ["completed", ["new-a\n", "new-b\n"]],
+      named: ["completed", ["new-a\n", "old\n"]],
+    },
+  );
+});
+
+test("decide_refuses_when_several_requests_of_the_same_kind_are_pending", () => {
+  // 同一 kind 内有多条待办时，前端不能静默取第一条：用户以为在批准 A，
+  // 实际批准了 B。必须拒绝并按快照 requests[] 的顺序列出候选。
+  const first = requestRef({ nativeId: "11", attemptId: "att_A", sessionId: "sess_A" });
+  const second = requestRef({ nativeId: "12", attemptId: "att_B", sessionId: "sess_B" });
+  const snapshot = snapshotFixture({
+    run: runHeader({ status: "awaiting_user", unresolvedRequests: 3 }),
+    requests: [
+      { request: first, paneId: null, kind: "permit", text: "写入 a.ts", command: "edit a.ts", scope: null, status: "pending" },
+      { request: second, paneId: null, kind: "permit", text: "写入 b.ts", command: "edit b.ts", scope: null, status: "pending" },
+      // 不同 kind：不能算进 permit 的歧义里。
+      { request: requestRef({ kind: "ask", nativeId: "13", attemptId: "att_C", sessionId: "sess_C" }), paneId: null, kind: "ask", text: "保留换行吗？", command: null, scope: null, status: "pending" },
+    ],
+  });
+
+  const permit = pickPendingRequest(snapshot, "run_1", "permit");
+  const ask = pickPendingRequest(snapshot, "run_1", "ask");
+
+  assert.deepEqual(
+    {
+      permit: { ok: permit.ok, candidates: permit.candidates?.map((entry) => [entry.requestKey, entry.text]) },
+      // ask 只有一条：不歧义。
+      ask: { ok: ask.ok, requestKey: ask.request ? requestKey(ask.request) : null },
+    },
+    {
+      permit: {
+        ok: false,
+        // 顺序与快照 requests[] 一致。
+        candidates: [
+          [requestKey(first), "写入 a.ts"],
+          [requestKey(second), "写入 b.ts"],
+        ],
+      },
+      ask: { ok: true, requestKey: requestKey(requestRef({ kind: "ask", nativeId: "13", attemptId: "att_C", sessionId: "sess_C" })) },
+    },
+  );
+});
+
+test("decide_takes_the_single_request_of_its_kind", () => {
+  // 每种各一条（团队运行的常见形态）不算歧义：按 kind 区分维度。
+  const permit = requestRef();
+  const ask = requestRef({ kind: "ask", nativeId: "9", attemptId: "att_ask", sessionId: "sess_ask" });
+  const snapshot = snapshotFixture({
+    run: runHeader({ status: "awaiting_user", unresolvedRequests: 2 }),
+    requests: [
+      { request: permit, paneId: null, kind: "permit", text: "写入 a.ts", command: "edit a.ts", scope: null, status: "pending" },
+      { request: ask, paneId: null, kind: "ask", text: "保留换行吗？", command: null, scope: null, status: "pending" },
+    ],
+  });
+
+  assert.deepEqual(
+    {
+      permit: pickPendingRequest(snapshot, "run_1", "permit").ok,
+      ask: pickPendingRequest(snapshot, "run_1", "ask").ok,
+      // 已决定的请求不算待办。
+      decided: pickPendingRequest(
+        snapshotFixture({
+          requests: [
+            { request: permit, paneId: null, kind: "permit", text: "写入 a.ts", command: null, scope: null, status: "decided" },
+          ],
+        }),
+        "run_1",
+        "permit",
+      ).ok,
+      // 别的运行的请求不算。
+      otherRun: pickPendingRequest(snapshot, "run_other", "permit").ok,
+    },
+    { permit: true, ask: true, decided: false, otherRun: false },
+  );
+});
+
+test("decide_candidates_follow_the_snapshot_request_order", () => {
+  // 后端约定歧义回执的 candidates 按快照 requests[] 排列。前端拦截时的列表
+  // 必须同样取自 requests[]，不能经 listApprovals（那是窗格在前、未归属在后）。
+  const owned = requestRef({ nativeId: "21", attemptId: "att_owned", sessionId: "sess_owned" });
+  const unowned = requestRef({ nativeId: "22", attemptId: "att_unowned", sessionId: "sess_unowned" });
+  const snapshot = snapshotFixture({
+    run: runHeader({ status: "awaiting_user", unresolvedRequests: 2 }),
+    // 快照里未归属的那条排在前面。
+    requests: [
+      { request: unowned, paneId: null, kind: "permit", text: "未归属", command: null, scope: null, status: "pending" },
+      { request: owned, paneId: "pane_implement", kind: "permit", text: "窗格内", command: null, scope: null, status: "pending" },
+    ],
+    panes: [
+      paneSnapshot({
+        status: "awaiting_permission",
+        pendingApprovals: [{ ref: owned, title: "窗格内" }],
+      }),
+    ],
+  });
+
+  const picked = pickPendingRequest(snapshot, "run_1", "permit");
+
+  assert.deepEqual(
+    picked.candidates?.map((entry) => entry.text),
+    // 与 requests[] 同序，而不是 listApprovals 的"窗格在前"。
+    ["未归属", "窗格内"],
+  );
+});
+
+test("a_request_with_no_pane_can_still_be_picked_and_decided", () => {
+  // 后端 444a20e 之后，运行刚启动、节点还没写视图文件时，前端会收到
+  // `paneId: null` 的待批请求（此时快照里一个窗格都没有）。这种请求必须
+  // 仍然挑得出、列得出、决定得了——否则用户看得见却批不了。
+  // 钉住它：将来若有人给 pickPendingRequest 或管理区加上"按 paneId 找窗格"，
+  // 这条会立刻失败。
+  const orphan = requestRef({ nativeId: "31", attemptId: "att_orphan", sessionId: "sess_orphan" });
+  const snapshot = snapshotFixture({
+    run: runHeader({ status: "awaiting_user", unresolvedRequests: 1 }),
+    requests: [
+      { request: orphan, paneId: null, kind: "permit", text: "运行 shell 命令", command: "npm test", scope: null, status: "pending" },
+    ],
+    // 运行刚启动：没有任何窗格。
+    panes: [],
+  });
+
+  const picked = pickPendingRequest(snapshot, "run_1", "permit");
+  const view = viewFromSnapshot(snapshot);
+  const approvals = listApprovals(view);
+
+  assert.deepEqual(
+    {
+      pickedOk: picked.ok,
+      pickedText: picked.ok ? picked.text : null,
+      // 管理区要列出它，并且如实标成无窗格。
+      listed: approvals.map((approval) => [approval.title, approval.paneId]),
+      // 无窗格请求也能产生决定命令：契约允许未归属请求被决定。
+      approve: managementCommands(view, { type: "approve", requestRef: orphan }).map((c) => c.type),
+      deny: managementCommands(view, { type: "reject", requestRef: orphan }).map((c) => c.type),
+    },
+    {
+      pickedOk: true,
+      pickedText: "运行 shell 命令",
+      listed: [["运行 shell 命令", null]],
+      approve: ["request.approve"],
+      deny: ["request.deny"],
+    },
+  );
+});
+
+test("a_background_run_waits_for_run_finished", async () => {
+  // 后端把 run.start 改成后台：回执是 completed + result.background = true，
+  // 2ms 内返回，不代表运行已结束。结束状态随 run.finished 事件到达。
+  // 完成回执里没有结束状态时，startRun 必须等事件，不能把 "running" 当最终状态。
+  const transport = fakeTransport(snapshotFixture(), []);
+  transport.setReceipt(() => ({
+    status: "completed",
+    detail: "run started",
+    result: { runId: "run_bg", graphId: "tg_1", status: "running", background: true },
+  }));
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  const started = [];
+  const pending = startRun(
+    client,
+    { type: "run.start", graphId: "tg_1", baseFrom: null },
+    (run) => started.push([run.runId, run.status]),
+    2_000,
+  );
+  transport.push(
+    backendEvent(6, "run.started", { run: { runId: "run_bg", graphId: "tg_1", status: "running", pendingRequests: [] } }, { origin: "scheduler", source: "backend" }),
+  );
+  transport.push(
+    backendEvent(7, "run.finished", { runId: "run_bg", status: "failed", reason: "成员启动失败" }, { origin: "scheduler", source: "backend" }),
+  );
+  const outcome = await pending;
+
+  assert.deepEqual(
+    {
+      started,
+      runId: outcome.runId,
+      // 结束状态来自 run.finished，而不是回执里的 "running"。
+      status: outcome.status,
+      reason: outcome.reason,
+    },
+    {
+      started: [["run_bg", "running"]],
+      runId: "run_bg",
+      status: "failed",
+      reason: "成员启动失败",
+    },
+  );
+  await client.close();
+});
+
+test("a_blocking_run_still_reports_its_receipt_status", async () => {
+  // 旧的阻塞语义不能被后台路径带坏：回执里没有 background 标记时，
+  // 完成回执就是最终状态。
+  const transport = fakeTransport(snapshotFixture(), [
+    backendEvent(
+      6,
+      "run.started",
+      { run: { runId: "run_2", graphId: "tg_1", revision: 1, status: "running", pendingRequests: [], createdAt: "2026-12-08T10:06:00.000Z" } },
+      { origin: "scheduler", source: "backend" },
+    ),
+  ]);
+  const inner = transport.execute.bind(transport);
+  transport.execute = async (cmd) => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return inner(cmd);
+  };
+  transport.setReceipt(() => ({
+    status: "completed",
+    result: { run: { runId: "run_2", graphId: "tg_1", revision: 1, daemonCount: 1, pendingRequests: [], status: "completed" } },
+  }));
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  const started = [];
+  const outcome = await startRun(client, { type: "run.start", graphId: "tg_1", baseFrom: null }, (run) => started.push([run.runId, run.status]));
+
+  assert.deepEqual(
+    { started, runId: outcome.runId, status: outcome.status },
+    { started: [["run_2", "running"]], runId: "run_2", status: "completed" },
+  );
+  await client.close();
 });

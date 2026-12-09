@@ -6,6 +6,15 @@ import path from "node:path";
 import { createInterface } from "node:readline/promises";
 
 import type { Candidate } from "../core/contracts.js";
+import { createInProcessBackend } from "../frontend/bridge.js";
+import { FrontendClient } from "../frontend/client.js";
+import {
+  createDecisionPrompter,
+  decideDelivery,
+  legacyWatch,
+  startRun,
+  type StartRunOutcome,
+} from "../frontend/cli-shell.js";
 import {
   agentLabel,
   discoverAgents,
@@ -14,14 +23,6 @@ import {
 } from "./agents.js";
 import { discoverModels, type ModelProvider } from "./model-catalog.js";
 import { loadProjectState, rememberWorkspace, type ProjectState } from "./settings.js";
-import {
-  confirmTask,
-  createTask,
-  decideRun,
-  deliverRun,
-  runTask,
-  watchRun,
-} from "./tasks.js";
 
 const ask = async (
   rl: ReturnType<typeof createInterface>,
@@ -136,9 +137,15 @@ export interface SetupOptions {
 
 export type WizardPrompt = (question: string, fallback: string) => Promise<string>;
 
-/** 从一句目标创建、确认、运行并交付；向导和主界面共用。 */
+/**
+ * 从一句目标创建、确认、运行并交付；向导和主界面共用。
+ *
+ * 全程只经前端客户端发命令：建图、确认、启动、逐个决定、交付。运行中冒出的
+ * 请求由 `createDecisionPrompter` 逐个问一次；交付前重新取快照，看后端给出的
+ * 交付状态再决定是否写回。
+ */
 export async function runGoalWizard(
-  state: ProjectState,
+  client: FrontendClient,
   goal: string,
   prompt: WizardPrompt,
   autoApprove = false,
@@ -146,47 +153,52 @@ export async function runGoalWizard(
 ): Promise<void> {
   console.log("");
   console.log("创建任务…");
-  const task = await createTask(state, template, goal);
-  await confirmTask(state, task.graphId);
-  console.log(`任务 ${task.graphId} 已确认，开始运行…`);
+  const created = await client.send({ type: "task.create", template, goal });
+  const task = created.result?.task as { graphId?: string; revision?: number } | undefined;
+  const graphId = task?.graphId;
+  if (!graphId || typeof task?.revision !== "number") {
+    throw new Error(created.detail ?? "task.create did not return a task");
+  }
+  const confirmed = await client.send({ type: "task.confirm", graphId, revision: task.revision });
+  if (confirmed.status !== "completed") {
+    throw new Error(confirmed.detail ?? "task.confirm was refused");
+  }
+  console.log(`任务 ${graphId} 已确认，开始运行…`);
 
-  let activeRunId = "";
-  const run = await runTask(state, task.graphId, {
-    onStarted: (started) => {
-      activeRunId = started.runId;
-      console.log(`运行 ${started.runId} 已启动`);
-    },
-    onPending: async (pending) => {
-      const item = pending[pending.length - 1];
-      if (!item) return;
-      console.log("");
-      console.log(`成员请求：${item.text}`);
-      if (item.command) console.log(`  命令：${item.command}`);
-      const approved =
-        autoApprove ||
-        /^y(es)?$/i.test(await prompt("批准这次操作？[y/N]：", "n"));
-      if (activeRunId) {
-        await decideRun(state, activeRunId, approved ? "approve" : "deny");
-      }
-    },
-  });
+  const prompter = createDecisionPrompter(client, prompt, autoApprove);
+  // 运行中的请求：命令执行期间到达的事件先处理，再由提示器逐个问。
+  // 等启动命令真正送出之后再订阅，否则请求会在 run.start 之前就被决定。
+  const asking: { off: (() => void) | null } = { off: null };
+  let outcome: StartRunOutcome;
+  try {
+    outcome = await startRun(
+      client,
+      { type: "run.start", graphId, baseFrom: null, awaitDecisions: prompter.awaitDecisions },
+      (started) => {
+        console.log(`运行 ${started.runId} 已启动`);
+        if (!asking.off) asking.off = client.onChange(() => void prompter.drain());
+      },
+    );
+  } finally {
+    asking.off?.();
+  }
+  // 回执到手时最后一批请求可能还没问完。
+  await prompter.drain();
 
   console.log("");
-  console.log(`运行结束：${run.status}${run.reason ? `（${run.reason}）` : ""}`);
-  const viewed = await watchRun(state, run.runId);
-  if (viewed.view) {
+  console.log(`运行结束：${outcome.status}${outcome.reason ? `（${outcome.reason}）` : ""}`);
+  const snapshot = await client.reload({ runId: outcome.runId });
+  const watched = legacyWatch(snapshot);
+  if (watched.view) {
     console.log("");
-    console.log(viewed.view.lines.join(String.fromCharCode(10)));
+    console.log(watched.view.lines.join(String.fromCharCode(10)));
   }
-  if (viewed.delivery && viewed.delivery.status === "pending") {
-    const result = await deliverRun(state, run.runId, {
-      decision:
-        autoApprove ||
-        /^y(es)?$/i.test(await prompt("把改动写回工作目录？[y/N]：", "n"))
-          ? "approve"
-          : "deny",
-    });
-    console.log(`交付：${result.delivery?.status ?? "unknown"}`);
+  const receipt = await decideDelivery(client, outcome.runId, prompt, autoApprove);
+  if (receipt) {
+    const delivery = (receipt.result?.delivery as { status?: string } | undefined)?.status;
+    const result = (receipt.result?.result as { delivery?: { status?: string } } | undefined)
+      ?.delivery?.status;
+    console.log(`交付：${delivery ?? result ?? receipt.status}`);
   }
 }
 
@@ -295,7 +307,16 @@ export async function runSetup(options: SetupOptions = {}): Promise<void> {
           "第一个任务要做什么？（默认：在 hello.txt 写入 Hello）",
           "在 hello.txt 写入 Hello，并给出可审阅的差异",
         );
-    await runGoalWizard(state, goal, prompt, options.autoApprove === true);
+    // 任务流程全部经前端客户端发命令；Agent 发现沿用本次扫描结果，不再重复跑。
+    const client = new FrontendClient(
+      createInProcessBackend({ root: workspace, discover: async () => candidates }),
+    );
+    try {
+      await client.open();
+      await runGoalWizard(client, goal, prompt, options.autoApprove === true);
+    } finally {
+      await client.close();
+    }
     console.log("");
     console.log("完成。以后可以双击桌面「B-O-S-S」快捷方式打开主界面。");
     console.log(`工作目录：${workspace}`);

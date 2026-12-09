@@ -471,3 +471,44 @@ test("evidence_tool_records_live_and_replay_truthfully", async () => {
   });
   console.log(resultLine("evidence_tool_records_live_and_replay_truthfully", actual, actual));
 });
+test("release_audit_command_runs_without_a_bound_project", async () => {
+  // `boss release audit` 只读验收表与 ZIP，不初始化项目状态：它不能要求先绑定项目。
+  const { spawnSync } = await import("node:child_process");
+  const { mkdtemp, writeFile } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const cli = path.resolve("dist/cli/main.js");
+  const root = await mkdtemp(path.join(os.tmpdir(), "boss-t26-cli-audit-"));
+  const acceptance = path.join(root, "acceptance.json");
+  await writeFile(
+    acceptance,
+    JSON.stringify({
+      build: { zipSha256: BUILD, version: "0.1.0", signed: false },
+      rows: ACCEPTANCE_IDS.map((id) => ({
+        id,
+        title: ACCEPTANCE_SCENARIOS.find((scenario) => scenario.id === id).title,
+        status: "blocked",
+        required: true,
+        evidence: [],
+      })),
+    }),
+    "utf8",
+  );
+
+  const result = spawnSync(
+    process.execPath,
+    [cli, "release", "audit", "--acceptance", acceptance, "--json"],
+    { cwd: root, encoding: "utf8", timeout: 60_000, windowsHide: true },
+  );
+  const body = JSON.parse(result.stdout.trim());
+
+  assert.deepEqual(
+    {
+      hasError: typeof body.error === "string",
+      conclusion: body.report?.conclusion ?? null,
+      blockers: body.report?.blockers?.length ?? null,
+      exit: result.status,
+    },
+    { hasError: false, conclusion: "not-ready", blockers: 16, exit: 1 },
+  );
+});

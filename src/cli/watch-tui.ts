@@ -1,16 +1,75 @@
-/** `run watch --tui`：在同一个终端里重绘多窗格视图（协议事件，不是原生 TUI 镜像）。 */
+/**
+ * `run watch --tui`：在同一个终端里重绘多窗格视图（协议事件，不是原生 TUI 镜像）。
+ *
+ * 两种视图来源，接口相同：
+ * - `fileViewSource`：轮询 `view.json`（兼容旧运行与跨进程观察）；
+ * - `clientViewSource`：订阅后端快照与事件（Task 6；不碰 `view.json`）。
+ *
+ * 跨进程时后端没有事件流（`BackendTransport.streams()` 为 false），
+ * `--tui` 退回文件来源。
+ */
 
 import { readFile } from "node:fs/promises";
 
+import type { FrontendClient } from "../frontend/client.js";
 import { renderView, type ViewState } from "../ui/transcript.js";
 
 const wait = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
-export async function watchTui(viewPath: string): Promise<void> {
+/** 视图来源：启动、按需读取当前视图、关闭。 */
+export interface ViewSource {
+  start(): Promise<void>;
+  read(): Promise<ViewState | null>;
+  close(): void;
+}
+
+/** 文件来源：读不到（运行尚未写出第一帧）时返回 null。 */
+export function fileViewSource(viewPath: string): ViewSource {
+  return {
+    async start(): Promise<void> {
+      // 文件来源不需要握手；读不到第一帧由 read() 返回 null 表达。
+    },
+    async read(): Promise<ViewState | null> {
+      try {
+        return JSON.parse(await readFile(viewPath, "utf8")) as ViewState;
+      } catch {
+        return null;
+      }
+    },
+    close(): void {
+      // 没有需要释放的资源。
+    },
+  };
+}
+
+/** 事件来源：只读后端快照与事件，不碰 `view.json`。 */
+export function clientViewSource(client: FrontendClient, runId: string): ViewSource {
+  let started = false;
+  return {
+    async start(): Promise<void> {
+      if (started) return;
+      started = true;
+      if (!client.runId || client.runId !== runId) {
+        await client.reload({ runId });
+      }
+    },
+    async read(): Promise<ViewState | null> {
+      return client.view;
+    },
+    close(): void {
+      // 客户端的生命周期由创建它的一方负责；这里不关闭它。
+    },
+  };
+}
+
+export async function watchTui(source: string | ViewSource): Promise<void> {
   if (!process.stdout.isTTY || !process.stdin.isTTY) {
     throw new Error("--tui 需要交互式终端");
   }
+  const view: ViewSource =
+    typeof source === "string" ? fileViewSource(source) : source;
+  await view.start();
   const out = process.stdout;
   const input = process.stdin;
   let stopped = false;
@@ -31,12 +90,7 @@ export async function watchTui(viewPath: string): Promise<void> {
   try {
     let first = true;
     while (!stopped) {
-      let state: ViewState | null = null;
-      try {
-        state = JSON.parse(await readFile(viewPath, "utf8")) as ViewState;
-      } catch {
-        // 运行尚未写出第一帧。
-      }
+      const state = await view.read();
       const columns = Math.max(40, out.columns ?? 120);
       const rows = Math.max(10, out.rows ?? 32);
       const frame = state
@@ -65,5 +119,6 @@ export async function watchTui(viewPath: string): Promise<void> {
     input.off("data", onKey);
     input.setRawMode?.(false);
     out.write("\u001b[?25h\u001b[?1049l");
+    view.close();
   }
 }

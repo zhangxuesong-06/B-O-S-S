@@ -1120,3 +1120,270 @@ test("prerequisite_delivery_requires_the_earlier_changes", async () => {
   });
   console.log(resultLine("prerequisite_delivery_requires_the_earlier_changes", actual, actual));
 });
+test("run_decide_without_a_pending_request_is_refused", () => {
+  // 前端不能凭空造 RequestRef：没有待决许可请求时，run decide 必须拒绝。
+  const created = run([
+    "task",
+    "create",
+    "--template",
+    "single-edit",
+    "--goal",
+    "验证无待决请求时的决定",
+    "--json",
+  ]);
+  run(["task", "confirm", created.task.graphId, "--json"]);
+  const started = run(["task", "run", created.task.graphId, "--json"]);
+  const result = runRaw(["run", "decide", started.run.runId, "approve", "--json"]);
+  assert.equal(result.status, 1);
+  assert.deepEqual(JSON.parse(result.stdout.trim()), {
+    ok: false,
+    error: `no pending permission request for run ${started.run.runId}`,
+  });
+  // 合成运行里的“下一步”提示仍可回答，形状不变。
+  const answered = run(["run", "answer", started.run.runId, "--text", "已选定", "--json"]);
+  assert.deepEqual(answered, {
+    ok: true,
+    result: { ok: true, runId: started.run.runId, answer: "已选定", file: answered.result.file },
+  });
+});
+
+test("cli_deliver_writes_only_what_was_approved", async () => {
+  // 交付命令经 CLI：拒绝不写、--only 只写选中项、全部批准写完。
+  // 三次独立运行：交付会改用户文件，也会在同一预览上记已应用，串在一次里
+  // 第二次全量批准会把已写回的文件判成冲突。
+  const { mkdtemp, mkdir, writeFile, readFile } = await import("node:fs/promises");
+  const crypto = await import("node:crypto");
+  const sha = (text) =>
+    crypto.createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+  const createdAt = new Date().toISOString();
+
+  const prepare = async (label) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), `boss-t14-cli-deliver-${label}-`));
+    const project = path.join(root, "project");
+    const workspace = path.join(root, "workspace");
+    const dataDir = path.join(root, "data");
+    for (const dir of [project, workspace, dataDir]) await mkdir(dir, { recursive: true });
+    await writeFile(path.join(project, "a.txt"), "old\n", "utf8");
+    await writeFile(path.join(project, "b.txt"), "old\n", "utf8");
+    await writeFile(path.join(workspace, "a.txt"), "new-a\n", "utf8");
+    await writeFile(path.join(workspace, "b.txt"), "new-b\n", "utf8");
+    const item = (name, after) => ({
+      relativePath: name,
+      targetPath: path.join(project, name),
+      mode: "replace",
+      beforeSha256: sha("old\n"),
+      afterSha256: sha(after),
+      status: "ready",
+    });
+    const previewFile = path.join(root, "preview.json");
+    await writeFile(
+      previewFile,
+      JSON.stringify({
+        root: project,
+        workspace,
+        deletions: [],
+        skippedHostFiles: [],
+        items: [item("a.txt", "new-a\n"), item("b.txt", "new-b\n")],
+      }),
+      "utf8",
+    );
+    const run = (runId, status) => ({
+      runId,
+      graphId: "g",
+      revision: 1,
+      status,
+      pendingRequests: [],
+      createdAt,
+      fenceEvidence: ["fence:test"],
+      delivery: { previewPath: previewFile, pending: 2, deletions: 0, status: "pending" },
+    });
+    await writeFile(
+      path.join(dataDir, "project.json"),
+      JSON.stringify({
+        version: 1,
+        projectId: "proj_cli_deliver",
+        root: project,
+        dataDir,
+        settings: { filePolicy: "auto", delegation: "auto", memberInput: false, concurrency: 2 },
+        daemon: { instanceId: "d", createdAt },
+        graphs: {},
+        runs: { run_ok: run("run_ok", "completed"), run_bad: run("run_bad", "failed") },
+      }),
+      "utf8",
+    );
+    // 局部辅助函数不能叫 cli：那会遮蔽模块级的 CLI 路径，子进程根本不会启动。
+    const boss = (args) =>
+      spawnSync(process.execPath, [cli, ...args], {
+        cwd: project,
+        env: { ...process.env, BOSS_DATA_DIR: dataDir },
+        encoding: "utf8",
+        timeout: 60_000,
+        windowsHide: true,
+      });
+    const files = async () => [
+      await readFile(path.join(project, "a.txt"), "utf8"),
+      await readFile(path.join(project, "b.txt"), "utf8"),
+    ];
+    return { boss, files };
+  };
+
+  const denied = await prepare("deny");
+  const deniedResult = denied.boss(["run", "deliver", "run_ok", "deny", "--json"]);
+  const deniedBody = JSON.parse(deniedResult.stdout.trim());
+
+  const only = await prepare("only");
+  const onlyResult = only.boss(["run", "deliver", "run_ok", "approve", "--only", "a.txt", "--json"]);
+  const onlyBody = JSON.parse(onlyResult.stdout.trim());
+
+  const all = await prepare("all");
+  const allResult = all.boss(["run", "deliver", "run_ok", "approve", "--json"]);
+  const allBody = JSON.parse(allResult.stdout.trim());
+  const watched = all.boss(["run", "watch", "run_ok", "--json"]);
+
+  const unfinished = all.boss(["run", "deliver", "run_bad", "approve", "--json"]);
+
+  const actual = {
+    deny: {
+      exit: deniedResult.status,
+      ok: deniedBody.ok,
+      status: deniedBody.result.delivery.status,
+      files: await denied.files(),
+    },
+    only: {
+      exit: onlyResult.status,
+      ok: onlyBody.ok,
+      status: onlyBody.result.delivery.status,
+      applied: onlyBody.result.operations.filter((op) => op.status === "applied").length,
+      files: await only.files(),
+    },
+    all: {
+      exit: allResult.status,
+      ok: allBody.ok,
+      status: allBody.result.delivery.status,
+      applied: allBody.result.operations.filter((op) => op.status === "applied").length,
+      files: await all.files(),
+    },
+    watched: JSON.parse(watched.stdout.trim()).run.delivery.status,
+    unfinished: {
+      exit: unfinished.status,
+      body: JSON.parse(unfinished.stdout.trim()),
+    },
+  };
+  assert.deepEqual(actual, {
+    deny: { exit: 0, ok: true, status: "denied", files: ["old\n", "old\n"] },
+    only: { exit: 0, ok: true, status: "applied", applied: 1, files: ["new-a\n", "old\n"] },
+    all: { exit: 0, ok: true, status: "applied", applied: 2, files: ["new-a\n", "new-b\n"] },
+    watched: "applied",
+    unfinished: {
+      exit: 1,
+      body: { ok: false, error: "run run_bad cannot be delivered while status is failed" },
+    },
+  });
+});
+
+test("home_menu_shows_the_last_workspace", async () => {
+  // 无参数启动（桌面快捷方式）：直接进入主界面，显示上次工作区而不是向导。
+  const { mkdtemp, mkdir, writeFile } = await import("node:fs/promises");
+  const { projectIdFor } = await import("../dist/cli/settings.js");
+  const root = await mkdtemp(path.join(os.tmpdir(), "boss-t14-home-"));
+  const project = path.join(root, "project");
+  const appData = path.join(root, "appdata");
+  const projectId = projectIdFor(project);
+  const dataDir = path.join(appData, "B-O-S-S", "projects", projectId);
+  await mkdir(project, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  const createdAt = new Date().toISOString();
+  await writeFile(
+    path.join(dataDir, "project.json"),
+    JSON.stringify({
+      version: 1,
+      projectId,
+      root: project,
+      dataDir,
+      settings: { filePolicy: "auto", delegation: "auto", memberInput: false, concurrency: 2 },
+      agent: {
+        candidateId: "cand_a",
+        product: "OpenCode",
+        executable: "C:/opencode.exe",
+        argv: ["acp"],
+        transport: "acp",
+        version: "2.3.0",
+        profile: "default",
+        identityHash: "cand_a",
+        selectedAt: createdAt,
+        requestedModel: "magpie/m",
+      },
+      leadAgent: null,
+      daemon: { instanceId: "d1", createdAt },
+      graphs: {
+        tg_1: {
+          graphId: "tg_1",
+          revision: 1,
+          objective: "修正错字",
+          workspace: { root: project, mode: "files" },
+          constraints: {},
+          routing: { mode: "auto", pool: "" },
+          delegation: { mode: "auto", minimumWorkers: 1, workerNodes: ["edit"], distinctOwners: [] },
+          nodes: [
+            {
+              id: "edit",
+              title: "修改",
+              role: "lead",
+              instruction: "只改错字",
+              inputs: [],
+              outputs: [],
+              requiredCapabilities: [],
+              workspacePolicy: "files",
+              permissionProfile: "workspace-write",
+              acceptance: ["差异可审阅"],
+              readScopes: ["."],
+              writeScopes: ["."],
+              approvalOperations: [],
+              tempDir: "tmp/edit",
+            },
+          ],
+          edges: [],
+          finalAcceptance: { mode: "user", requiredEvidence: [] },
+          state: "confirmed",
+          hash: "h",
+        },
+      },
+      runs: {
+        run_1: {
+          runId: "run_1",
+          graphId: "tg_1",
+          revision: 1,
+          status: "awaiting_user",
+          pendingRequests: [],
+          createdAt,
+          mode: "synthetic",
+          reason: "尚未选择 Agent",
+        },
+      },
+    }),
+    "utf8",
+  );
+
+  const result = spawnSync(process.execPath, [cli], {
+    cwd: root,
+    env: { ...process.env, BOSS_DATA_DIR: "", LOCALAPPDATA: appData },
+    input: "q\n",
+    encoding: "utf8",
+    timeout: 60_000,
+    windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const text = result.stdout;
+
+  assert.deepEqual(
+    {
+      workspace: text.includes(`工作目录：${project}`),
+      member: text.includes("成员：OpenCode 2.3.0 · magpie/m · opencode.exe"),
+      tasks: text.includes("任务：1 个"),
+      lastRun: text.includes("最近运行：run_1 · awaiting_user（尚未选择 Agent）"),
+      menu: text.includes("1. 新建任务") && text.includes("q. 退出"),
+      noWizard: !text.includes("首次运行向导") && !text.includes("配置向导"),
+    },
+    { workspace: true, member: true, tasks: true, lastRun: true, menu: true, noWizard: true },
+  );
+});

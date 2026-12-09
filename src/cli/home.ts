@@ -3,10 +3,12 @@
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 
+import { createInProcessBackend } from "../frontend/bridge.js";
+import { FrontendClient } from "../frontend/client.js";
+import { decideDelivery, legacyWatch } from "../frontend/cli-shell.js";
 import { agentLabel } from "./agents.js";
 import { runGoalWizard, runSetup, type WizardPrompt } from "./setup.js";
 import { lastWorkspace, loadProjectState } from "./settings.js";
-import { deliverRun, watchRun } from "./tasks.js";
 
 const ask = async (
   rl: ReturnType<typeof createInterface>,
@@ -47,7 +49,11 @@ export async function runHome(): Promise<void> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const prompt: WizardPrompt = async (question, fallback) =>
     ask(rl, question, fallback);
+  // 菜单本身读项目状态；任务流程与交付一律经前端客户端发命令。
+  // 客户端必须先打开（取快照并订阅），否则 send() 会因未绑定项目而拒绝。
+  const client = new FrontendClient(createInProcessBackend({ root: state.root }));
   try {
+    await client.open();
     for (;;) {
       const last = latestRun(state);
       console.log("");
@@ -89,7 +95,7 @@ export async function runHome(): Promise<void> {
           console.log("还没有运行记录。");
           continue;
         }
-        const viewed = await watchRun(state, last.runId);
+        const viewed = legacyWatch(await client.reload({ runId: last.runId }));
         console.log("");
         console.log(`运行 ${viewed.runId} · ${viewed.status}`);
         if (viewed.reason) console.log(`原因：${viewed.reason}`);
@@ -99,17 +105,20 @@ export async function runHome(): Promise<void> {
             `交付：${viewed.delivery.status}，待应用 ${viewed.delivery.pending} 项`,
           );
           if (viewed.delivery.status === "pending") {
-            const yes = /^y(es)?$/i.test(await ask(rl, "把改动写回工作目录？[y/N]：", "n"));
-            const result = await deliverRun(state, last.runId, {
-              decision: yes ? "approve" : "deny",
-            });
-            console.log(`交付：${result.delivery?.status ?? "unknown"}`);
+            const receipt = await decideDelivery(client, last.runId, prompt);
+            if (receipt) {
+              const delivery = (
+                receipt.result?.result as { delivery?: { status?: string } } | undefined
+              )?.delivery?.status;
+              console.log(`交付：${delivery ?? receipt.status}`);
+            }
           }
         }
         continue;
       }
       if (choice === "3") {
         rl.close();
+        await client.close();
         await runSetup({ workspace: state.root });
         return;
       }
@@ -127,7 +136,7 @@ export async function runHome(): Promise<void> {
         );
         template = mode === "1" ? "single-edit" : "change-and-verify";
       }
-      await runGoalWizard(state, goal, prompt, false, template);
+      await runGoalWizard(client, goal, prompt, false, template);
     }
   } catch (error) {
     console.error("");
@@ -139,5 +148,6 @@ export async function runHome(): Promise<void> {
     }
   } finally {
     rl.close();
+    await client.close();
   }
 }
