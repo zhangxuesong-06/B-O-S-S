@@ -90,12 +90,36 @@ observe / stop / revoke。
 跨端验证 6/6：后端读模型产出的快照与事件，用**前端的真实校验器**（`validateSnapshot` / `validateEvent` /
 `isKnownEventKind`）检查全部通过。
 
+### 2026-12-09（续）— 四个用户动作跑通，并修掉三个会伤到用户的缺陷
+
+前端会话拣选 Task 1–3 后开始联调，过程中暴露出三处真实缺陷。
+
+**`run.start` 后台化。** 原来 `runTask` 是阻塞调用，回执是"运行已结束"而不是"运行已启动"，界面拿不到运行中的
+状态。现在 `onStarted` 一交出 runId 就回执（`status: "running"`, `background: true`），运行在后台继续。
+
+配套修了 `saveProjectState`：原来直接 `writeFile` 到 `project.json`，非原子。后台运行与命令并发写时，读者会读到
+半截 JSON——而 `loadProjectState` 的 catch 分支会**新建空状态并覆盖**，整个项目的图和运行凭空消失。改成先写临时
+文件再 `rename`。
+
+**`attempt.stop` 可用。** `runSoloAgent` 接受 `AbortSignal`，被停的尝试结果是 `blocked` + `"stopped by user"`，
+不是 `failed`——用户主动停，不是成员出错。两处细节：idle 等待要能被中止唤醒（原来按下停止要等满 1.5 秒，实测
+1774ms → 407ms）；循环有多条 break 路径，退出后要再判一次中止，否则会被后面的 `outcome` 判定覆盖成 completed。
+
+**读模型的 `issues` 字段曾是假的。** 写死成空数组，理由是"不该每次快照跑图校验"——不成立，`validateGraph` 是纯
+函数。后果是客户端的 `task validate` 对**任何坏图都报"没问题"**。改为现算。写测试时发现我的夹具图本身有 4 个
+校验错误，说明之前那些"健康图"测试跑在坏图上。
+
+**运行中快照曾被整份拒绝。** 运行刚启动、节点还没写 `view.json` 时，读模型给请求算出一个不存在的窗格 id。契约
+要求"声明了 paneId 的请求必须引用存在的窗格"，于是前端拒绝整份快照——**用户连任务图都打不开**。改为只在该窗格
+确实存在时才声明。
+
+这条缺陷两个独立单元测试都碰不到（"请求能通过校验"和"窗格能通过校验"各自都过），只有组合才失败。因此新增
+`test/four-user-actions.test.mjs`：真实服务 + 真实读模型 + 真实文件系统，再用前端自己的校验器检查每一份产出。
+
 **已知未完成，不假装做了：**
 
-- `run.start` 是阻塞调用：`runTask` 要等整个运行结束才返回回执，客户端拿不到"runId 已生成、运行在后台继续"的
-  即时响应。需要把运行改成后台任务，属编排层改动。
-- 需要活着的成员会话或运行句柄的命令（`run.pause/resume/cancel/retry`、`attempt.stop/retry`、
-  `member.send/input.enable/revoke`）返回 `failed` 并说明原因。契约能校验"谁能停什么"，但没有可调用的执行入口。
+- 需要活着的成员会话句柄的命令（`attempt.retry`、`member.send/input.enable/revoke`）与运行级控制
+  （`run.pause/resume/cancel/retry`）返回 `failed` 并说明原因。契约能校验"谁能停什么"，但没有可调用的执行入口。
 - `task.update`（无改图入口）、`artifact.preview`（运行不记产物清单）、`verification.run`（验收由运行本身执行）
   同上。
 - 终端（Task 7）未做：`terminal.*` 一律如实返回不可用。
