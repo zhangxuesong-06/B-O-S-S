@@ -5,6 +5,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { RequestRef } from "../core/contracts.js";
+import { requestKey } from "../core/validate.js";
 import { LiveBudget, loadLiveProfiles } from "../app/live-budget.js";
 import { runGraphTeam } from "../app/graph-team.js";
 import {
@@ -708,6 +709,8 @@ async function runSelectedAgent(
     instruction: node.instruction,
     nodeId: node.id,
     role: node.role,
+    // 单会话只有一条请求在等，队列按到达顺序发放不会错位；CLI 的
+    // `run decide` 写的就是队列，这里保持同一形式。
     decide: () => waitForSoloDecision(decideFile, 180_000),
     onView: (view) => {
       saveSoloView(runRoot, view).catch(() => {});
@@ -778,13 +781,30 @@ async function runSelectedAgent(
   };
 }
 
+/**
+ * 记录一次用户决定。
+ *
+ * `requestRef` 给出时按请求寻址：决定只对那一条请求生效，别的成员等着的
+ * 请求不会被顺手放行。省略时退化为旧行为（队列表 + 单一 permit 槽），
+ * 供尚未携带请求引用的调用方与既有测试使用。
+ */
 export async function decideRun(
   state: ProjectState,
   runId: string,
   decision: "approve" | "deny",
+  requestRef?: RequestRef,
 ): Promise<{ ok: true; runId: string; decision: string; file: string }> {
   const run = state.runs[runId];
   if (!run) throw new Error(`unknown run: ${runId}`);
+  if (requestRef) {
+    const { recordSoloPermit } = await import("../app/solo-run.js");
+    const file = await recordSoloPermit(
+      decisionFile(state.dataDir, runId),
+      requestKey(requestRef),
+      decision,
+    );
+    return { ok: true, runId, decision, file };
+  }
   // 单会话运行逐次消费许可：队列里追加一条，第二次请求必须再决定。
   if (run.mode === "live") {
     const { appendSoloDecision } = await import("../app/solo-run.js");
@@ -800,12 +820,26 @@ export async function decideRun(
   return { ok: true, runId, decision, file };
 }
 
+/**
+ * 记录一条澄清答案。`requestRef` 的语义与 `decideRun` 相同：给出时按请求
+ * 寻址，答案只会交给提问的那一条请求。
+ */
 export async function answerRun(
   state: ProjectState,
   runId: string,
   text: string,
+  requestRef?: RequestRef,
 ): Promise<{ ok: true; runId: string; answer: string; file: string }> {
   if (!state.runs[runId]) throw new Error(`unknown run: ${runId}`);
+  if (requestRef) {
+    const { recordSoloAnswer } = await import("../app/solo-run.js");
+    const file = await recordSoloAnswer(
+      decisionFile(state.dataDir, runId),
+      requestKey(requestRef),
+      text,
+    );
+    return { ok: true, runId, answer: text, file };
+  }
   const file = await patchDecisionFile(state.dataDir, runId, { answer: text });
   return { ok: true, runId, answer: text, file };
 }

@@ -19,6 +19,7 @@ import {
   waitForSoloDecision,
   type SoloPending,
 } from "./solo-run.js";
+import { requestKey } from "../core/validate.js";
 import {
   applySoloChanges,
   previewSoloChanges,
@@ -183,7 +184,14 @@ export async function runGraphTeam(
       role: node.role,
       writeScopes: node.writeScopes ?? ["."],
       readScopes: node.readScopes ?? ["."],
-      decide: () => waitForSoloDecision(options.decideFile, options.timeoutMs ?? 180_000),
+      // 按请求寻址：多成员同时等许可时，用户批准的是哪一条就只能唤醒哪一条。
+      // 用共享队列会按醒来顺序发放，用户批准乙、甲却拿到批准。
+      decide: (pending) =>
+        waitForSoloDecision(
+          options.decideFile,
+          options.timeoutMs ?? 180_000,
+          requestKey(pending.request),
+        ),
       onPending: options.onPending,
       // 每个成员的事件一产生就写进它自己的窗格，运行中即可 watch。
       onView: (nodeView) => {

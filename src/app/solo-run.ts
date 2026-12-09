@@ -596,34 +596,140 @@ export async function appendSoloDecision(
 }
 
 /**
- * 取一次许可决定。
+ * 决定文件里按请求存放的答案。
  *
- * 每批准一次只消费一条：同一次运行里的第二个权限请求必须再经用户决定，
- * 不能沿用上一次的答案。决定以队列形式记录在决定文件里。
+ * 队列形式（`permitQueue`）只够单成员运行用：它没有"这是给哪条请求的"这个
+ * 信息，两个成员同时等许可时，先到的决定会被先醒来的那个成员取走——用户
+ * 批准的是乙，甲却拿到了批准。多成员运行必须按请求寻址，所以这里多一层
+ * 以 `requestKey` 为键的映射。
+ *
+ * `answers` 同理：一条澄清的答案不能被另一条请求读走。
+ */
+interface DecisionFile {
+  permitQueue?: Array<"approve" | "deny">;
+  permits?: Record<string, "approve" | "deny">;
+  answers?: Record<string, string>;
+  updatedAt?: string;
+}
+
+const readDecisionFile = async (file: string): Promise<DecisionFile> => {
+  try {
+    return JSON.parse(await readFile(file, "utf8")) as DecisionFile;
+  } catch {
+    return {};
+  }
+};
+
+const writeDecisionFile = async (
+  file: string,
+  next: DecisionFile,
+): Promise<void> => {
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(
+    file,
+    `${JSON.stringify({ ...next, updatedAt: new Date().toISOString() }, null, 2)}\n`,
+    "utf8",
+  );
+};
+
+/**
+ * 记录一条按请求寻址的许可决定。
+ *
+ * 与 `appendSoloDecision` 的区别：那条决定认的是"下一次请求"，这条认的是
+ * "这一条请求"。同一条请求重复决定时后者覆盖前者——用户改主意应当生效，
+ * 而队列形式会让两个答案都留在队里。
+ */
+export async function recordSoloPermit(
+  file: string,
+  key: string,
+  decision: "approve" | "deny",
+): Promise<string> {
+  const current = await readDecisionFile(file);
+  await writeDecisionFile(file, {
+    ...current,
+    permits: { ...(current.permits ?? {}), [key]: decision },
+  });
+  return file;
+}
+
+/** 记录一条按请求寻址的澄清答案。 */
+export async function recordSoloAnswer(
+  file: string,
+  key: string,
+  text: string,
+): Promise<string> {
+  const current = await readDecisionFile(file);
+  await writeDecisionFile(file, {
+    ...current,
+    answers: { ...(current.answers ?? {}), [key]: text },
+  });
+  return file;
+}
+
+/**
+ * 取走某条请求的答案（许可或澄清），取走后从文件里删除。
+ *
+ * 删除是"消费"：同一条请求只会被执行一次，答案留在文件里会让重启后的
+ * 同一个请求被自动放行。
+ *
+ * 没有这条请求自己的答案时，回退到队列——`run decide <runId> approve` 这个
+ * 命令行形式没法指明是哪一条请求，只能按到达顺序发放。回退是为了让旧命令
+ * 仍然可用；能指明请求的调用方（服务层）一律按键写入，不会走到这里。
+ */
+export async function takeSoloDecision(
+  file: string,
+  key: string,
+): Promise<"approve" | "deny" | string | undefined> {
+  const current = await readDecisionFile(file);
+  const permit = current.permits?.[key];
+  if (permit !== undefined) {
+    const permits = { ...current.permits };
+    delete permits[key];
+    await writeDecisionFile(file, { ...current, permits });
+    return permit;
+  }
+  const answer = current.answers?.[key];
+  if (answer !== undefined) {
+    const answers = { ...current.answers };
+    delete answers[key];
+    await writeDecisionFile(file, { ...current, answers });
+    return answer;
+  }
+  const queue = Array.isArray(current.permitQueue) ? [...current.permitQueue] : [];
+  const queued = queue.shift();
+  if (queued === "approve" || queued === "deny") {
+    await writeDecisionFile(file, { ...current, permitQueue: queue });
+    return queued;
+  }
+  return undefined;
+}
+
+/**
+ * 等某一条请求的答案。
+ *
+ * `key` 为空时退化为队列形式（单成员运行的旧路径，T14 直接调用的也是它）。
+ * 给出 `key` 时只认这条请求自己的答案，绝不从队列里取——队列里的决定可能
+ * 是别的成员的。
  */
 export async function waitForSoloDecision(
   file: string,
   timeoutMs: number,
+  key?: string,
 ): Promise<"approve" | "deny"> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try {
-      const value = JSON.parse(await readFile(file, "utf8")) as {
-        permitQueue?: Array<"approve" | "deny">;
-      };
-      const queue = Array.isArray(value.permitQueue) ? [...value.permitQueue] : [];
+    if (key !== undefined) {
+      const value = await takeSoloDecision(file, key);
+      if (value === "approve" || value === "deny") return value;
+    } else {
+      const current = await readDecisionFile(file);
+      const queue = Array.isArray(current.permitQueue) ? [...current.permitQueue] : [];
       const decision = queue.shift();
       if (decision === "approve" || decision === "deny") {
         // 消费掉这一条，后续请求不会复用。
-        await writeFile(
-          file,
-          `${JSON.stringify({ ...value, permitQueue: queue }, null, 2)}\n`,
-          "utf8",
-        );
+        await writeDecisionFile(file, { ...current, permitQueue: queue });
         return decision;
       }
-    } catch {
-      // 文件尚未写入；继续等。
     }
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
