@@ -263,3 +263,55 @@ test("the_service_refuses_to_start_without_a_snapshot_source", async () => {
     /no snapshot source configured/,
   );
 });
+
+test("a_service_built_from_a_project_root_produces_a_valid_snapshot", async () => {
+  // 端到端：真实项目目录 → 读模型 → 快照 → 契约校验。这条路径是客户端
+  // 连上来时真正会走的，前面的测试都用内存快照替代了它。
+  const { createService } = await import("../dist/backend/service.js");
+  const { assertBackendSnapshot } = await import("../dist/backend/contracts.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-svc-"));
+  try {
+    const service = createService({ root: dir, dataDir: path.join(dir, "data") });
+    const snapshot = assertBackendSnapshot(await service.snapshot());
+    // 新项目还没有任务图，也没有运行——不是"空的图"，是真的还没有。
+    assert.equal(snapshot.graph, null);
+    assert.equal(snapshot.run, null);
+    assert.deepEqual(snapshot.panes, []);
+    assert.deepEqual(snapshot.runs, []);
+
+    // 修订号必须每次读都增大：客户端用它判断"我看到的是不是最新的"。
+    const second = await service.snapshot();
+    assert.ok(second.revision > snapshot.revision);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a_command_works_end_to_end_against_a_real_project_directory", async () => {
+  const { createService } = await import("../dist/backend/service.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-svc-cmd-"));
+  try {
+    const service = createService({ root: dir, dataDir: path.join(dir, "data") });
+    const receipt = await service.submit({
+      commandId: "cmd_open_1",
+      type: "project.open",
+      payload: { root: dir },
+    });
+    assert.equal(receipt.status, "completed");
+    // 回执里的结果对得上真实项目：项目编号是从根目录算出来的。
+    assert.equal(typeof receipt.result.projectId, "string");
+    assert.equal(receipt.result.root, path.resolve(dir));
+    assert.equal(receipt.result.graphCount, 0);
+
+    // 重放同一个 commandId 不会再执行一次，回执原样返回。
+    const replay = await service.submit({
+      commandId: "cmd_open_1",
+      type: "project.open",
+      payload: { root: dir },
+    });
+    assert.equal(replay.acceptedAt, receipt.acceptedAt);
+    assert.equal(service.receipts().length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
