@@ -44,7 +44,7 @@ import type {
 import { BACKEND_CONTRACT_VERSION } from "../core/contracts.js";
 import type { ProjectRunState, ProjectState } from "../cli/settings.js";
 import type { SelectedAgent } from "../app/solo-run.js";
-import type { TaskGraph } from "../planning/graph.js";
+import { validateGraph, type TaskGraph } from "../planning/graph.js";
 import type { UiPane, ViewState } from "../ui/transcript.js";
 import { capabilitiesFor } from "./contracts.js";
 
@@ -226,10 +226,14 @@ const graphSnapshotOf = (graph: TaskGraph): TaskGraphSnapshot => ({
     to: edge.to,
     kind: edge.kind,
   })),
-  // 阻塞项来自草稿生成；校验问题在 validateTask 里现算——这里不重复跑，
-  // 读模型不该在每次快照时执行一遍图校验。
+  // 阻塞项来自草稿生成（生成时就知道要用户拍板的事），校验问题是后端对
+  // 整张图的现算结果。两者是不同来源，不能互相替代。
+  //
+  // `validateGraph` 是纯函数、不读盘、不起进程，所以每次快照跑一遍没有代价。
+  // 曾经这里写死空数组、理由是"读模型不该每次跑图校验"——那会让客户端的
+  // `task validate` 对任何坏图都报"没问题"，是比多跑一次函数严重得多的错。
   blockers: (graph.blockers ?? []).map(issueSnapshot),
-  issues: [],
+  issues: validateGraph(graph).map(issueSnapshot),
 });
 
 const runStatusOf = (status: ProjectRunState["status"]): RunStatus => status;
