@@ -286,16 +286,20 @@ const runOf = (
 });
 
 /**
- * 这次运行的工作区。
+ * 这次运行实际改动文件的工作区。
  *
- * 运行目录是 `<dataDir>/runs/<runId>`，工作副本在它下面；但状态里没记那个
- * 路径。有视图文件时用它的目录（那就是运行目录），否则退回项目根——宁可
- * 给出项目根，也不要给一个空字符串让界面显示空白。
+ * **现在一律返回 `null`**：运行的工作副本路径没有被记进运行状态。
+ *
+ * 曾经用 `path.dirname(viewPath)` 顶替——但 `viewPath` 是
+ * `<runRoot>/view.json`，它的目录是**运行目录**，工作副本在 `<runRoot>/base`
+ * 或某个 worktree 里。也就是说那个值一直是错的，不是"可能不准"。
+ *
+ * 用项目根顶替更糟：那会让界面告诉用户"文件改在你自己选的目录里"。
+ *
+ * 要给出真值，需要运行层把工作副本路径写进状态。在那之前，`null` 是唯一
+ * 诚实的答案——界面显示"不知道"，而不是一个错的位置。
  */
-const workspaceOf = (state: ProjectState, run: ProjectRunState): string => {
-  if (run.viewPath) return path.dirname(run.viewPath);
-  return state.root;
-};
+const workspaceOf = (_state: ProjectState, _run: ProjectRunState): string | null => null;
 
 /** 运行实际使用的 Agent；与 `agents` 里"用户当前选定"的那个不是一回事。 */
 const runAgentRef = (agent: SelectedAgent | null | undefined): RunAgentRef | null => {

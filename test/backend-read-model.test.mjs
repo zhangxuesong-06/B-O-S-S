@@ -569,3 +569,38 @@ test("a_query_can_pick_which_run_and_which_graph_to_show", () => {
   assert.equal(noRun.graph.graphId, "tg_2");
   assert.equal(noRun.graph.objective, "另一张图");
 });
+
+test("a_run_does_not_claim_a_workspace_it_has_no_evidence_for", () => {
+  // 运行通常在 `<dataDir>/runs/<id>/` 下的副本里跑，那个路径没被记进状态。
+  // 用 viewPath 的目录顶替会给出**运行目录**（不是工作副本），用项目根顶替
+  // 会给出用户原目录——两个都是错的，而界面会当成"文件改在这里"显示。
+  //
+  // 按不变式"不得声称没有证据的事"，答案是 null：界面显示"不知道"。
+  const snapshot = assertBackendSnapshot(build());
+  assert.equal(snapshot.run.workspace, null);
+
+  // 给了就必须是非空字符串——空串会被界面显示成一个空白的工作区。
+  const withWorkspace = state({
+    runs: { run_1: { ...state().runs.run_1 } },
+  });
+  const explicit = assertBackendSnapshot(
+    buildSnapshot({
+      state: withWorkspace,
+      runId: "run_1",
+      view: null,
+      configs: [],
+      now,
+    }),
+  );
+  assert.equal(explicit.run.workspace, null);
+
+  // 空字符串被拒：界面上那会是一个空白的工作区，看起来像"没有工作区"。
+  assert.throws(
+    () =>
+      assertBackendSnapshot({
+        ...build(),
+        run: { ...build().run, workspace: "" },
+      }),
+    (error) => error.code === "ERR_REQUIRED_FIELD" && error.path === "run.workspace",
+  );
+});
