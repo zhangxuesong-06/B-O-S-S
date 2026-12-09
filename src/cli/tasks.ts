@@ -293,12 +293,21 @@ export async function runTask(
     let result: TeamRunResult;
     try {
       result = fake
-        ? await runScriptedTeam({ onPending, decide })
+        ? await runScriptedTeam({
+            projectId: state.projectId,
+            runId,
+            onPending,
+            decide,
+          })
         : await (async () => {
             const runRoot = externalRunRoot(state, runId);
             return runLiveTeam({
               profiles,
               budget: budget as LiveBudget,
+              // 请求引用会持久化进 project.json，并进入前端快照；必须
+              // 指向真实的项目与运行，不能是团队夹具的固定标识。
+              projectId: state.projectId,
+              runId,
               cwd: path.join(runRoot, "base"),
               sourceRoot: state.root,
               excludeRoots: [state.dataDir, runRoot],
@@ -556,6 +565,9 @@ async function runGraphTask(
     lead,
     member,
     decideFile,
+    // 每个节点的请求引用与 Assignment 都指向这次真实运行。
+    projectId: state.projectId,
+    runId,
     timeoutMs: 240_000,
     seedFiles: options.seed?.seedFiles,
     onPending: async (pending) => {
@@ -681,6 +693,9 @@ async function runSelectedAgent(
   const result = await runSoloAgent({
     root: state.root,
     runRoot,
+    // 单会话的请求引用同样带真实项目与运行标识。
+    projectId: state.projectId,
+    runId,
     seedFiles: options.seed?.seedFiles,
     agent,
     goal: graph.objective || node.title,

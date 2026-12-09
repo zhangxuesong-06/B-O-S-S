@@ -63,6 +63,10 @@ export interface SoloRunOptions {
   writeScopes?: string[];
   /** 节点可读的相对范围；缺省为整棵工作副本。 */
   readScopes?: string[];
+  /** 真实项目标识；缺省保留独立场景使用的固定值。 */
+  projectId?: string;
+  /** 真实运行标识；缺省取运行目录名（单会话运行时它就是真实 runId）。 */
+  runId?: string;
   /** 从上一轮尚未写回的交付里带入基线的文件。 */
   seedFiles?: Array<{ relativePath: string; sourcePath: string }>;
   /** 用户对该权限请求的决定；由 CLI 从决定文件读出。 */
@@ -211,12 +215,16 @@ export async function runSoloAgent(
   }
 
   const attemptId = "att_solo";
+  // 请求引用与 Assignment 用同一组标识；图运行里运行目录名是节点名，
+  // 不能拿它当 runId，否则持久化的引用指向一个不存在的运行。
+  const runId = options.runId ?? path.basename(options.runRoot);
+  const projectId = options.projectId ?? "proj_solo";
   const readOnlyScope = (options.writeScopes ?? ["."]).length === 0;
   const prepared = await prepareAttemptWorkspace({
     baseRoot,
     attemptRoot,
     assignment: {
-      runId: path.basename(options.runRoot),
+      runId,
       revision: 1,
       nodeId: options.nodeId,
       attemptId,
@@ -248,8 +256,8 @@ export async function runSoloAgent(
   const port = portFor(config, options.portFactory);
   const sessionId = "sess_solo";
   const route = {
-    projectId: "proj_solo",
-    runId: path.basename(options.runRoot),
+    projectId,
+    runId,
     revision: 1,
     nodeId: options.nodeId,
     attemptId,

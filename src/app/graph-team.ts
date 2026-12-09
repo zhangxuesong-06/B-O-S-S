@@ -32,6 +32,9 @@ export interface GraphTeamOptions {
   lead: SelectedAgent;
   member: SelectedAgent;
   decideFile: string;
+  /** 真实项目与运行标识；缺省时各节点沿用运行目录名。 */
+  projectId?: string;
+  runId?: string;
   onPending?: (pending: SoloPending[]) => void | Promise<void>;
   onNode?: (nodeId: string, status: string) => void | Promise<void>;
   timeoutMs?: number;
@@ -171,6 +174,8 @@ export async function runGraphTeam(
     const result = await runSoloAgent({
       root: baseRoot,
       runRoot: path.join(options.runRoot, "nodes", runId),
+      ...(options.projectId ? { projectId: options.projectId } : {}),
+      ...(options.runId ? { runId: options.runId } : {}),
       agent,
       goal: options.graph.objective,
       instruction: prompt,
