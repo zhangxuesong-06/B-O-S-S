@@ -52,6 +52,7 @@ import {
   type RequestSnapshot,
   type Route,
   type RunListItem,
+  type RunAgentRef,
   type RunSnapshot,
   type ScreenBuffer,
   type SessionSnapshot,
@@ -533,6 +534,20 @@ const assertRunListItem = (value: unknown, path: string): RunListItem => {
   };
 };
 
+/**
+ * 运行实际使用的 Agent。三个字段都必填：界面靠产品名与模型显示"谁在跑"，
+ * 缺一个就会显示成空白而不是"不知道"。
+ */
+const assertRunAgentRef = (value: unknown, path: string): RunAgentRef | null => {
+  if (value === null) return null;
+  const record = requiredRecord(value, path);
+  return {
+    agentId: stringField(record, "agentId", path),
+    product: stringField(record, "product", path),
+    model: nullableString(record.model, `${path}.model`),
+  };
+};
+
 const assertRun = (value: unknown, path: string): RunSnapshot | null => {
   if (value === null) return null;
   const record = requiredRecord(value, path);
@@ -544,6 +559,18 @@ const assertRun = (value: unknown, path: string): RunSnapshot | null => {
     status: oneOf(record.status, `${path}.status`, "ERR_TYPE", RUN_STATUSES),
     mode: oneOf(record.mode, `${path}.mode`, "ERR_TYPE", RUN_MODES),
     createdAt: requiredTime(record.createdAt, `${path}.createdAt`),
+    workspace: stringField(record, "workspace", path),
+    member: assertRunAgentRef(record.member, `${path}.member`),
+    lead: assertRunAgentRef(record.lead, `${path}.lead`),
+    unresolvedRequests: requiredInteger(
+      record.unresolvedRequests,
+      `${path}.unresolvedRequests`,
+      0,
+    ),
+    viewPath:
+      record.viewPath === null || record.viewPath === undefined
+        ? null
+        : requiredString(record.viewPath, `${path}.viewPath`),
     verification:
       record.verification === null || record.verification === undefined
         ? null
