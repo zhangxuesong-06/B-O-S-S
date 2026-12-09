@@ -40,14 +40,16 @@ test("package_bundles_mingit", async () => {
     return;
   }
 
-  const out = path.resolve("dist-package", `t25-git-${Date.now()}.zip`);
+  // 打包产物写到测试自己的临时目录：`dist-package/` 是被跟踪的仓库路径，
+  // 每跑一次就往里留一个约 91MB 的 ZIP，会污染工作树。
+  const root = await mkdtemp(path.join(os.tmpdir(), "boss-t25-git-"));
+  const out = path.join(root, `t25-git-${Date.now()}.zip`);
   const raw = execFileSync(process.execPath, ["tools/package-internal.mjs", "--out", out], {
     encoding: "utf8",
   });
   const summary = JSON.parse(raw.slice(raw.indexOf("{")));
   assert.equal(summary.optional.mingit, "bundled");
 
-  const root = await mkdtemp(path.join(os.tmpdir(), "boss-t25-git-"));
   const extract = path.join(root, "unpacked");
   await mkdir(extract, { recursive: true });
   execFileSync("powershell", [
