@@ -1008,6 +1008,41 @@ export type BackendCommandOf<K extends BackendCommandName> = BackendCommandEnvel
 export type BackendCommand = BackendCommandEnvelope;
 
 /**
+ * 后端可以发出的事件种类。
+ *
+ * 两侧必须用同一份清单：前端遇到不认识的 kind 会静默丢弃（它的
+ * `isKnownEventKind` 就是这么判的），后端多发一个名字就等于那条事件没发生。
+ * 所以这张表是契约的一部分，不是实现细节。
+ *
+ * `run.*` / `node.status` / `snapshot.invalidated` / `task.confirmed` 属于整个
+ * 运行或项目，前端不把它们归到任何一个窗格；其余事件必须带 `payload.paneId`。
+ */
+export const BACKEND_EVENT_KINDS = [
+  "run.started",
+  "snapshot.invalidated",
+  "run.status",
+  "run.finished",
+  "node.status",
+  "pane.joined",
+  "pane.entry",
+  "pane.status",
+  "pane.heartbeat",
+  "pane.attach",
+  "pane.screen",
+  "pane.input",
+  "request.created",
+  "request.decided",
+  "request.expired",
+  "request.closed",
+  "scope.denied",
+  "terminal.takeover",
+  "terminal.released",
+  "terminal.detached",
+] as const;
+
+export type BackendEventKind = (typeof BACKEND_EVENT_KINDS)[number];
+
+/**
  * 后端向前端推送的有序事件。在 PublicEvent 之上补充来源与窗格归属：前端
  * 据此把事件放进正确的窗格，并区分窗格内容与后端自身的状态变化。
  *
