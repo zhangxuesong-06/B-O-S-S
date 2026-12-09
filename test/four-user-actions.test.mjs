@@ -13,21 +13,67 @@ import test from "node:test";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createService } from "../dist/backend/service.js";
 import { EventStream } from "../dist/backend/event-stream.js";
 import { assertBackendSnapshot, assertBackendEvent } from "../dist/backend/contracts.js";
 
 /**
- * 前端校验器是可选的。
+ * 前端校验器。
  *
- * 它在前端工作树里（`src/frontend`），后端工作树通常没有。有就用它检查
- * ——那是"两边真能对接"的最强证据；没有就退回后端自己的校验器，仍然能
- * 验证内部一致性。
+ * 有它才是"两边真能对接"的证据；没有就退回后端自己的校验器，仍验证内部
+ * 一致性——但**两种情形必须能区分**，否则一条"两边对不上"的缺陷会被两层
+ * 后端自己写的校验器一起放过。
+ *
+ * 因此：
+ * - `BOSS_FRONTEND_CONTRACTS` 显式给出时**必须**导入成功，失败就让测试失败。
+ *   静默回退会让"我明明指定了前端校验器"变成一句空话。
+ * - 没有显式给出时按默认位置探测；探测不到才回退，并在测试名里如实标注。
+ *
+ * 默认位置用 `import.meta.url` 解析成绝对路径：相对路径是按调用方文件所在
+ * 目录解析的，不是 cwd——在后端工作树里能碰巧找到兄弟目录，换一个检出位置
+ * 就找不到，而那时回退是静默的，测试照样绿。
  */
-const frontend = await import(
-  process.env.BOSS_FRONTEND_CONTRACTS ?? "../../B-O-S-S/dist/frontend/contracts.js"
-).catch(() => null);
+const explicitFrontend = process.env.BOSS_FRONTEND_CONTRACTS;
+
+const loadFrontend = async () => {
+  const target = explicitFrontend
+    ? pathToFileURL(path.resolve(explicitFrontend)).href
+    : pathToFileURL(
+        path.resolve(
+          // `new URL(...).pathname` 在 Windows 上会给出 `/D:/...` 这种带前导
+          // 斜杠与百分号转义的形式，`path.resolve` 处理不了。`fileURLToPath`
+          // 才是跨平台的正确做法。
+          path.dirname(fileURLToPath(import.meta.url)),
+          "..",
+          "..",
+          "B-O-S-S",
+          "dist",
+          "frontend",
+          "contracts.js",
+        ),
+      ).href;
+  try {
+    return await import(target);
+  } catch (error) {
+    if (explicitFrontend) {
+      // 显式指定却导入失败：让测试失败，不静默回退。
+      throw new Error(
+        `BOSS_FRONTEND_CONTRACTS is set to ${explicitFrontend} but could not be imported: ${String(error)}`,
+      );
+    }
+    return null;
+  }
+};
+
+const frontend = await loadFrontend();
+
+/** 用的是哪一套校验器；测试名里如实写出来，避免"绿了但没验到"。 */
+const validatorName = frontend
+  ? "frontend"
+  : "backend-only (frontend validators not found)";
+
 const validateSnapshot = frontend?.validateSnapshot ?? ((value) => {
   assertBackendSnapshot(value);
   return [];
@@ -37,7 +83,7 @@ const validateEvent = frontend?.validateEvent ?? ((value) => {
   return [];
 });
 
-test("the_four_user_actions_work_end_to_end", async () => {
+test(`the_four_user_actions_work_end_to_end [${validatorName}]`, async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "boss-4a-"));
   try {
   const root = path.join(dir, "proj"); await mkdir(root, { recursive: true });
