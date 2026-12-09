@@ -32,9 +32,13 @@ export type Disposition =
   | { kind: "unavailable"; reason: string };
 
 /**
- * 每一类命令归哪一层执行。这张表是**声明**，不是实现：
- * 服务启动时逐项核对，任何一条命令没有归属都会在启动时暴露，而不是等用户
- * 点到它才失败。
+ * 每一类命令归哪一层执行。这张表是**声明**，不是实现。
+ *
+ * 谁负责把声明与实现对齐：`src/backend/service.ts` 的 `#invoke` 按命令名
+ * 派发，`IMPLEMENTED_COMMANDS` 列出它真正实现的那些，测试
+ * `every_command_name_is_either_implemented_or_explicitly_not` 把两者与
+ * `BACKEND_COMMAND_NAMES` 对照。新增一条命令却忘了实现，测试会指出它落在
+ * "既不在已实现清单、也不在终端/未实现清单"里——而不是等用户点到它才失败。
  */
 export type CommandHandler = BackendCommandName;
 

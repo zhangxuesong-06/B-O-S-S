@@ -18,6 +18,7 @@ import {
   CAPABILITY_NAMES,
   BACKEND_COMMAND_NAMES,
   BACKEND_CONTRACT_VERSION,
+  BACKEND_EVENT_KINDS,
   FRONTEND_CAPABILITIES,
   type AgentRef,
   type ArtifactSnapshot,
@@ -1217,14 +1218,21 @@ const crossReference = (snapshot: BackendSnapshot): void => {
 const requiresRequestRef = (kind: string): boolean =>
   kind.startsWith("request.") || kind.startsWith("permission.");
 
-/** 只属于整个运行或项目的事件：前端不把它们归到任何一个窗格。 */
+/** 已知事件种类；与 `RUN_SCOPED_KINDS` 共用同一个来源。 */
+const EVENT_KINDS: ReadonlySet<string> = new Set(BACKEND_EVENT_KINDS);
+
+/**
+ * 只属于整个运行或项目的事件：前端不把它们归到任何一个窗格。
+ *
+ * 这张表是 `BACKEND_EVENT_KINDS` 的子集，且必须逐字一致——把某个名字只写
+ * 在这里、不写进清单，那条事件会被前端当成未知种类丢掉。
+ */
 const RUN_SCOPED_KINDS: ReadonlySet<string> = new Set([
   "run.started",
   "run.status",
   "run.finished",
   "snapshot.invalidated",
   "node.status",
-  "task.confirmed",
 ]);
 
 /**
@@ -1248,6 +1256,15 @@ const RUN_SCOPED_KINDS: ReadonlySet<string> = new Set([
 export function assertBackendEvent(value: unknown): BackendEvent {
   const event = assertEnvelope(value);
   const record = requiredRecord(value, "$");
+  // 未知种类必须当场拒绝：前端遇到不认识的 kind 会静默丢弃，后端却以为
+  // 发出去了。多发一个名字等于那条事件从未发生，且没有任何报错。
+  if (!EVENT_KINDS.has(event.kind)) {
+    fail(
+      "ERR_TYPE",
+      "kind",
+      `unknown event kind; must be one of ${[...EVENT_KINDS].join(", ")}`,
+    );
+  }
   const source = oneOf(record.source, "source", "ERR_PANE_SOURCE", EVENT_SOURCES);
   if (source === "terminal" && requiresRequestRef(event.kind)) {
     fail(
@@ -2204,6 +2221,7 @@ const ledgerCommandId = (raw: unknown): string =>
 export {
   BACKEND_COMMAND_NAMES,
   BACKEND_CONTRACT_VERSION,
+  BACKEND_EVENT_KINDS,
   FRONTEND_CAPABILITIES,
 } from "../core/contracts.js";
 

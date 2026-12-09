@@ -13,6 +13,7 @@ import test from "node:test";
 import {
   BACKEND_COMMAND_NAMES,
   BACKEND_CONTRACT_VERSION,
+  BACKEND_EVENT_KINDS,
   CommandReceiptLedger,
   assertBackendCommand,
   assertBackendEvent,
@@ -1985,4 +1986,22 @@ test("the_project_carries_the_settings_the_settings_page_shows", () => {
     ),
     { code: "ERR_RANGE", path: "project.settings.concurrency" },
   );
+});
+test("an_event_kind_the_frontend_does_not_know_is_refused", () => {
+  // 前端遇到不认识的 kind 会静默丢弃。后端若照发不误，那条事件等于从未
+  // 发生，而且两边都不会报错——比发错更糟。所以未知种类必须当场拒绝。
+  assert.deepEqual(
+    rejection(() => assertBackendEvent(requestCreated({ kind: "pane.exploded" }))),
+    { code: "ERR_TYPE", path: "kind" },
+  );
+
+  // 清单里的每一种都应当能通过校验的形状检查。逐个试，避免清单里混进
+  // 一个永远不会被接受的名字。
+  for (const kind of BACKEND_EVENT_KINDS) {
+    const runScoped = ["run.started", "run.status", "run.finished", "snapshot.invalidated", "node.status"];
+    const base = runScoped.includes(kind)
+      ? { ...requestCreated(), kind, payload: {} }
+      : requestCreated({ kind });
+    assert.doesNotThrow(() => assertBackendEvent(base), `kind ${kind} should validate`);
+  }
 });
