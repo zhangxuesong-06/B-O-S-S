@@ -99,9 +99,11 @@ test("every_command_name_is_either_implemented_or_explicitly_not", () => {
   const unimplemented = BACKEND_COMMAND_NAMES.filter(
     (name) => !IMPLEMENTED_COMMANDS.has(name) && !terminal.has(name),
   );
-  // 这些是需要活着的成员会话或运行句柄才能执行的命令，当前编排模块还没有
-  // 可调用的入口。列在这里是为了让"未实现"是明确的清单，而不是意外。
+  // 这些命令能通过契约校验，但当前没有可调用的执行入口：要么需要活着的
+  // 成员会话/运行句柄，要么所需的输入还没被运行记录下来。列在这里是为了
+  // 让"未实现"是明确的清单，而不是意外。
   assert.deepEqual(unimplemented, [
+    "task.update",
     "run.pause",
     "run.resume",
     "run.cancel",
@@ -111,7 +113,38 @@ test("every_command_name_is_either_implemented_or_explicitly_not", () => {
     "member.send",
     "member.input.enable",
     "member.revoke",
+    "artifact.preview",
+    "verification.run",
   ]);
+});
+
+test("a_command_with_no_execution_path_fails_instead_of_reporting_success", async () => {
+  // 审阅发现的问题：这三条曾返回 completed 却什么都没改。用户点了"更新"
+  // 却什么都没变，比明确失败更糟——他会以为生效了。
+  const { instance } = service();
+  for (const [type, payload] of [
+    ["task.update", { graphId: "tg_1", revision: 2 }],
+    ["artifact.preview", { runId: "run_1", artifactId: "art_1" }],
+    ["verification.run", { runId: "run_1" }],
+  ]) {
+    const receipt = await instance.submit({
+      commandId: `cmd_${type.replace(/\./g, "_")}`,
+      type,
+      projectId: "proj_1",
+      payload,
+    });
+    // 校验层可能先拒（快照里没有图/运行），也可能放行到派发；两种都不能
+    // 报 completed。失败原因必须是真实的那个：图不存在就说图不存在，
+    // 有图但没实现就说没实现——不能编一个笼统的理由。
+    assert.notEqual(receipt.status, "completed", `${type} must not claim completion`);
+    if (receipt.status === "failed") {
+      assert.match(
+        receipt.detail,
+        /not implemented|unknown (graph|run)/,
+        `${type} should say why, got: ${receipt.detail}`,
+      );
+    }
+  }
 });
 
 test("a_terminal_command_is_refused_with_a_reason_not_faked", async () => {

@@ -197,9 +197,14 @@ export class BackendService {
     const command = outcome.command;
     if (TERMINAL_COMMANDS.has(command.type)) {
       const unavailable = unavailableWithoutTerminalHost(command);
+      // 用 failed 而不是 rejected：这条命令本身合法（引用、窗格、身份都
+      // 对得上），缺的是后端能力。rejected 在契约里意味着"命令不成立，
+      // 修正后可以重发"，而且被拒绝的命令不占用 commandId——但这条已经
+      // 受理过了，再标成 rejected 会让账本自相矛盾。用 failed 表达"成立
+      // 但执行不了"，同时保留 commandId 的去重语义。
       return this.#ledger.settle(
         command.commandId,
-        "rejected",
+        "failed",
         unavailable.kind === "unavailable" ? unavailable.reason : null,
         "ERR_TERMINAL_UNAVAILABLE",
       );
@@ -334,13 +339,14 @@ export class BackendService {
         };
       }
       case "task.update": {
-        // 任务图的修订由 planning 模块产生；这里只回读当前版本，不凭空改图。
+        // 名字是"更新"，但当前没有可调用的改图入口：任务图的修订由
+        // planning 模块产生，凭空改 revision 会让确认哈希失去意义。
+        // 所以这里**如实说没做**，而不是回读一个版本号冒充"已更新"。
         const graph = state.graphs[text("graphId")];
         if (!graph) throw new Error(`unknown graph: ${text("graphId")}`);
-        return {
-          result: { graphId: graph.graphId, revision: graph.revision },
-          detail: null,
-        };
+        throw new Error(
+          "task.update is not implemented: the graph is produced by the planning module and has no edit entry point yet",
+        );
       }
       case "run.start": {
         const started = await runTask(state, text("graphId"), {
@@ -402,22 +408,27 @@ export class BackendService {
         };
       }
       case "verification.run": {
-        // 验收命令由运行本身在组合后执行；这里不能替它跑，否则"验收结果
-        // 来自哪次运行"就说不清了。
+        // 验收命令由运行本身在组合后执行，服务不能替它跑——否则"这个验收
+        // 结果来自哪次运行"就说不清了。但这条命令叫 run，回读一个已有结果
+        // 冒充"刚跑完"会误导用户，所以如实说没做，并把已有结果一并给出
+        // 供界面显示（放在 detail 里说明它是旧的）。
         const run = state.runs[text("runId")];
         if (!run) throw new Error(`unknown run: ${text("runId")}`);
-        return {
-          result: { runId: run.runId, verification: run.verification ?? null },
-          detail: run.verification ? "verification result read" : "no verification recorded",
-        };
+        throw new Error(
+          run.verification
+            ? "verification.run is not implemented: this run already recorded a verification result; the service cannot re-run it"
+            : "verification.run is not implemented: verification is executed by the run itself",
+        );
       }
       case "artifact.preview": {
+        // 产物预览需要真实的产物清单（`ArtifactSnapshot` 目前由运行写入，
+        // 状态里还没有）。把 viewPath 当产物预览返回会让界面显示一个
+        // 与产物无关的文件。
         const run = state.runs[text("runId")];
         if (!run) throw new Error(`unknown run: ${text("runId")}`);
-        return {
-          result: { runId: run.runId, artifactId: text("artifactId"), previewPath: run.viewPath ?? null },
-          detail: null,
-        };
+        throw new Error(
+          "artifact.preview is not implemented: the run does not record an artifact list yet",
+        );
       }
       case "delivery.approve": {
         const delivered = await deliverRun(state, text("runId"), {
@@ -518,7 +529,14 @@ const stripUndefined = <T extends object>(value: T): Partial<T> => {
   return out;
 };
 
-/** 命令名到"是否已实现"的清单，供启动时自检。 */
+/**
+ * 命令名到"是否真的实现了"的清单，供启动自检。
+ *
+ * 只列**真的改变了状态或真的产出了数据**的命令。三条曾在这里但被移出：
+ * `task.update`（没有改图入口）、`artifact.preview`（运行不记产物清单）、
+ * `verification.run`（验收由运行本身执行）。它们仍能通过契约校验，但执行
+ * 时返回 failed 并说明原因——比回读一个版本号冒充"已更新"要好。
+ */
 export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "project.open",
   "agent.refresh",
@@ -527,13 +545,10 @@ export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "agent.models",
   "task.create",
   "task.confirm",
-  "task.update",
   "run.start",
   "request.answer",
   "request.approve",
   "request.deny",
-  "verification.run",
-  "artifact.preview",
   "delivery.approve",
   "delivery.reject",
   "preferences.export",
