@@ -38,6 +38,14 @@ export interface GraphTeamOptions {
   runId?: string;
   onPending?: (pending: SoloPending[]) => void | Promise<void>;
   onNode?: (nodeId: string, status: string) => void | Promise<void>;
+  /**
+   * 登记某个节点的中止控制器。
+   *
+   * 用户按"停止"时，`attempt.stop` 需要找到**正在跑的那一个节点**并让它
+   * 收尾。节点是串行跑的，所以任一时刻最多一个控制器有效；传 null 表示
+   * 该节点已结束、不必再登记。
+   */
+  onAbort?: (nodeId: string, controller: AbortController | null) => void;
   timeoutMs?: number;
   portFactory?: Parameters<typeof runSoloAgent>[0]["portFactory"];
   seedFiles?: Array<{ relativePath: string; sourcePath: string }>;
@@ -172,6 +180,10 @@ export async function runGraphTeam(
       await writeView();
     }
     await options.onNode?.(node.id, `running:${agent.product}`);
+    // 登记中止控制器：这是 attempt.stop 能找到"正在跑的那个节点"的唯一
+    // 途径。节点结束后立刻注销，避免停到一个已经结束的尝试。
+    const controller = new AbortController();
+    options.onAbort?.(node.id, controller);
     const result = await runSoloAgent({
       root: baseRoot,
       runRoot: path.join(options.runRoot, "nodes", runId),
@@ -205,7 +217,9 @@ export async function runGraphTeam(
       },
       timeoutMs: options.timeoutMs,
       portFactory: options.portFactory,
+      abort: controller.signal,
     });
+    options.onAbort?.(node.id, null);
     await saveSoloView(path.join(options.runRoot, "nodes", runId), result.view);
     const preview = await previewSoloChanges({
       baseRoot,

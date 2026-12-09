@@ -76,6 +76,14 @@ export interface SoloRunOptions {
   /** 事件流里等不到下一件事时的上限。 */
   timeoutMs?: number;
   portFactory?: (config: LaunchConfig) => RuntimePort;
+  /**
+   * 外部中止。
+   *
+   * 用户按"停止"时，`attempt.stop` 通过它让这次尝试尽快收尾：循环不再等
+   * 下一件事，`finally` 里的 `port.stop` 关掉会话。中止不是失败——结果状态
+   * 是 `stopped`，界面据此显示"已停止"而不是"失败"。
+   */
+  abort?: AbortSignal;
 }
 
 export interface SoloRunResult {
@@ -188,6 +196,30 @@ async function copyBase(
     },
   });
 }
+
+/**
+ * 等一小段安静时间，但中止时立刻返回。
+ *
+ * 只用于主循环的 idle 等待：它必须能被中止打断，否则用户按"停止"之后
+ * 界面还要等满一个安静窗口才反应。
+ */
+const idleWait = (ms: number, abort?: AbortSignal): Promise<null> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      abort?.removeEventListener("abort", onAbort);
+      resolve(null);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(null);
+    };
+    if (abort?.aborted) {
+      clearTimeout(timer);
+      resolve(null);
+      return;
+    }
+    abort?.addEventListener("abort", onAbort, { once: true });
+  });
 
 export async function runSoloAgent(
   options: SoloRunOptions,
@@ -354,6 +386,8 @@ export async function runSoloAgent(
   const iterator = port.events(session)[Symbol.asyncIterator]();
   const deadline = Date.now() + timeoutMs;
   let collectedFinal: string | null = null;
+  /** 用户中止了这次尝试。中止不是失败，结果里要分开说。 */
+  let stopped = false;
   // 只保留一个未决的 next()：超时轮询若每次都新建 next()，被放弃的那个
   // 仍会抢走下一件事，正文就丢了。
   let pendingNext: Promise<IteratorResult<{ kind: string; payload: Record<string, unknown> }>> | null =
@@ -364,12 +398,19 @@ export async function runSoloAgent(
   };
   try {
     while (Date.now() < deadline) {
+      // 用户按了停止：不再等下一件事，直接收尾。`finally` 会关掉会话。
+      if (options.abort?.aborted) {
+        stopped = true;
+        break;
+      }
       // 回合结束后队列里仍可能压着正文分片：给它一段安静窗口再收尾，
       // 不能因为 send 已返回就立刻跳出。
       const idleMs = sendOutcome ? 1_500 : 250;
       const next = await Promise.race([
         takeNext(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), idleMs)),
+        // 安静窗口也要能被中止唤醒：否则用户按下"停止"后还要等满 1.5 秒，
+        // 界面看起来像没反应。
+        idleWait(idleMs, options.abort),
       ]);
       if (next === null) {
         // 只在“已经等满安静窗口”时收尾；send 返回早于事件时不能立刻跳出。
@@ -488,8 +529,32 @@ export async function runSoloAgent(
     }
   }
 
+  // 循环可能从任何一条 break 路径退出；中止标记在这里补一次，确保
+  // 无论从哪条路径退出，只要用户按过停止就报 stopped 而不是 completed。
+  if (options.abort?.aborted) stopped = true;
+
   const outcome = sendOutcome ?? (await sending);
   const text = collectedFinal ?? finalText;
+  // 用户中止：这不是失败。会话被主动关掉，成员没有出错，所以状态是
+  // blocked 并说明原因——界面据此显示"已停止"而不是"失败"。
+  // 放在回合失败判定之前：中止时 send 往往也不会正常返回，先判中止才能
+  // 给出正确的原因。
+  if (stopped) {
+    entries("已按用户要求停止这次尝试", "result", "host");
+    setStatus("done");
+    return {
+      status: "blocked",
+      reason: "stopped by user",
+      finalText: text,
+      entries: view.panes[0]!.entries.length,
+      pending,
+      denials,
+      workspace: prepared.workspace,
+      scopeViolations: [],
+      fenceEvidence,
+      view,
+    };
+  }
   if (outcome !== "done") {
     entries(`回合失败：${outcome.error}`, "result", "host");
     setStatus("done");
