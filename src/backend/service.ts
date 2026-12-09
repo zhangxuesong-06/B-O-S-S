@@ -43,6 +43,7 @@ import {
   type CommandReceipt,
 } from "./contracts.js";
 import { TERMINAL_COMMANDS, unavailableWithoutTerminalHost } from "./commands.js";
+import { buildSnapshot, readDeliveryItems, readRunView } from "./read-model.js";
 
 /** 一次派发的结果：给客户端的可见数据，写进回执的 `result`。 */
 export interface DispatchResult {
@@ -70,15 +71,62 @@ export interface ServiceDeps {
 const defaultDeps = (): ServiceDeps => ({
   loadState: loadProjectState,
   saveState: saveProjectState,
-  // 快照由 Task 3 的 read-model 提供；在那之前调用方必须显式给出，
-  // 否则服务无法核对命令——见 `ServiceOptions.snapshot`。
   snapshot: () => {
     throw new Error(
-      "no snapshot source configured; the backend service needs a read model (Task 3)",
+      "no snapshot source configured; pass `snapshot` or use createService()",
     );
   },
   now: () => new Date().toISOString(),
 });
+
+/**
+ * 用读模型给服务提供快照。
+ *
+ * 服务与读模型分开是为了可测：服务的测试只需一份内存快照，不必搭项目
+ * 目录；而真实运行时快照来自状态文件与视图文件。这个函数是两者的接缝。
+ *
+ * `revision` 每次读都加一：客户端用它做 `expectedRevision` 检查，如果两次
+ * 读快照拿到同一个修订号，客户端的"我看到的是最新的"判断就失效了。
+ */
+export const snapshotSource =
+  (options: {
+    root: string;
+    dataDir?: string;
+    loadState?: ServiceDeps["loadState"];
+    now?: () => string;
+    /** 已包含的最后事件序号；由事件流提供。 */
+    lastSeq?: () => number;
+    /** 配置与能力证据；由探测提供。 */
+    configs?: () => Promise<import("../core/contracts.js").CapabilitySet[]>;
+  }) => {
+  // 修订号按快照源各自计数：两个服务实例共享一个计数器会让双方的
+  // expectedRevision 互相干扰。
+  let revision = 0;
+  return async (): Promise<import("../core/contracts.js").BackendSnapshot> => {
+    const load = options.loadState ?? loadProjectState;
+    const now = options.now ?? (() => new Date().toISOString());
+    const state = await load(options.root, options.dataDir);
+    // 取最近的一次运行来读视图；没有运行就没有窗格。
+    const runs = Object.values(state.runs);
+    const latest = runs.reduce<typeof runs[number] | null>(
+      (best, item) => (best === null || item.createdAt >= best.createdAt ? item : best),
+      null,
+    );
+    const view = latest ? await readRunView(latest) : null;
+    const deliveryItems = latest ? await readDeliveryItems(latest) : [];
+    revision += 1;
+    return buildSnapshot({
+      state,
+      ...(latest ? { runId: latest.runId } : {}),
+      view,
+      configs: options.configs ? await options.configs() : [],
+      deliveryItems,
+      lastSeq: options.lastSeq?.() ?? 0,
+      revision,
+      now,
+    });
+  };
+};
 
 export interface ServiceOptions extends Partial<ServiceDeps> {
   /** 项目根目录；命令里不带路径时用它。 */
@@ -112,6 +160,16 @@ export class BackendService {
   /** 当前全部回执，供客户端重连后补齐。 */
   receipts(): CommandReceipt[] {
     return this.#ledger.list();
+  }
+
+  /**
+   * 当前快照。
+   *
+   * 客户端连上来时先要这一份，再从它的 `lastSeq` 之后订阅事件。命令的
+   * `expectedRevision` 也与这里给出的 `revision` 比对。
+   */
+  snapshot(): Promise<BackendSnapshot> {
+    return this.#deps.snapshot();
   }
 
   /**
@@ -483,3 +541,30 @@ export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "release.audit",
   "workspace.init",
 ]);
+
+/**
+ * 按项目根目录起一个服务。
+ *
+ * 这是 CLI 与将来桌面客户端共用的入口：快照来自读模型，状态来自项目文件，
+ * 事件序号来自事件流（没有事件流时为 0）。
+ */
+export const createService = (options: {
+  root: string;
+  dataDir?: string;
+  /** 事件流；给出时快照的 lastSeq 与它一致，客户端才能正确续订。 */
+  events?: { lastSeq: number };
+  configs?: () => Promise<import("../core/contracts.js").CapabilitySet[]>;
+  now?: () => string;
+}): BackendService =>
+  new BackendService({
+    root: options.root,
+    ...(options.dataDir ? { dataDir: options.dataDir } : {}),
+    ...(options.now ? { now: options.now } : {}),
+    snapshot: snapshotSource({
+      root: options.root,
+      ...(options.dataDir ? { dataDir: options.dataDir } : {}),
+      ...(options.now ? { now: options.now } : {}),
+      ...(options.events ? { lastSeq: () => options.events!.lastSeq } : {}),
+      ...(options.configs ? { configs: options.configs } : {}),
+    }),
+  });
