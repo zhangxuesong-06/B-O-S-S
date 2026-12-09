@@ -523,3 +523,49 @@ test("the_task_summary_separates_blockers_from_validation_issues", async () => {
     false,
   );
 });
+
+test("a_query_can_pick_which_run_and_which_graph_to_show", () => {
+  // 客户端在运行之间切换靠这个查询。没有它就只能看最近一次，用户点不回
+  // 上一次运行的结果。
+  const twoRuns = state({
+    graphs: {
+      tg_1: graph,
+      tg_2: { ...graph, graphId: "tg_2", objective: "另一张图" },
+    },
+    runs: {
+      run_old: {
+        ...state().runs.run_1,
+        runId: "run_old",
+        createdAt: "2026-12-09T08:00:00.000Z",
+        status: "completed",
+      },
+      run_new: {
+        ...state().runs.run_1,
+        runId: "run_new",
+        createdAt: "2026-12-09T09:00:00.000Z",
+        status: "running",
+      },
+    },
+  });
+
+  const build2 = (extra) =>
+    buildSnapshot({ state: twoRuns, view: null, configs: [], now, ...extra });
+
+  // 不给条件：最近一次。
+  assert.equal(build2({}).run.runId, "run_new");
+  // 点名旧运行：看到的是它的状态。
+  const older = assertBackendSnapshot(build2({ runId: "run_old" }));
+  assert.equal(older.run.runId, "run_old");
+  assert.equal(older.run.status, "completed");
+  // 有选中运行时以它为准：快照里 run.graphId 必须等于 graph.graphId，
+  // 听查询的点名会产出自相矛盾的快照，整份被拒。
+  const withRun = assertBackendSnapshot(build2({ runId: "run_new", graphId: "tg_2" }));
+  assert.equal(withRun.graph.graphId, "tg_1");
+  // 没有运行时，查询的 graphId 才起作用——客户端可能先看图、还没跑。
+  const noRun = assertBackendSnapshot(
+    buildSnapshot({ state: { ...twoRuns, runs: {} }, graphId: "tg_2", view: null, configs: [], now }),
+  );
+  assert.equal(noRun.run, null);
+  assert.equal(noRun.graph.graphId, "tg_2");
+  assert.equal(noRun.graph.objective, "另一张图");
+});

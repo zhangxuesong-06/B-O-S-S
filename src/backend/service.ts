@@ -20,7 +20,12 @@
  *   拿到异常只会记成 `unknown`，用户就看不到原因了。
  */
 
-import type { BackendCommandName, BackendEvent, BackendSnapshot } from "../core/contracts.js";
+import type {
+  BackendCommandName,
+  BackendEvent,
+  BackendSnapshot,
+  SnapshotQuery,
+} from "../core/contracts.js";
 import type { ProjectState } from "../cli/settings.js";
 import { loadProjectState, saveProjectState } from "../cli/settings.js";
 import {
@@ -63,8 +68,12 @@ export interface ServiceDeps {
   loadState: (root: string, dataDir?: string) => Promise<ProjectState>;
   /** 写回项目状态。 */
   saveState: (state: ProjectState) => Promise<void>;
-  /** 当前快照；派发前的校验依据。 */
-  snapshot: () => Promise<BackendSnapshot>;
+  /**
+   * 当前快照；派发前的校验依据，也是客户端连上来时先要的那份。
+   *
+   * `query.runId` 只看某一次运行——客户端切换运行靠它；不填时取最近一次。
+   */
+  snapshot: (query?: SnapshotQuery) => Promise<BackendSnapshot>;
   /** 时钟；测试用来固定时间。 */
   now: () => string;
 }
@@ -103,22 +112,27 @@ export const snapshotSource =
   // 修订号按快照源各自计数：两个服务实例共享一个计数器会让双方的
   // expectedRevision 互相干扰。
   let revision = 0;
-  return async (): Promise<import("../core/contracts.js").BackendSnapshot> => {
+  return async (
+    query?: SnapshotQuery,
+  ): Promise<import("../core/contracts.js").BackendSnapshot> => {
     const load = options.loadState ?? loadProjectState;
     const now = options.now ?? (() => new Date().toISOString());
     const state = await load(options.root, options.dataDir);
-    // 取最近的一次运行来读视图；没有运行就没有窗格。
+    // 查询指定了运行就用它；否则取最近的一次。没有运行就没有窗格。
     const runs = Object.values(state.runs);
-    const latest = runs.reduce<typeof runs[number] | null>(
-      (best, item) => (best === null || item.createdAt >= best.createdAt ? item : best),
-      null,
-    );
+    const latest = query?.runId
+      ? state.runs[query.runId] ?? null
+      : runs.reduce<typeof runs[number] | null>(
+          (best, item) => (best === null || item.createdAt >= best.createdAt ? item : best),
+          null,
+        );
     const view = latest ? await readRunView(latest) : null;
     const deliveryItems = latest ? await readDeliveryItems(latest) : [];
     revision += 1;
     return buildSnapshot({
       state,
       ...(latest ? { runId: latest.runId } : {}),
+      ...(query?.graphId ? { graphId: query.graphId } : {}),
       view,
       configs: options.configs ? await options.configs() : [],
       deliveryItems,
@@ -198,8 +212,8 @@ export class BackendService {
    * 客户端连上来时先要这一份，再从它的 `lastSeq` 之后订阅事件。命令的
    * `expectedRevision` 也与这里给出的 `revision` 比对。
    */
-  snapshot(): Promise<BackendSnapshot> {
-    return this.#deps.snapshot();
+  snapshot(query?: SnapshotQuery): Promise<BackendSnapshot> {
+    return this.#deps.snapshot(query);
   }
 
   /**
