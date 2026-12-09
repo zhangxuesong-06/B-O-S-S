@@ -37,6 +37,7 @@ import {
   type EventSource,
   type FrontendCapability,
   type GraphEdgeSnapshot,
+  type GraphIssueSnapshot,
   type GraphNodeSnapshot,
   type NodeAuthorisation,
   type NodeSnapshot,
@@ -44,6 +45,7 @@ import {
   type PaneSnapshot,
   type PaneSource,
   type PendingApproval,
+  type ProjectSettingsSnapshot,
   type ProjectSnapshot,
   type RequestRef,
   type RequestSnapshot,
@@ -208,6 +210,9 @@ const RUN_MODES = ["live", "synthetic", "team"] as const;
 const GRAPH_STATES = ["draft", "confirmed"] as const;
 const WORKSPACE_MODES = ["git", "files", "plain"] as const;
 const EDGE_KINDS = ["depends_on", "provides"] as const;
+const ISSUE_SEVERITIES = ["error", "warning"] as const;
+const FILE_POLICIES = ["auto", "files", "git"] as const;
+const DELEGATIONS = ["auto", "required", "lead-only"] as const;
 const SESSION_STATES = ["starting", "running", "waiting", "closed", "unknown"] as const;
 const REQUEST_STATUSES = ["pending", "decided", "expired"] as const;
 const ENTRY_KINDS = [
@@ -384,12 +389,26 @@ const commandNameField = (record: Record<string, unknown>, path: string): Backen
   return name as BackendCommandName;
 };
 
+const assertProjectSettings = (
+  value: unknown,
+  path: string,
+): ProjectSettingsSnapshot => {
+  const record = requiredRecord(value, path);
+  return {
+    filePolicy: oneOf(record.filePolicy, `${path}.filePolicy`, "ERR_TYPE", FILE_POLICIES),
+    delegation: oneOf(record.delegation, `${path}.delegation`, "ERR_TYPE", DELEGATIONS),
+    memberInput: requiredBoolean(record.memberInput, `${path}.memberInput`),
+    concurrency: requiredInteger(record.concurrency, `${path}.concurrency`, 1),
+  };
+};
+
 const assertProject = (value: unknown, path: string): ProjectSnapshot => {
   const record = requiredRecord(value, path);
   return {
     projectId: stringField(record, "projectId", path),
     root: stringField(record, "root", path),
     dataDir: stringField(record, "dataDir", path),
+    settings: assertProjectSettings(record.settings, `${path}.settings`),
   };
 };
 
@@ -429,6 +448,26 @@ const assertCapabilitySet = (value: unknown, path: string): CapabilitySet => {
   return { configId: requiredString(record.configId, `${path}.configId`), capabilities };
 };
 
+/**
+ * 一条图问题。`nodeId` / `path` 可选，但给出时不能是空字符串——空串会让客户端
+ * 无法判断"指向某个节点"还是"没有指向"，与省略语义相同却不相等。
+ */
+const assertGraphIssue = (value: unknown, path: string): GraphIssueSnapshot => {
+  const record = requiredRecord(value, path);
+  const issue: GraphIssueSnapshot = {
+    code: stringField(record, "code", path),
+    severity: oneOf(record.severity, `${path}.severity`, "ERR_TYPE", ISSUE_SEVERITIES),
+    message: stringField(record, "message", path),
+  };
+  if (record.nodeId !== undefined) {
+    issue.nodeId = stringField(record, "nodeId", path);
+  }
+  if (record.path !== undefined) {
+    issue.path = stringField(record, "path", path);
+  }
+  return issue;
+};
+
 const assertGraph = (value: unknown, path: string): TaskGraphSnapshot | null => {
   if (value === null) return null;
   const record = requiredRecord(value, path);
@@ -463,6 +502,12 @@ const assertGraph = (value: unknown, path: string): TaskGraphSnapshot | null => 
         kind: oneOf(edge.kind, `${at}.kind`, "ERR_TYPE", EDGE_KINDS),
       };
     }),
+    blockers: requiredArray(record.blockers, `${path}.blockers`).map((item, index) =>
+      assertGraphIssue(item, `${path}.blockers[${index}]`),
+    ),
+    issues: requiredArray(record.issues, `${path}.issues`).map((item, index) =>
+      assertGraphIssue(item, `${path}.issues[${index}]`),
+    ),
   };
   // 关系图必须能画出来：节点编号唯一，每条边的两端都是图里真实存在的节点。
   const seen = new Set<string>();

@@ -487,6 +487,17 @@ export type BackendCommandName = (typeof BACKEND_COMMAND_NAMES)[number];
 /* 项目、Agent 与任务图                                                  */
 /* ------------------------------------------------------------------ */
 
+/**
+ * 项目级设置。与 `ui/settings.ts` 的 `ProjectSettings` 逐字段一致——搬进契约
+ * 是为了让客户端的设置页只读快照，不必自己读状态文件。
+ */
+export interface ProjectSettingsSnapshot {
+  filePolicy: "auto" | "files" | "git";
+  delegation: "auto" | "required" | "lead-only";
+  memberInput: boolean;
+  concurrency: number;
+}
+
 /** 项目在快照中的身份与位置。`root` 是表头显示的工作区根。 */
 export interface ProjectSnapshot {
   projectId: string;
@@ -494,6 +505,8 @@ export interface ProjectSnapshot {
   root: string;
   /** 后端保存该项目状态的目录；前端只用于显示。 */
   dataDir: string;
+  /** 当前生效的项目设置。 */
+  settings: ProjectSettingsSnapshot;
 }
 
 /** 用户为本项目选定的一个 Agent 及它实际使用的模型。 */
@@ -525,6 +538,21 @@ export interface GraphEdgeSnapshot {
 }
 
 /**
+ * 图的一条校验问题或阻塞项。
+ *
+ * 与 `planning/graph.ts` 的 `Issue` 逐字段一致——这里不是新设计，是把已有的
+ * 领域类型搬进契约，好让客户端不必再自己校验图。`nodeId` / `path` 只在问题
+ * 能定位到某个节点或某个工作区路径时才出现。
+ */
+export interface GraphIssueSnapshot {
+  code: string;
+  severity: "error" | "warning";
+  message: string;
+  nodeId?: string;
+  path?: string;
+}
+
+/**
  * 任务图在快照中的样子。只凭它就能画出关系图：节点方框、连线、工作区根。
  * 完整图（指令、验收条件等）仍由 planning 模块拥有。
  */
@@ -538,6 +566,15 @@ export interface TaskGraphSnapshot {
   workspace: { root: string; mode: "git" | "files" | "plain" };
   nodes: GraphNodeSnapshot[];
   edges: GraphEdgeSnapshot[];
+  /**
+   * 草稿阶段就已确定、确认时必须处理的阻塞项；没有时为空数组。
+   *
+   * 为空不代表图没问题——校验问题看 `issues`。两者的区别是：`blockers` 是
+   * 生成草稿时就知道要用户拍板的事，`issues` 是后端对整张图的校验结果。
+   */
+  blockers: GraphIssueSnapshot[];
+  /** 后端对当前图的校验结果；没有问题时为空数组。 */
+  issues: GraphIssueSnapshot[];
 }
 
 /** 全部运行列表里的一项，供客户端切换运行；细节在选中后由快照给出。 */
