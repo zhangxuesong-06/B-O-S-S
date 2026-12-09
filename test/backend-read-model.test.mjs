@@ -42,11 +42,11 @@ const graph = {
       requiredCapabilities: [],
       workspacePolicy: "worktree",
       permissionProfile: "standard",
-      acceptance: [],
+      acceptance: ["导出结果包含表头"],
       readScopes: ["src"],
       writeScopes: ["src"],
       approvalOperations: [],
-      tempDir: "tmp_impl",
+      tempDir: "tmp/impl",
     },
     {
       id: "cases",
@@ -58,11 +58,11 @@ const graph = {
       requiredCapabilities: [],
       workspacePolicy: "readonly",
       permissionProfile: "read-only",
-      acceptance: [],
+      acceptance: ["用例覆盖三种边界"],
       readScopes: ["."],
       writeScopes: [],
       approvalOperations: [],
-      tempDir: "tmp_cases",
+      tempDir: "tmp/cases",
     },
   ],
   edges: [{ from: "cases", to: "impl", kind: "depends_on" }],
@@ -390,4 +390,39 @@ test("the_snapshot_has_no_functions_or_class_instances", () => {
     }
   };
   walk(snapshot, "$");
+});
+
+test("a_broken_graph_reports_its_validation_issues", () => {
+  // 前端会话指出它的 `task validate` 从快照读 `graph.issues`。读模型曾把
+  // 这个字段写死成空数组，于是任何坏图都会显示"没问题"——比"没跑校验"
+  // 更糟，因为它给出的是肯定的错误结论。
+  // 坏在"节点没有验收条件"上：这是校验器会报的错，而快照结构仍然合法
+  // （重复 nodeId 这类错在快照校验层就被拒了，轮不到 issues 表达）。
+  const broken = state({
+    graphs: {
+      tg_1: {
+        ...graph,
+        nodes: graph.nodes.map((node) => ({ ...node, acceptance: [] })),
+      },
+    },
+  });
+  const snapshot = assertBackendSnapshot(build({ state: broken, view: null }));
+  assert.ok(snapshot.graph.issues.length > 0, "a broken graph must report issues");
+  assert.ok(
+    snapshot.graph.issues.some((issue) => issue.severity === "error"),
+    `expected an error-severity issue, got ${JSON.stringify(snapshot.graph.issues)}`,
+  );
+  // 每条问题都带稳定错误码，界面据此显示可读原因。
+  for (const issue of snapshot.graph.issues) {
+    assert.equal(typeof issue.code, "string");
+    assert.ok(issue.code.length > 0);
+  }
+});
+
+test("a_healthy_graph_reports_no_issues", () => {
+  // 反向：好图不能被报出问题，否则用户会被告知有错却找不到错在哪。
+  const snapshot = assertBackendSnapshot(build());
+  assert.deepEqual(snapshot.graph.issues, []);
+  // 但草稿阻塞项照旧带出——两者来源不同，互不影响。
+  assert.equal(snapshot.graph.blockers.length, 1);
 });
