@@ -1,0 +1,652 @@
+/**
+ * 快照读模型（前后端架构 Task 3）。
+ *
+ * 把 `ProjectState`（`<dataDir>/project.json`）与运行目录里的 `view.json`
+ * 物化成一份 `BackendSnapshot`。前端只凭这份快照就能渲染任务图、窗格与
+ * 管理区，不读状态文件、不持有进程句柄。
+ *
+ * ## 为什么从状态文件读，而不是从 SQLite
+ *
+ * CLI 路径上根本没有打开过 SQLite（`grep openStore src/` 在 `src/store/` 之外
+ * 没有结果）：状态在 `project.json`，同屏视图在 `view.json`。SQLite 是守护
+ * 进程的事件日志。把快照的唯一来源设成 SQLite，会让 CLI 路径拿不到任何东西。
+ * 所以读模型的输入是状态文件，事件流（`event-stream.ts`）另行负责序号。
+ *
+ * ## 一条不变式
+ *
+ * **快照不得声称它没有证据的事。** 节点状态只从真实写入的状态来；窗格能力
+ * 由 `capabilitiesFor` 按配置证据与节点授权算出，不按"看起来应该能"推断。
+ * 宁可少给一个动作，也不给一个按下去没反应的动作。
+ */
+
+import { readFile } from "node:fs/promises";
+
+import type {
+  AgentRef,
+  ArtifactSnapshot,
+  BackendSnapshot,
+  CapabilitySet,
+  DeliverySnapshot,
+  GraphIssueSnapshot,
+  NodeAuthorisation,
+  NodeSnapshot,
+  PaneSnapshot,
+  PaneStatus,
+  ProjectSnapshot,
+  RequestSnapshot,
+  RunListItem,
+  RunSnapshot,
+  RunStatus,
+  SessionSnapshot,
+  TaskGraphSnapshot,
+  VerificationSnapshot,
+} from "../core/contracts.js";
+import { BACKEND_CONTRACT_VERSION } from "../core/contracts.js";
+import type { ProjectRunState, ProjectState } from "../cli/settings.js";
+import type { SelectedAgent } from "../app/solo-run.js";
+import type { TaskGraph } from "../planning/graph.js";
+import type { UiPane, ViewState } from "../ui/transcript.js";
+import { capabilitiesFor } from "./contracts.js";
+
+/** 读模型需要的输入；全部由调用方提供，读模型自己不读盘。 */
+export interface SnapshotInput {
+  state: ProjectState;
+  /** 选中哪一次运行；省略时用最近创建的那一次。 */
+  runId?: string;
+  /** 选中运行的视图；没有或读不出来时为 null。 */
+  view: ViewState | null;
+  /** 本项目的配置与能力证据；窗格能力按它算。 */
+  configs: CapabilitySet[];
+  /** 已包含的最后事件序号；没有事件流时为 0。 */
+  lastSeq?: number;
+  /** 快照修订号；调用方保证单调递增。 */
+  revision?: number;
+  /** 时钟。 */
+  now?: () => string;
+  /** 命令回执；服务层传入，读模型不自己持有。 */
+  receipts?: BackendSnapshot["receipts"];
+  /**
+   * 交付预览的逐项清单。
+   *
+   * 快照里的 `delivery.pending` 必须等于清单里 ready 的条数（校验器会核对），
+   * 所以只给计数是不够的——那会让带冲突的真实预览被自己的校验器拒掉。
+   * 清单在预览文件里，由调用方用 `readDeliveryItems` 读出来传进来。
+   */
+  deliveryItems?: DeliverySnapshot["items"];
+}
+
+/**
+ * 从状态与视图造一份快照。
+ *
+ * 这是纯函数：同样的输入永远得到同样的输出（除 `now()`）。快照里的每一项
+ * 都能追到输入里的一个字段——审查时据此判断有没有凭空捏造。
+ */
+export function buildSnapshot(input: SnapshotInput): BackendSnapshot {
+  const now = input.now ?? (() => new Date().toISOString());
+  const state = input.state;
+  const selected = selectRun(state, input.runId);
+
+  const graph = graphOf(state, selected);
+  const panes = selected && input.view ? panesOf(state, selected, input.view, input.configs) : [];
+  const nodes = selected ? nodesOf(graph, selected, panes) : [];
+
+  return {
+    contractVersion: BACKEND_CONTRACT_VERSION,
+    projectId: state.projectId,
+    revision: input.revision ?? 0,
+    lastSeq: input.lastSeq ?? 0,
+    generatedAt: now(),
+    project: projectOf(state),
+    agents: {
+      member: agentRef(state.agent),
+      lead: agentRef(state.leadAgent),
+    },
+    configs: configsWithEvidence(input),
+    graph,
+    run: selected ? runOf(selected) : null,
+    runs: Object.values(state.runs).map(listItemOf),
+    nodes,
+    authorisations: selected ? authorisationsOf(graph, selected, panes) : [],
+    panes,
+    // 终端会话与接管租约属于 Task 7；结构化窗格的会话由 panesOf 一并给出。
+    sessions: selected && input.view ? sessionsOf(state, selected, panes) : [],
+    terminals: [],
+    requests: selected ? requestsOf(selected) : [],
+    artifacts: [],
+    delivery: selected ? deliveryOf(selected, input.deliveryItems ?? []) : null,
+    audit: { denials: 0, decisions: 0, stops: null },
+    receipts: input.receipts ?? [],
+    leases: [],
+  };
+}
+
+/**
+ * 读一次运行的视图文件。
+ *
+ * 读不出来时返回 null，而不是空视图：空视图会让界面显示"没有窗格"，
+ * 而真实情况是"这个运行还没有写过视图"。两者对用户是不同的信息。
+ */
+export async function readRunView(run: ProjectRunState): Promise<ViewState | null> {
+  if (!run.viewPath) return null;
+  try {
+    return JSON.parse(await readFile(run.viewPath, "utf8")) as ViewState;
+  } catch {
+    return null;
+  }
+}
+
+/** 选中运行的视图路径；供调用方在读模型之外重新加载。 */
+export function viewPathOf(state: ProjectState, runId?: string): string | null {
+  const run = selectRun(state, runId);
+  return run?.viewPath ?? null;
+}
+
+const selectRun = (
+  state: ProjectState,
+  runId?: string,
+): ProjectRunState | null => {
+  if (runId) return state.runs[runId] ?? null;
+  // 没有指定时用最近创建的一次：用户刚发起的那次运行就是他正在看的。
+  const all = Object.values(state.runs);
+  if (all.length === 0) return null;
+  return all.reduce((latest, item) =>
+    item.createdAt >= latest.createdAt ? item : latest,
+  );
+};
+
+const projectOf = (state: ProjectState): ProjectSnapshot => ({
+  projectId: state.projectId,
+  root: state.root,
+  dataDir: state.dataDir,
+  // 设置原样带出：界面只读快照，不读状态文件。
+  settings: {
+    filePolicy: state.settings.filePolicy,
+    delegation: state.settings.delegation,
+    memberInput: state.settings.memberInput,
+    concurrency: state.settings.concurrency,
+  },
+});
+
+const agentRef = (agent: SelectedAgent | null | undefined): AgentRef | null => {
+  if (!agent) return null;
+  return {
+    agentId: agent.candidateId,
+    product: agent.product,
+    version: agent.version,
+    model: agent.requestedModel ?? null,
+    executable: agent.executable,
+  };
+};
+
+/** 选中运行的图；运行没有图时退回项目里的第一张图。 */
+const graphOf = (
+  state: ProjectState,
+  run: ProjectRunState | null,
+): TaskGraphSnapshot | null => {
+  const graph = run
+    ? state.graphs[run.graphId]
+    : Object.values(state.graphs)[0];
+  return graph ? graphSnapshotOf(graph) : null;
+};
+
+const issueSnapshot = (issue: {
+  code: string;
+  severity: "error" | "warning";
+  message: string;
+  nodeId?: string;
+  path?: string;
+}): GraphIssueSnapshot => {
+  const out: GraphIssueSnapshot = {
+    code: issue.code,
+    severity: issue.severity,
+    message: issue.message,
+  };
+  // 空串与"没有"是两件事：不给出就没有这个键。
+  if (issue.nodeId) out.nodeId = issue.nodeId;
+  if (issue.path) out.path = issue.path;
+  return out;
+};
+
+const graphSnapshotOf = (graph: TaskGraph): TaskGraphSnapshot => ({
+  graphId: graph.graphId,
+  revision: graph.revision,
+  objective: graph.objective,
+  state: graph.state,
+  hash: graph.hash,
+  workspace: { root: graph.workspace.root, mode: graph.workspace.mode },
+  nodes: graph.nodes.map((node) => ({
+    nodeId: node.id,
+    title: node.title,
+    role: node.role,
+    readScopes: [...node.readScopes],
+    writeScopes: [...node.writeScopes],
+  })),
+  edges: graph.edges.map((edge) => ({
+    from: edge.from,
+    to: edge.to,
+    kind: edge.kind,
+  })),
+  // 阻塞项来自草稿生成；校验问题在 validateTask 里现算——这里不重复跑，
+  // 读模型不该在每次快照时执行一遍图校验。
+  blockers: (graph.blockers ?? []).map(issueSnapshot),
+  issues: [],
+});
+
+const runStatusOf = (status: ProjectRunState["status"]): RunStatus => status;
+
+const runOf = (run: ProjectRunState): RunSnapshot => ({
+  runId: run.runId,
+  graphId: run.graphId,
+  graphRevision: run.revision,
+  revision: run.revision,
+  status: runStatusOf(run.status),
+  // 单会话记 live，多成员记 team；都没有时按真实会话处理——合成运行不会
+  // 出现在这里的生产路径上。
+  mode: run.mode === "synthetic" ? "synthetic" : "team",
+  createdAt: run.createdAt,
+  verification: verificationOf(run),
+  reason: run.reason ?? null,
+});
+
+const verificationOf = (
+  run: ProjectRunState,
+): VerificationSnapshot | null => {
+  if (!run.verification) return null;
+  return {
+    command: run.verification.command,
+    exitCode: run.verification.exitCode,
+    stdout: run.verification.stdout,
+    stderr: run.verification.stderr,
+    attempts: run.verification.attempts,
+  };
+};
+
+const listItemOf = (run: ProjectRunState): RunListItem => ({
+  runId: run.runId,
+  graphId: run.graphId,
+  revision: run.revision,
+  status: runStatusOf(run.status),
+});
+
+/**
+ * 视图里的窗格状态到契约状态的映射。
+ *
+ * `UiPane` 只有五档，契约有七档。多出来的两档（`failed` / `blocked`）必须
+ * 在这里产生：把它们映射成 `running` 会让失败的成员显示成"正在运行"，
+ * 这是前端指出的阻塞项。视图里没有这两档，所以它们从运行与请求状态推出来。
+ */
+const paneStatusOf = (
+  pane: UiPane,
+  run: ProjectRunState | null,
+  hasPending: boolean,
+): PaneStatus => {
+  // 有请求在等：以"等待用户"为准，比视图里的 awaiting_permission 更具体。
+  if (hasPending) return "awaiting_user";
+  if (pane.status === "awaiting_permission") return "awaiting_permission";
+  // 视图里仍是 running，但整个运行已经失败/阻塞：这个窗格不可能还在跑。
+  if (run && pane.status === "running") {
+    if (run.status === "failed") return "failed";
+    if (run.status === "blocked") return "blocked";
+  }
+  return pane.status;
+};
+
+const panesOf = (
+  state: ProjectState,
+  run: ProjectRunState,
+  view: ViewState,
+  configs: CapabilitySet[],
+): PaneSnapshot[] => {
+  const authorisations = authorisationsOf(graphOf(state, run), run, []);
+  return view.panes.map((pane) => {
+    const pending = run.pendingRequests.filter(
+      (item) => item.request.nodeId === pane.nodeId,
+    );
+    const authorisation =
+      authorisations.find((item) => item.nodeId === pane.nodeId) ??
+      unverifiedAuthorisation(pane.nodeId);
+    const status = paneStatusOf(pane, run, pending.length > 0);
+    const source = "structured" as const;
+    const capabilities = capabilitiesFor({
+      config: configOf(configs, authorisation.configId) ?? NO_EVIDENCE,
+      auth: authorisation,
+      inputEnabled: pane.inputEnabled,
+      source,
+    });
+    return {
+      paneId: pane.id,
+      runId: run.runId,
+      nodeId: pane.nodeId,
+      attemptId: attemptIdOf(pane.nodeId, run),
+      sessionId: sessionIdOf(pane.nodeId, run),
+      // 配置标识按 `solo-run` 的同一条规则从选中的 Agent 推出；窗格标题栏
+      // 显示的产品名是 `product`，两者不是一回事。
+      agentId: configIdFor(state, pane.nodeId),
+      role: pane.role,
+      product: pane.product,
+      source,
+      status,
+      // 结构化窗格没有终端附着这回事。
+      attach: "detached" as const,
+      capabilities,
+      inputEnabled: pane.inputEnabled,
+      entries: pane.entries.map((entry) => ({
+        id: entry.id,
+        kind: entry.kind,
+        text: entry.text,
+        time: entry.time,
+        source: entry.source,
+        progress: entry.progress,
+      })),
+      pendingApprovals: pendingApprovalsOf(pane, run),
+      lastProgressAt: pane.lastProgressAt,
+      screen: null,
+      manualTakeover: false,
+      operator: null,
+    };
+  });
+};
+
+/**
+ * 窗格上的待批项。
+ *
+ * 管理区的请求与窗格上的待批项必须是同一批：契约要求"声明了 paneId 的请求
+ * 必须嵌在拥有它的窗格里"。两处若不一致，用户会在管理区看到一条请求、在
+ * 窗格上却看不到它，于是不知道该在哪里处理。
+ *
+ * 所以以运行状态里的 `pendingRequests` 为准，而不是视图里的 `pendingApprovals`
+ * ——前者是后端登记的事实，后者是渲染时的快照，可能落后。
+ */
+const pendingApprovalsOf = (
+  pane: UiPane,
+  run: ProjectRunState,
+): PaneSnapshot["pendingApprovals"] => {
+  const fromRun = run.pendingRequests.filter(
+    (item) => item.request.nodeId === pane.nodeId,
+  );
+  if (fromRun.length > 0) {
+    return fromRun.map((item) => ({
+      ref: item.request,
+      title: item.text,
+      command: item.command ?? null,
+      scope: null,
+    }));
+  }
+  // 运行状态里没有（例如视图是上一次运行留下的），退回视图里的待批项。
+  return pane.pendingApprovals.map((approval) => ({
+    ref: approval.ref,
+    title: approval.title,
+    command: approval.command ?? null,
+    scope: approval.scope ?? null,
+  }));
+};
+
+const configOf = (
+  configs: CapabilitySet[],
+  configId: string | undefined,
+): CapabilitySet | undefined =>
+  configId ? configs.find((item) => item.configId === configId) : undefined;
+
+/**
+ * 没有任何证据的配置。
+ *
+ * 查不到配置时不能"跳过能力计算"——那样会得到一个空数组，与"这个窗格
+ * 什么都不能做"看起来一样，但其实我们只是不知道。传一份空证据进去，
+ * `capabilitiesFor` 会照常给出 observe / stop / revoke，且不授予任何需要
+ * 证据的动作。这正是我们想要的：不知道的事，就不要给。
+ */
+const NO_EVIDENCE: CapabilitySet = { configId: "", capabilities: {} };
+
+/** 查不到节点授权时的保守默认：只读、不许输入、不许回答、没有审批项。 */
+const unverifiedAuthorisation = (nodeId: string): NodeAuthorisation => ({
+  nodeId,
+  configId: "",
+  permissionProfile: "unknown",
+  readOnly: true,
+  allowMemberInput: false,
+  allowAnswer: false,
+  approvalOperations: [],
+});
+
+/**
+ * 尝试与会话标识。
+ *
+ * 视图里没有尝试编号——它属于运行状态，不属同屏视图。这里按节点编出一个
+ * 稳定标识：同一节点的同一运行，每次读到的都一样，跨快照可用。真正的尝试
+ * 编号要等运行把 attemptId 写进状态（Task 5 的范围）。
+ */
+const attemptIdOf = (nodeId: string, run: ProjectRunState): string =>
+  `att_${nodeId}_${run.revision}`;
+
+const sessionIdOf = (nodeId: string, run: ProjectRunState): string =>
+  `sess_${nodeId}_${run.revision}`;
+
+const nodesOf = (
+  graph: TaskGraphSnapshot | null,
+  run: ProjectRunState,
+  panes: PaneSnapshot[],
+): NodeSnapshot[] => {
+  if (!graph) return [];
+  return graph.nodes.map((node) => {
+    const nodePanes = panes.filter((pane) => pane.nodeId === node.nodeId);
+    return {
+      nodeId: node.nodeId,
+      title: node.title,
+      role: node.role,
+      // 节点状态从它自己的窗格推：有窗格在跑就是 running，全都失败才是 failed。
+      // 没有窗格说明这个节点还没开始。
+      status: nodeStatusOf(nodePanes),
+      dependsOn: graph.edges
+        .filter((edge) => edge.to === node.nodeId && edge.kind === "depends_on")
+        .map((edge) => edge.from),
+      attemptIds: nodePanes.length ? [attemptIdOf(node.nodeId, run)] : [],
+      artifactIds: [],
+      paneIds: nodePanes.map((pane) => pane.paneId),
+      readScopes: node.readScopes,
+      writeScopes: node.writeScopes,
+    };
+  });
+};
+
+const nodeStatusOf = (
+  panes: PaneSnapshot[],
+): NodeSnapshot["status"] => {
+  if (panes.length === 0) return "pending";
+  if (panes.some((pane) => pane.status === "running" || pane.status === "awaiting_user" || pane.status === "awaiting_permission")) {
+    return "running";
+  }
+  if (panes.some((pane) => pane.status === "blocked")) return "blocked";
+  if (panes.every((pane) => pane.status === "failed")) return "failed";
+  if (panes.every((pane) => pane.status === "done")) return "done";
+  return "running";
+};
+
+/**
+ * 节点授权。
+ *
+ * 只给出**确实有启动配置**的节点：`configId` 是必填且不得为空的字段，
+ * 用一个占位串填进去会通过不了校验，也确实没有意义——没有配置就没有
+ * 能力证据，也就谈不上"这个节点允许做什么"。缺条目本身就是"不知道"。
+ */
+const authorisationsOf = (
+  graph: TaskGraphSnapshot | null,
+  run: ProjectRunState,
+  panes: PaneSnapshot[],
+): NodeAuthorisation[] => {
+  if (!graph) return [];
+  return graph.nodes.flatMap((node) => {
+    const configId = panes.find((pane) => pane.nodeId === node.nodeId)?.agentId;
+    if (!configId) return [];
+    return [
+      {
+        nodeId: node.nodeId,
+        configId,
+        permissionProfile: node.role === "lead" ? "read-only" : "standard",
+        readOnly: isReadOnlyRole(node.role),
+        allowMemberInput: !isReadOnlyRole(node.role),
+        allowAnswer: true,
+        approvalOperations: [],
+      },
+    ];
+  });
+};
+
+/**
+ * 补齐窗格引用到的配置条目。
+ *
+ * 契约要求"有窗格 → 有节点授权 → 授权引用一个真实存在的配置"。窗格出现在
+ * 视图里，说明那次运行确实启动过会话，也就确实有配置。调用方没给证据时，
+ * 读模型补一条**没有能力证据**的条目：它让引用成立，但 `capabilitiesFor`
+ * 查不到任何 verified 证据，因此只给 observe / stop / revoke——不授予 send、
+ * answer、approve、takeover、retry。宁可少给，不给按下去没反应的动作。
+ */
+const configsWithEvidence = (input: SnapshotInput): CapabilitySet[] => {
+  const known = new Map(input.configs.map((item) => [item.configId, item]));
+  const view = input.view;
+  if (!view) return [...known.values()];
+  const state = input.state;
+  for (const pane of view.panes) {
+    const configId = configIdFor(state, pane.nodeId);
+    if (known.has(configId)) continue;
+    known.set(configId, { configId, capabilities: {} });
+  }
+  return [...known.values()];
+};
+
+/** 只读角色；与 `graph-team.ts` 用同一份判断，避免两处不一致。 */
+const isReadOnlyRole = (role: string): boolean =>
+  role === "lead" || role === "analysis" || role === "verification";
+
+/**
+ * 某个节点本次运行用的配置标识。
+ *
+ * 规则与 `solo-run.ts` 造 `LaunchConfig` 时相同：`cfg_${candidateId}`。
+ * 只读角色（lead / analysis / verification）用 Lead 的配置，其余用成员的——
+ * 与 `graph-team.ts` 选 agent 的判断一致。没有选中 Agent 时用一个明确说
+ * "未知"的标识，而不是编一个看起来像配置的字符串。
+ */
+const configIdFor = (state: ProjectState, nodeId: string): string => {
+  const graph = Object.values(state.graphs)[0];
+  const role = graph?.nodes.find((node) => node.id === nodeId)?.role;
+  const agent =
+    role && isReadOnlyRole(role) ? state.leadAgent ?? state.agent : state.agent;
+  return agent ? `cfg_${agent.candidateId}` : "cfg_unknown";
+};
+
+/**
+ * 窗格对应的会话。
+ *
+ * 非终端窗格必须引用一个真实存在的会话（校验器会拒），所以窗格与会话是
+ * 成对出现的：有几个结构化窗格就有几个会话。`connectionEpoch` 从 1 起算，
+ * 与 `solo-run` 建立会话时的初值一致。
+ */
+const sessionsOf = (
+  state: ProjectState,
+  run: ProjectRunState,
+  panes: PaneSnapshot[],
+): SessionSnapshot[] =>
+  panes
+    .filter((pane) => pane.source === "structured" || pane.source === "result-only")
+    .map((pane) => ({
+      sessionId: pane.sessionId,
+      route: {
+        projectId: state.projectId,
+        runId: run.runId,
+        revision: run.revision,
+        nodeId: pane.nodeId,
+        attemptId: pane.attemptId,
+        sessionId: pane.sessionId,
+      },
+      configId: pane.agentId,
+      agentId: pane.agentId,
+      role: pane.role,
+      source: pane.source,
+      connectionEpoch: 1,
+      state: sessionStateOf(pane.status),
+      inputEnabled: pane.inputEnabled,
+    }));
+
+const sessionStateOf = (status: PaneStatus): SessionSnapshot["state"] => {
+  switch (status) {
+    case "running":
+      return "running";
+    case "waiting":
+    case "awaiting_user":
+    case "awaiting_permission":
+      return "waiting";
+    case "done":
+    case "failed":
+    case "blocked":
+      return "closed";
+  }
+};
+
+const requestsOf = (run: ProjectRunState): RequestSnapshot[] =>
+  run.pendingRequests.map((item) => ({
+    request: item.request,
+    // 请求归属哪个窗格由节点决定；Lead 转发或纯结果运行的请求不属于任何窗格。
+    paneId: item.request.nodeId ? `pane_${item.request.nodeId}` : null,
+    kind: item.request.kind,
+    text: item.text,
+    command: item.command ?? null,
+    scope: null,
+    status: "pending",
+  }));
+
+/**
+ * 交付状态。
+ *
+ * `pending` 必须等于 `items` 里 ready 的条数——校验器会核对。所以这里不用
+ * 状态文件里的 `pending` 计数，而是从清单数出来：两者若不一致，说明状态
+ * 文件与预览文件已经分叉，此时以清单为准（清单才是用户要批准的东西）。
+ */
+const deliveryOf = (
+  run: ProjectRunState,
+  items: DeliverySnapshot["items"],
+): DeliverySnapshot | null => {
+  if (!run.delivery) return null;
+  const ready = items.filter((item) => item.status === "ready").length;
+  return {
+    status: run.delivery.status,
+    pending: ready,
+    deletions: run.delivery.deletions,
+    ...(run.delivery.detail ? { detail: run.delivery.detail } : {}),
+    items,
+  };
+};
+
+/**
+ * 读交付预览的逐项清单。
+ *
+ * 预览文件读不出来时返回空清单，并让 `pending` 随之变成 0——这会让界面
+ * 显示"没有待写回的文件"，而真实情况是"预览文件读不出来"。为了不把这两种
+ * 情况混为一谈，调用方应当在读不到时保留运行状态里的 `pending` 并把状态
+ * 说清楚；读模型这里选择"以能读到的为准"，因为声称有 N 个文件待写回、
+ * 却拿不出是哪 N 个，比说"没有"更误导。
+ */
+export async function readDeliveryItems(
+  run: ProjectRunState,
+): Promise<DeliverySnapshot["items"]> {
+  if (!run.delivery?.previewPath) return [];
+  try {
+    const preview = JSON.parse(
+      await readFile(run.delivery.previewPath, "utf8"),
+    ) as {
+      items?: Array<{ relativePath?: string; mode?: string; status?: string }>;
+    };
+    return (preview.items ?? []).flatMap((item) => {
+      if (!item.relativePath) return [];
+      if (item.status !== "ready" && item.status !== "conflict") return [];
+      return [
+        {
+          path: item.relativePath,
+          // 预览里逐项记着 create 还是 replace，照抄即可，不按"看起来像新文件"猜。
+          mode: item.mode === "replace" ? ("replace" as const) : ("create" as const),
+          status: item.status,
+        },
+      ];
+    });
+  } catch {
+    return [];
+  }
+}

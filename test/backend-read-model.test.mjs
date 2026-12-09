@@ -1,0 +1,393 @@
+/**
+ * 快照读模型（Task 3）。
+ *
+ * 最重要的性质只有一条：**读模型造出的快照必须能通过契约校验**。校验器
+ * 会交叉核对窗格 ↔ 会话 ↔ 节点 ↔ 授权 ↔ 配置，任何一处凭空捏造都会被拒。
+ * 所以这些测试同时也是"读模型没有声称它没有证据的事"的证明。
+ *
+ * 第二类测试针对前端指出的具体缺陷：`failed` / `blocked` 必须能被表达，
+ * 不能被压成 `running`。
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { buildSnapshot, readRunView } from "../dist/backend/read-model.js";
+import { assertBackendSnapshot } from "../dist/backend/contracts.js";
+
+const now = () => "2026-12-09T10:00:00.000Z";
+
+const graph = {
+  graphId: "tg_1",
+  revision: 1,
+  objective: "实现 CSV 导出并写文档",
+  state: "confirmed",
+  hash: "hash_1",
+  workspace: { root: "D:\\w", mode: "git" },
+  constraints: {},
+  routing: { mode: "auto", pool: "default" },
+  delegation: { mode: "auto", minimumWorkers: 1, workerNodes: ["impl"], distinctOwners: [] },
+  nodes: [
+    {
+      id: "impl",
+      title: "实现导出",
+      role: "worker",
+      instruction: "写导出",
+      inputs: [],
+      outputs: [],
+      requiredCapabilities: [],
+      workspacePolicy: "worktree",
+      permissionProfile: "standard",
+      acceptance: [],
+      readScopes: ["src"],
+      writeScopes: ["src"],
+      approvalOperations: [],
+      tempDir: "tmp_impl",
+    },
+    {
+      id: "cases",
+      title: "梳理用例",
+      role: "analysis",
+      instruction: "列用例",
+      inputs: [],
+      outputs: [],
+      requiredCapabilities: [],
+      workspacePolicy: "readonly",
+      permissionProfile: "read-only",
+      acceptance: [],
+      readScopes: ["."],
+      writeScopes: [],
+      approvalOperations: [],
+      tempDir: "tmp_cases",
+    },
+  ],
+  edges: [{ from: "cases", to: "impl", kind: "depends_on" }],
+  finalAcceptance: { mode: "user", requiredEvidence: [] },
+  blockers: [
+    { code: "BLOCKER_OVERLAP", severity: "warning", message: "两个节点写同一目录", nodeId: "impl" },
+  ],
+};
+
+const state = (overrides = {}) => ({
+  version: 1,
+  projectId: "proj_1",
+  root: "D:\\w",
+  dataDir: "D:\\d",
+  settings: { filePolicy: "git", delegation: "required", memberInput: true, concurrency: 3 },
+  daemon: { instanceId: "daemon_1", createdAt: now() },
+  graphs: { tg_1: graph },
+  runs: {
+    run_1: {
+      runId: "run_1",
+      graphId: "tg_1",
+      revision: 1,
+      status: "running",
+      pendingRequests: [],
+      createdAt: "2026-12-09T09:00:00.000Z",
+      mode: "live",
+      viewPath: "D:\\d\\runs\\run_1\\view.json",
+    },
+  },
+  agent: {
+    candidateId: "cand_member",
+    product: "OpenCode",
+    executable: "C:\\bin\\opencode.exe",
+    argv: [],
+    transport: "acp",
+    version: "1.2.3",
+    profile: "default",
+    identityHash: "hash_member",
+    selectedAt: now(),
+    requestedModel: "claude-sonnet",
+  },
+  leadAgent: {
+    candidateId: "cand_lead",
+    product: "DSH",
+    executable: "C:\\bin\\dsh.exe",
+    argv: [],
+    transport: "acp",
+    version: "0.9.0",
+    profile: "default",
+    identityHash: "hash_lead",
+    selectedAt: now(),
+    requestedModel: null,
+  },
+  ...overrides,
+});
+
+const pane = (overrides = {}) => ({
+  id: "pane_impl",
+  role: "worker",
+  product: "OpenCode",
+  nodeId: "impl",
+  status: "running",
+  entries: [],
+  lastProgressAt: null,
+  pendingApprovals: [],
+  inputEnabled: false,
+  canSend: true,
+  scrollOffset: 0,
+  search: "",
+  expanded: false,
+  ...overrides,
+});
+
+const view = (panes) => ({
+  panes,
+  activePaneId: panes[0]?.id ?? "",
+  focus: "transcript",
+  revision: 1,
+});
+
+const build = (overrides = {}) =>
+  buildSnapshot({ state: state(), runId: "run_1", view: view([pane()]), configs: [], now, ...overrides });
+
+test("the_read_model_produces_a_snapshot_the_contract_accepts", () => {
+  // 校验器会交叉核对窗格、会话、节点、授权与配置；能通过就说明它们互相一致。
+  const snapshot = assertBackendSnapshot(build());
+  assert.equal(snapshot.projectId, "proj_1");
+  assert.equal(snapshot.panes.length, 1);
+  assert.equal(snapshot.sessions.length, 1);
+  // 设置原样带出，界面不必读状态文件。
+  assert.deepEqual(snapshot.project.settings, {
+    filePolicy: "git",
+    delegation: "required",
+    memberInput: true,
+    concurrency: 3,
+  });
+});
+
+test("a_failed_run_is_not_displayed_as_running", () => {
+  // 前端指出的阻塞项：视图里窗格仍是 running，但运行已经失败。界面必须
+  // 看到 failed，而不是"正在运行"。
+  const failed = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        status: "failed",
+        reason: "tests failed: exit 1",
+      },
+    },
+  });
+  const snapshot = assertBackendSnapshot(build({ state: failed }));
+  assert.equal(snapshot.panes[0].status, "failed");
+  assert.equal(snapshot.nodes[0].status, "failed");
+  // 失败原因是用户唯一能看到理由的地方。
+  assert.equal(snapshot.run.reason, "tests failed: exit 1");
+  assert.equal(snapshot.run.status, "failed");
+});
+
+test("a_blocked_run_is_expressed_as_blocked_not_failed", () => {
+  const blocked = state({
+    runs: {
+      run_1: { ...state().runs.run_1, status: "blocked", reason: "write scope denied" },
+    },
+  });
+  const snapshot = assertBackendSnapshot(build({ state: blocked }));
+  assert.equal(snapshot.panes[0].status, "blocked");
+  assert.equal(snapshot.nodes[0].status, "blocked");
+});
+
+test("a_pending_request_makes_the_pane_await_the_user", () => {
+  const withRequest = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        status: "awaiting_user",
+        pendingRequests: [
+          {
+            request: {
+              projectId: "proj_1",
+              runId: "run_1",
+              revision: 1,
+              nodeId: "impl",
+              attemptId: "att_impl_1",
+              sessionId: "sess_impl_1",
+              kind: "permit",
+              connectionEpoch: 1,
+              nativeId: "7",
+            },
+            text: "运行 shell 命令",
+            command: "npm test",
+          },
+        ],
+      },
+    },
+  });
+  const snapshot = assertBackendSnapshot(build({ state: withRequest }));
+  assert.equal(snapshot.requests.length, 1);
+  assert.equal(snapshot.requests[0].paneId, "pane_impl");
+  assert.equal(snapshot.requests[0].kind, "permit");
+  assert.equal(snapshot.panes[0].status, "awaiting_user");
+});
+
+test("a_read_only_node_is_never_offered_send_or_takeover", () => {
+  // 能力由节点授权与配置证据共同决定；只读角色不因"有窗格"就获得写能力。
+  const withReadOnly = view([pane({ id: "pane_cases", nodeId: "cases", role: "analysis" })]);
+  const snapshot = assertBackendSnapshot(build({ view: withReadOnly }));
+  const paneCaps = snapshot.panes[0].capabilities;
+  assert.equal(paneCaps.includes("send"), false);
+  assert.equal(paneCaps.includes("takeover"), false);
+  // 但观察、停止、撤权是任何窗格都有的。
+  assert.equal(paneCaps.includes("observe"), true);
+  assert.equal(paneCaps.includes("stop"), true);
+});
+
+test("no_capability_is_granted_without_verified_evidence", () => {
+  // 调用方没有给配置证据时，窗格仍然存在（视图里有），但不能因此获得
+  // 需要证据的动作。这是"宁可少给，不给按下去没反应的动作"。
+  const snapshot = assertBackendSnapshot(build({ configs: [] }));
+  const caps = snapshot.panes[0].capabilities;
+  for (const gated of ["send", "answer", "approve", "takeover", "retry"]) {
+    assert.equal(caps.includes(gated), false, `${gated} must not be granted without evidence`);
+  }
+});
+
+test("a_run_with_no_view_has_no_panes_and_still_validates", () => {
+  // 运行还没写过视图：没有窗格，而不是"空窗格"。两者对用户是不同的信息。
+  const snapshot = assertBackendSnapshot(build({ view: null }));
+  assert.deepEqual(snapshot.panes, []);
+  assert.deepEqual(snapshot.sessions, []);
+  // 图仍然给出来：用户能看见任务结构，只是还没开始跑。
+  assert.equal(snapshot.graph.graphId, "tg_1");
+});
+
+test("the_graph_carries_the_draft_blockers", () => {
+  const snapshot = assertBackendSnapshot(build());
+  assert.equal(snapshot.graph.blockers.length, 1);
+  assert.equal(snapshot.graph.blockers[0].code, "BLOCKER_OVERLAP");
+  // nodeId 给出时带上；没有给出的问题不带这个键。
+  assert.equal(snapshot.graph.blockers[0].nodeId, "impl");
+  assert.equal("path" in snapshot.graph.blockers[0], false);
+});
+
+test("selecting_an_older_run_gives_that_runs_state", () => {
+  const twoRuns = state({
+    runs: {
+      run_1: { ...state().runs.run_1, createdAt: "2026-12-09T09:00:00.000Z", status: "completed" },
+      run_2: {
+        ...state().runs.run_1,
+        runId: "run_2",
+        createdAt: "2026-12-09T11:00:00.000Z",
+        status: "failed",
+        reason: "boom",
+      },
+    },
+  });
+  // 不指定时用最近创建的一次：这里显式不传 runId。
+  const latest = assertBackendSnapshot(
+    buildSnapshot({ state: twoRuns, view: null, configs: [], now }),
+  );
+  assert.equal(latest.run.runId, "run_2");
+  // 指定旧的一次，看到的就是旧状态。
+  const older = assertBackendSnapshot(
+    build({ state: twoRuns, runId: "run_1", view: null }),
+  );
+  assert.equal(older.run.runId, "run_1");
+  assert.equal(older.run.status, "completed");
+  // 两次运行都在列表里，客户端可以切换。
+  assert.deepEqual(
+    older.runs.map((item) => item.runId).sort(),
+    ["run_1", "run_2"],
+  );
+});
+
+test("a_delivery_state_carries_the_items_it_counts", () => {
+  const delivered = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        status: "completed",
+        delivery: {
+          previewPath: "D:\\d\\preview.json",
+          pending: 2,
+          deletions: 1,
+          status: "pending",
+          detail: "等待用户批准后写回",
+        },
+      },
+    },
+  });
+  // pending 必须等于 ready 的条数（校验器会核对），所以清单要一起给出。
+  const items = [
+    { path: "src/a.ts", mode: "create", status: "ready" },
+    { path: "src/b.ts", mode: "replace", status: "ready" },
+    { path: "src/c.ts", mode: "replace", status: "conflict" },
+  ];
+  const snapshot = assertBackendSnapshot(build({ state: delivered, view: null, deliveryItems: items }));
+  assert.equal(snapshot.delivery.status, "pending");
+  // 两个 ready，一个 conflict：pending 只数 ready。
+  assert.equal(snapshot.delivery.pending, 2);
+  assert.equal(snapshot.delivery.deletions, 1);
+  assert.equal(snapshot.delivery.items.length, 3);
+  assert.equal(snapshot.delivery.items[2].status, "conflict");
+});
+
+test("pending_is_counted_from_the_items_not_taken_on_faith", () => {
+  // 状态文件说 pending: 2，但清单里只有一个 ready。以清单为准——清单才是
+  // 用户要批准的东西。声称有两个待写回、却只拿得出一个，比少说更误导。
+  const delivered = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        status: "completed",
+        delivery: {
+          previewPath: "D:\\d\\preview.json",
+          pending: 2,
+          deletions: 0,
+          status: "pending",
+        },
+      },
+    },
+  });
+  const snapshot = assertBackendSnapshot(
+    build({
+      state: delivered,
+      view: null,
+      deliveryItems: [{ path: "src/a.ts", mode: "create", status: "ready" }],
+    }),
+  );
+  assert.equal(snapshot.delivery.pending, 1);
+});
+
+test("reading_a_view_file_that_is_missing_returns_null_not_an_empty_view", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-view-"));
+  try {
+    const missing = { runId: "run_1", viewPath: path.join(dir, "nope.json") };
+    assert.equal(await readRunView(missing), null);
+    // 没有 viewPath 的运行也没有视图。
+    assert.equal(await readRunView({ runId: "run_1" }), null);
+
+    // 有文件时读出来。
+    const file = path.join(dir, "view.json");
+    await writeFile(file, JSON.stringify(view([pane()])), "utf8");
+    const loaded = await readRunView({ runId: "run_1", viewPath: file });
+    assert.equal(loaded.panes.length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the_snapshot_has_no_functions_or_class_instances", () => {
+  // 快照要能过 IPC；任何函数或类实例都会在序列化时变成空对象。
+  const snapshot = build();
+  const walk = (value, at) => {
+    if (value === null) return;
+    const type = typeof value;
+    assert.notEqual(type, "function", `${at} is a function`);
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => walk(item, `${at}[${index}]`));
+      return;
+    }
+    if (type === "object") {
+      const proto = Object.getPrototypeOf(value);
+      assert.ok(proto === Object.prototype || proto === null, `${at} is not a plain object`);
+      for (const [key, item] of Object.entries(value)) walk(item, `${at}.${key}`);
+    }
+  };
+  walk(snapshot, "$");
+});
