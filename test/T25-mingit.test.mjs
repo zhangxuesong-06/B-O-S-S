@@ -5,8 +5,9 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
+
+import { testTmpRoot } from "./tmp-root.mjs";
 
 const resultLine = (name, expected, actual, extra = {}) =>
   `RESULT_JSON:${JSON.stringify({ case: name, expected, actual, ...extra })}`;
@@ -42,7 +43,7 @@ test("package_bundles_mingit", async () => {
 
   // 打包产物写到测试自己的临时目录：`dist-package/` 是被跟踪的仓库路径，
   // 每跑一次就往里留一个约 91MB 的 ZIP，会污染工作树。
-  const root = await mkdtemp(path.join(os.tmpdir(), "boss-t25-git-"));
+  const root = await mkdtemp(path.join(testTmpRoot(), "boss-t25-git-"));
   const out = path.join(root, `t25-git-${Date.now()}.zip`);
   const raw = execFileSync(process.execPath, ["tools/package-internal.mjs", "--out", out], {
     encoding: "utf8",
