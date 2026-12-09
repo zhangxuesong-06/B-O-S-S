@@ -596,6 +596,13 @@ export type RunStatus =
   | "blocked"
   | "cancelled";
 
+/** 一次运行实际使用的 Agent；与用户当前选定项可能不同（运行开始后改过选择）。 */
+export interface RunAgentRef {
+  agentId: string;
+  product: string;
+  model: string | null;
+}
+
 /** 选中的那一次运行。 */
 export interface RunSnapshot {
   runId: string;
@@ -607,6 +614,25 @@ export interface RunSnapshot {
   /** live=真实会话；team=多成员；synthetic=未启动真实会话。 */
   mode: "live" | "synthetic" | "team";
   createdAt: string;
+  /**
+   * 这次运行的工作区根。
+   *
+   * 与 `ProjectSnapshot.root` 不同：运行可能在副本或 worktree 里跑。界面
+   * 要显示"这次运行在哪里改文件"，只看项目根会说错。
+   */
+  workspace: string;
+  /** 这次运行使用的成员与 Lead；未用到的为 null。 */
+  member: RunAgentRef | null;
+  lead: RunAgentRef | null;
+  /**
+   * 还有几条请求在等用户决定。
+   *
+   * 客户端可以自己数 `requests` 里 `pending` 的条数，但那样"运行头部显示
+   * 几条待办"与"管理区列表"两处算法会分叉。这里给出权威计数。
+   */
+  unresolvedRequests: number;
+  /** 同屏视图文件的路径；只供兼容读取，不是快照的数据来源。 */
+  viewPath: string | null;
   /** 宿主组合后的验收结果；尚未执行时为 null。 */
   verification: VerificationSnapshot | null;
   /**

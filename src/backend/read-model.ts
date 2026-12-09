@@ -20,6 +20,7 @@
  */
 
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 
 import type {
   AgentRef,
@@ -36,6 +37,7 @@ import type {
   RequestSnapshot,
   RunListItem,
   RunSnapshot,
+  RunAgentRef,
   RunStatus,
   SessionSnapshot,
   TaskGraphSnapshot,
@@ -103,7 +105,7 @@ export function buildSnapshot(input: SnapshotInput): BackendSnapshot {
     },
     configs: configsWithEvidence(input),
     graph,
-    run: selected ? runOf(selected) : null,
+    run: selected ? runOf(state, selected) : null,
     runs: Object.values(state.runs).map(listItemOf),
     nodes,
     authorisations: selected ? authorisationsOf(graph, selected, panes) : [],
@@ -238,7 +240,17 @@ const graphSnapshotOf = (graph: TaskGraph): TaskGraphSnapshot => ({
 
 const runStatusOf = (status: ProjectRunState["status"]): RunStatus => status;
 
-const runOf = (run: ProjectRunState): RunSnapshot => ({
+/**
+ * 选中运行的头部。
+ *
+ * `workspace` 取运行自己的目录（运行可能在副本或 worktree 里跑），不是项目
+ * 根——界面要显示"这次运行在哪里改文件"。`member` / `lead` 取运行开始时
+ * 用到的 Agent，与用户此刻的选定项可能不同（运行开始后改过选择）。
+ */
+const runOf = (
+  state: ProjectState,
+  run: ProjectRunState,
+): RunSnapshot => ({
   runId: run.runId,
   graphId: run.graphId,
   graphRevision: run.revision,
@@ -248,9 +260,37 @@ const runOf = (run: ProjectRunState): RunSnapshot => ({
   // 出现在这里的生产路径上。
   mode: run.mode === "synthetic" ? "synthetic" : "team",
   createdAt: run.createdAt,
+  // 运行的工作区：有视图路径时取它所在目录的上一级，否则退回项目根。
+  workspace: workspaceOf(state, run),
+  member: runAgentRef(state.agent),
+  lead: runAgentRef(state.leadAgent),
+  unresolvedRequests: run.pendingRequests.length,
+  viewPath: run.viewPath ?? null,
   verification: verificationOf(run),
   reason: run.reason ?? null,
 });
+
+/**
+ * 这次运行的工作区。
+ *
+ * 运行目录是 `<dataDir>/runs/<runId>`，工作副本在它下面；但状态里没记那个
+ * 路径。有视图文件时用它的目录（那就是运行目录），否则退回项目根——宁可
+ * 给出项目根，也不要给一个空字符串让界面显示空白。
+ */
+const workspaceOf = (state: ProjectState, run: ProjectRunState): string => {
+  if (run.viewPath) return path.dirname(run.viewPath);
+  return state.root;
+};
+
+/** 运行实际使用的 Agent；与 `agents` 里"用户当前选定"的那个不是一回事。 */
+const runAgentRef = (agent: SelectedAgent | null | undefined): RunAgentRef | null => {
+  if (!agent) return null;
+  return {
+    agentId: agent.candidateId,
+    product: agent.product,
+    model: agent.requestedModel ?? null,
+  };
+};
 
 const verificationOf = (
   run: ProjectRunState,
