@@ -1242,6 +1242,162 @@ test("authorisation_is_rechecked_when_the_command_runs_not_only_when_the_snapsho
   assert.equal(requestKey(fields(accepted).request), requestKey(permitA));
 });
 
+test("a_stale_pane_that_still_claims_approve_is_rejected_on_live_authorisation", () => {
+  // 与上一条的区别：窗格**仍然声明** approve（用户画面是旧的），而当前
+  // 授权已指向原生许可为 unknown 的配置。只信任 pane.capabilities 的
+  // 实现会放行；只有按 authorisations + configs 重算的才拒绝。
+  const current = snapshot();
+  const impl = current.panes.find((pane) => pane.paneId === "pane_impl");
+  assert.equal(impl.capabilities.includes("approve"), true, "the stale pane still claims approve");
+
+  const revoked = {
+    ...current,
+    authorisations: current.authorisations.map((item) =>
+      item.nodeId === "impl" ? { ...item, configId: "cfg_member_unknown" } : item,
+    ),
+  };
+  assert.equal(
+    revoked.panes.find((pane) => pane.paneId === "pane_impl").capabilities.includes("approve"),
+    true,
+    "the stale pane declaration is deliberately left untouched",
+  );
+
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendCommand(
+        command({ type: "request.approve", payload: { runId: "run_1", request: permitA } }),
+        { snapshot: revoked },
+      ),
+    ),
+    { code: "ERR_CAPABILITY_REQUIRED", path: "payload.paneId" },
+  );
+});
+
+test("retry_requires_verified_resume_evidence_not_just_the_pane_list", () => {
+  const current = snapshot();
+  const impl = current.panes.find((pane) => pane.paneId === "pane_impl");
+  assert.equal(impl.capabilities.includes("retry"), true);
+
+  const control = (type, snap) =>
+    command({
+      type,
+      payload: { runId: "run_1", nodeId: "impl", attemptId: impl.attemptId, paneId: impl.paneId },
+    });
+
+  assert.equal(
+    assertBackendCommand(control("attempt.retry", current), { snapshot: current }).type,
+    "attempt.retry",
+  );
+
+  // 撤掉 resume 证据（其余能力保持 verified）：retry 不再可用。
+  const noResume = {
+    ...current,
+    configs: current.configs.map((config) =>
+      config.configId === "cfg_member"
+        ? {
+            ...config,
+            capabilities: { ...config.capabilities, resume: evidence("unknown") },
+          }
+        : config,
+    ),
+  };
+  assert.equal(
+    noResume.configs
+      .find((config) => config.configId === "cfg_member")
+      .capabilities.resume.state,
+    "unknown",
+  );
+  assert.deepEqual(
+    rejection(() => assertBackendCommand(control("attempt.retry", noResume), { snapshot: noResume })),
+    { code: "ERR_CAPABILITY_REQUIRED", path: "payload.paneId" },
+  );
+
+  // 停止与撤权是收紧权限，不需要证据：同一份快照上仍然受理。
+  for (const type of ["attempt.stop", "member.revoke"]) {
+    assert.equal(
+      assertBackendCommand(control(type, noResume), { snapshot: noResume }).type,
+      type,
+    );
+  }
+});
+
+test("a_non_pending_decision_is_reported_as_not_pending_even_when_capability_is_absent", () => {
+  // 两个条件同时不满足时报的必须是“请求不待决”。报成能力不足会把用户
+  // 引向换配置，而真正的原因是这条请求已经不在管理区里了。
+  const current = snapshot();
+  const both = {
+    ...current,
+    requests: [],
+    authorisations: current.authorisations.map((item) =>
+      item.nodeId === "impl" ? { ...item, configId: "cfg_member_unknown" } : item,
+    ),
+  };
+  assert.deepEqual(
+    rejection(() =>
+      assertBackendCommand(
+        command({ type: "request.approve", payload: { runId: "run_1", request: permitA } }),
+        { snapshot: both },
+      ),
+    ),
+    { code: "ERR_REQUEST_NOT_PENDING", path: "payload.request" },
+  );
+});
+
+test("a_validated_snapshot_carries_no_handles_functions_or_class_instances", () => {
+  // 验收要求：前端只凭快照就能渲染，不读数据库、不持有进程句柄。
+  const walk = (value, at, seen) => {
+    if (value === null) return;
+    const kind = typeof value;
+    if (kind === "function" || kind === "symbol" || kind === "bigint") {
+      assert.fail(`${at} carries a ${kind}`);
+    }
+    if (kind !== "object") return;
+    assert.ok(!seen.has(value), `${at} contains a cycle`);
+    seen.add(value);
+    const proto = Object.getPrototypeOf(value);
+    assert.ok(
+      proto === Object.prototype || proto === Array.prototype || proto === null,
+      `${at} is not a plain object or array`,
+    );
+    for (const [key, child] of Object.entries(value)) walk(child, `${at}.${key}`, seen);
+  };
+
+  const current = assertBackendSnapshot(snapshot());
+  walk(current, "$", new Set());
+  const round = JSON.parse(JSON.stringify(current));
+  assert.deepEqual(assertBackendSnapshot(round), current);
+});
+
+test("route_and_request_binding_validators_reject_incomplete_or_mismatched_refs", () => {
+  // 这两个导出的校验器是路由完整性与引用绑定的唯一入口，必须有用例。
+  assert.equal(assertRouteComplete(leadRoute).sessionId, leadRoute.sessionId);
+  for (const field of ["projectId", "runId", "nodeId", "attemptId", "sessionId"]) {
+    assert.deepEqual(rejection(() => assertRouteComplete({ ...leadRoute, [field]: "" })), {
+      code: "ERR_REQUIRED_FIELD",
+      path: `route.${field}`,
+    });
+  }
+  assert.deepEqual(rejection(() => assertRouteComplete({ ...leadRoute, revision: 0 })), {
+    code: "ERR_RANGE",
+    path: "route.revision",
+  });
+
+  assert.equal(
+    assertRequestRefBinding(permitA, memberARoute, 2).nativeId,
+    permitA.nativeId,
+  );
+  assert.deepEqual(
+    rejection(() =>
+      assertRequestRefBinding({ ...permitA, sessionId: "sess_other" }, memberARoute, 2),
+    ),
+    { code: "ERR_REQUEST_SCOPE", path: "requestRef.sessionId" },
+  );
+  assert.deepEqual(
+    rejection(() => assertRequestRefBinding(permitA, memberARoute, 1)),
+    { code: "ERR_CONNECTION_EPOCH", path: "requestRef.connectionEpoch" },
+  );
+});
+
 test("input_can_be_enabled_on_a_pane_that_may_even_while_input_is_off", () => {
   // 输入关闭，但窗格的能力里有 send：这正是前端生成“开启输入”命令的前提。
   const current = snapshot();
