@@ -46,7 +46,18 @@ export interface TaskSummary {
   state: string;
   objective: string;
   nodeCount: number;
+  /**
+   * 草稿阶段已确定的阻塞项。
+   *
+   * 这个字段名历史上装的是 `graph.blockers`，与"整张图的校验结果"不是一回事。
+   * 为了不改既有调用方的行为，`issues` 保持原含义（仍是 blockers），另加
+   * `blockers` 与 `validation` 把话说清。判断"图有没有问题"应读 `validation`。
+   */
   issues: Issue[];
+  /** 草稿阻塞项，与 `issues` 同值；新调用方读这个。 */
+  blockers: Issue[];
+  /** 后端对整张图的校验结果；与 `validateTask` 一致。 */
+  validation: Issue[];
   preview: {
     mode: string;
     requiresConfirmation: boolean;
@@ -66,7 +77,11 @@ const summaryOf = (graph: TaskGraph): TaskSummary => ({
   state: graph.state,
   objective: graph.objective,
   nodeCount: graph.nodes.length,
+  // `issues` 保持原含义（blockers），不改变既有调用方的行为。
   issues: graph.blockers ?? [],
+  blockers: graph.blockers ?? [],
+  // 校验结果现算：它是"这张图有没有问题"的唯一诚实来源。
+  validation: validateGraph(graph),
   preview: {
     mode: graph.workspace.mode,
     requiresConfirmation: graph.state !== "confirmed",
