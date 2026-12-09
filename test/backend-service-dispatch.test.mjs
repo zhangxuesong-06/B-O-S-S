@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -344,6 +344,89 @@ test("a_command_works_end_to_end_against_a_real_project_directory", async () => 
     });
     assert.equal(replay.acceptedAt, receipt.acceptedAt);
     assert.equal(service.receipts().length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run_start_returns_the_run_id_without_waiting_for_the_run_to_finish", async () => {
+  // 前端会话指出这是它能否跑通"打开含两个成员的任务图"的前提：阻塞调用
+  // 下回执是"运行已结束"，界面拿不到"运行中"的状态。
+  const { createService } = await import("../dist/backend/service.js");
+  const { EventStream } = await import("../dist/backend/event-stream.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-bg-run-"));
+  try {
+    const root = path.join(dir, "proj");
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, "readme.md"), "# demo\n", "utf8");
+
+    const events = new EventStream();
+    const service = createService({ root, dataDir: path.join(dir, "data"), events });
+    const projectId = (await service.snapshot()).projectId;
+
+    const created = await service.submit({
+      commandId: "c_create", type: "task.create", projectId,
+      payload: { template: "single-edit", goal: "改一处文档" },
+    });
+    assert.equal(created.status, "completed");
+    const graphId = created.result.graphId;
+
+    const confirmed = await service.submit({
+      commandId: "c_confirm", type: "task.confirm", projectId,
+      payload: { graphId, revision: created.result.revision },
+    });
+    assert.equal(confirmed.status, "completed");
+
+    const started = await service.submit({
+      commandId: "c_run", type: "run.start", projectId,
+      payload: { graphId, baseFrom: null },
+    });
+
+    // 回执本身说的是"已启动"，不是"已结束"。
+    assert.equal(started.status, "completed");
+    assert.equal(started.detail, "run started");
+    assert.equal(started.result.status, "running");
+    assert.equal(started.result.background, true);
+    assert.equal(typeof started.result.runId, "string");
+
+    // 快照里立刻能看到这次运行——界面据此显示"运行中"。
+    const snapshot = await service.snapshot();
+    assert.equal(snapshot.run.runId, started.result.runId);
+
+    // 后台运行必须先发出 run.started，客户端才知道要切到这次运行。
+    assert.ok(
+      events.snapshotBuffer().some((event) => event.kind === "run.started"),
+      "run.started must be emitted",
+    );
+
+    // 收尾：等后台运行结束，避免测试结束时还有未完成的 promise。
+    await service.drain();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run_start_fails_fast_when_the_graph_cannot_run", async () => {
+  // 图不存在时 `runTask` 在第一个 await 之前就抛错，`onStarted` 永远不会
+  // 触发。若只等回调，用户要等超时才拿到一句笼统的话。这里提前失败。
+  const { createService } = await import("../dist/backend/service.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-bg-fail-"));
+  try {
+    const service = createService({ root: dir, dataDir: path.join(dir, "data") });
+    const projectId = (await service.snapshot()).projectId;
+
+    const startedAt = Date.now();
+    const receipt = await service.submit({
+      commandId: "c_run", type: "run.start", projectId,
+      payload: { graphId: "tg_missing", baseFrom: null },
+    });
+    const elapsed = Date.now() - startedAt;
+
+    assert.equal(receipt.status, "failed");
+    // 原因必须精确到"哪个图不存在"，而不是"运行没能启动"。
+    assert.match(receipt.detail, /unknown graph: tg_missing/);
+    // 立刻失败，不是等超时。
+    assert.ok(elapsed < 1_000, `should fail fast, took ${elapsed}ms`);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
