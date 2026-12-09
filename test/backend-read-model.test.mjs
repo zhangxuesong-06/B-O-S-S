@@ -426,3 +426,47 @@ test("a_healthy_graph_reports_no_issues", () => {
   // 但草稿阻塞项照旧带出——两者来源不同，互不影响。
   assert.equal(snapshot.graph.blockers.length, 1);
 });
+
+test("a_pending_request_whose_pane_is_not_in_the_snapshot_gets_a_null_pane", () => {
+  // 运行刚启动、节点还没写视图文件时，`panes` 是空的，但 `pendingRequests`
+  // 可能已经有内容。按 `pane_${nodeId}` 硬算一个 id 会让整份快照被拒——
+  // 用户连任务图都打不开。声明 null 才是诚实的：这条请求此刻没有可归属
+  // 的窗格。
+  const pending = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        status: "awaiting_user",
+        pendingRequests: [
+          {
+            request: {
+              projectId: "proj_1",
+              runId: "run_1",
+              revision: 1,
+              nodeId: "impl",
+              attemptId: "att_impl_1",
+              sessionId: "sess_impl_1",
+              kind: "permit",
+              connectionEpoch: 1,
+              nativeId: "7",
+            },
+            text: "运行 shell 命令",
+            command: "npm test",
+          },
+        ],
+      },
+    },
+  });
+
+  // 视图还没写：没有窗格，请求因此不归属任何窗格。
+  const noView = assertBackendSnapshot(build({ state: pending, view: null }));
+  assert.equal(noView.requests.length, 1);
+  assert.equal(noView.requests[0].paneId, null);
+
+  // 视图写了：窗格存在，请求挂在它上面。
+  const withView = assertBackendSnapshot(build({ state: pending }));
+  assert.equal(withView.requests[0].paneId, "pane_impl");
+  // 而且必须同时出现在该窗格的待批列表里——否则用户在两处看到不同东西。
+  assert.equal(withView.panes[0].pendingApprovals.length, 1);
+  assert.equal(withView.panes[0].pendingApprovals[0].ref.nativeId, "7");
+});

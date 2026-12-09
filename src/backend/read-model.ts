@@ -111,7 +111,7 @@ export function buildSnapshot(input: SnapshotInput): BackendSnapshot {
     // 终端会话与接管租约属于 Task 7；结构化窗格的会话由 panesOf 一并给出。
     sessions: selected && input.view ? sessionsOf(state, selected, panes) : [],
     terminals: [],
-    requests: selected ? requestsOf(selected) : [],
+    requests: selected ? requestsOf(selected, panes) : [],
     artifacts: [],
     delivery: selected ? deliveryOf(selected, input.deliveryItems ?? []) : null,
     audit: { denials: 0, decisions: 0, stops: null },
@@ -585,17 +585,35 @@ const sessionStateOf = (status: PaneStatus): SessionSnapshot["state"] => {
   }
 };
 
-const requestsOf = (run: ProjectRunState): RequestSnapshot[] =>
-  run.pendingRequests.map((item) => ({
-    request: item.request,
-    // 请求归属哪个窗格由节点决定；Lead 转发或纯结果运行的请求不属于任何窗格。
-    paneId: item.request.nodeId ? `pane_${item.request.nodeId}` : null,
-    kind: item.request.kind,
-    text: item.text,
-    command: item.command ?? null,
-    scope: null,
-    status: "pending",
-  }));
+/**
+ * 选中运行的待处理请求。
+ *
+ * `paneId` 只在那个窗格**确实出现在快照里**时才声明。契约要求"声明了
+ * paneId 的请求必须引用一个存在的窗格"，而运行刚启动时节点还没写视图文件
+ * ——这时按 `pane_${nodeId}` 硬算出一个 id，会让整份快照被前端拒绝，用户
+ * 连任务图都打不开。
+ *
+ * 声明 null 是诚实的：这条请求此刻没有可归属的窗格，界面在管理区显示它
+ * 就够，不必假装它挂在某个窗格上。
+ */
+const requestsOf = (
+  run: ProjectRunState,
+  panes: PaneSnapshot[],
+): RequestSnapshot[] => {
+  const present = new Set(panes.map((pane) => pane.paneId));
+  return run.pendingRequests.map((item) => {
+    const candidate = item.request.nodeId ? `pane_${item.request.nodeId}` : null;
+    return {
+      request: item.request,
+      paneId: candidate !== null && present.has(candidate) ? candidate : null,
+      kind: item.request.kind,
+      text: item.text,
+      command: item.command ?? null,
+      scope: null,
+      status: "pending",
+    };
+  });
+};
 
 /**
  * 交付状态。
