@@ -158,6 +158,14 @@ export class BackendService {
   readonly #events: EventStream | undefined;
   /** 派发是串行的：同一时刻只执行一条命令，避免两个决定交错写状态文件。 */
   #queue: Promise<unknown> = Promise.resolve();
+  /**
+   * 在后台跑着的运行。
+   *
+   * `run.start` 不再等整个运行结束，所以必须有人持有这些 promise：不持有
+   * 会让后台失败变成未处理的 rejection（直接杀进程），也无法在关闭时等它们
+   * 收尾。
+   */
+  #background = new Set<Promise<unknown>>();
 
   constructor(options: ServiceOptions) {
     this.#deps = { ...defaultDeps(), ...stripUndefined(options) };
@@ -185,6 +193,30 @@ export class BackendService {
    */
   snapshot(): Promise<BackendSnapshot> {
     return this.#deps.snapshot();
+  }
+
+  /**
+   * 等所有后台运行收尾。
+   *
+   * 关闭服务时调用；测试也用它确认后台运行真的结束了，而不是靠 sleep 猜。
+   */
+  async drain(): Promise<void> {
+    // 后台运行可能再派生新的后台运行，所以循环到空为止。
+    while (this.#background.size > 0) {
+      await Promise.allSettled([...this.#background]);
+    }
+  }
+
+  /** 某张图最近一次运行的编号；回调里拿不到 runId 时用。 */
+  #runIdOf(state: ProjectState, graphId: string): string {
+    const runs = Object.values(state.runs).filter((run) => run.graphId === graphId);
+    return runs.reduce<string>(
+      (best, item) =>
+        best === "" || item.createdAt >= (state.runs[best]?.createdAt ?? "")
+          ? item.runId
+          : best,
+      "",
+    );
   }
 
   /**
@@ -249,7 +281,16 @@ export class BackendService {
   async #dispatch(command: CheckedCommand): Promise<DispatchResult> {
     const state = await this.#deps.loadState(this.#root, this.#dataDir);
     const result = await this.#invoke(command, state);
-    await this.#deps.saveState(state);
+    // 后台化的命令自己负责持久化：`runTask` 已经把这次运行登记进 `state`
+    // 并且会在整个运行期间持续改它。这里再保存一次，写回的是命令加载时
+    // 那份快照，会把后台进度覆盖掉。
+    // 旁路命令（决定/澄清）只写决定文件，同样不能保存项目状态。
+    if (
+      !BACKGROUND_COMMANDS.has(command.type) &&
+      !SIDECAR_COMMANDS.has(command.type)
+    ) {
+      await this.#deps.saveState(state);
+    }
     return result;
   }
 
@@ -365,21 +406,32 @@ export class BackendService {
       }
       case "run.start": {
         const projectId = state.projectId;
+        const graphId = text("graphId");
         const events = this.#events;
-        // `runTask` 自己生成 runId，回调里拿不到；用最近登记的那一次运行
-        // 的编号。回调只在这次运行期间触发，所以取到的就是它。
-        const currentRunId = (): string => {
-          const runs = Object.values(state.runs);
-          return runs.reduce<string>(
-            (best, item) => (best === "" || item.createdAt >= (state.runs[best]?.createdAt ?? "") ? item.runId : best),
-            "",
-          );
-        };
-        const started = await runTask(state, text("graphId"), {
+        // 先做与 runTask 相同的同步预检：图不存在或未确认时它会在第一个
+        // await 之前抛错，若只等 `onStarted` 就永远等不到，只能靠超时。
+        // 这里提前失败，用户立刻拿到精确原因，而不是等 5 秒后一句笼统的话。
+        const graph = state.graphs[graphId];
+        if (!graph) throw new Error(`unknown graph: ${graphId}`);
+        if (graph.state !== "confirmed") {
+          throw new Error("task graph must be confirmed before run");
+        }
+        // `runTask` 是阻塞调用：它要等整个运行结束才返回。客户端需要的是
+        // "运行已启动、这是 runId"，所以这里把它放到后台，等 `onStarted`
+        // 交出 runId 就先回执，运行继续在后台跑。
+        //
+        // `onStarted` 在四个运行入口里都发生在**登记运行之后、第一个 Agent
+        // 进程启动之前**，所以它给出的 runId 一定属于这次运行，而且此时
+        // 快照里已经能看到它了。
+        // 先声明再建 promise：`runTask` 可能同步触发 `onStarted`，那时
+        // resolveRunId 必须已经赋值，否则是 TDZ 错误（"Cannot access
+        // before initialization"）。
+        let resolveRunId: (runId: string) => void = () => undefined;
+        const runIdPromise = new Promise<string>((resolve) => {
+          resolveRunId = resolve;
+        });
+        const background = runTask(state, graphId, {
           ...(typeof payload.baseFrom === "string" ? { baseFrom: payload.baseFrom } : {}),
-          // 运行期间的状态变化作为事件推出去：客户端不必轮询快照才知道
-          // 某个节点动了、或者有请求在等它。没有事件流时这些回调为空，
-          // 服务照常工作。
           onStarted: (run) => {
             events?.appendOne(
               runEvent("run.started", projectId, {
@@ -389,11 +441,12 @@ export class BackendService {
                 status: run.status,
               }),
             );
+            resolveRunId(run.runId);
           },
           onNode: (nodeId, status) => {
             events?.appendOne(
               runEvent("node.status", projectId, {
-                runId: currentRunId(),
+                runId: this.#runIdOf(state, graphId),
                 nodeId,
                 status,
               }),
@@ -415,16 +468,51 @@ export class BackendService {
               );
             }
           },
-        });
+        })
+          .then((finished) => {
+            // 运行结束：发 run.finished，让客户端知道不用再等。
+            events?.appendOne(
+              runEvent("run.finished", projectId, {
+                runId: finished.runId,
+                status: finished.status,
+                reason: finished.reason ?? null,
+              }),
+            );
+            return finished;
+          })
+          .catch((error: unknown) => {
+            // 后台失败不能变成未处理的 rejection——那会杀掉进程。
+            const message = error instanceof Error ? error.message : String(error);
+            events?.appendOne(
+              runEvent("run.finished", projectId, {
+                runId: this.#runIdOf(state, graphId),
+                status: "failed",
+                reason: message,
+              }),
+            );
+          });
+        // 不 await：让它在后台跑。但记下来，服务关闭时可以等它。
+        this.#background.add(background);
+        void background.finally(() => this.#background.delete(background));
+
+        // 等 runId 交出来，但设上限：若运行在校验阶段就失败（图未确认等），
+        // `onStarted` 不会触发，这时要如实回报失败而不是一直挂着。
+        const runId = await Promise.race([
+          runIdPromise,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 5_000)),
+        ]);
+        if (runId === null) {
+          throw new Error("run did not start: the graph may not be confirmed, or no agent is selected");
+        }
         return {
           result: {
-            runId: started.runId,
-            graphId: started.graphId,
-            revision: started.revision,
-            status: started.status,
-            pendingRequests: started.pendingRequests.length,
+            runId,
+            graphId,
+            status: "running",
+            /** 运行在后台继续；客户端从 runId 之后订阅事件。 */
+            background: true,
           },
-          detail: `run ${started.status}`,
+          detail: "run started",
         };
       }
       case "run.pause":
@@ -601,6 +689,27 @@ const stripUndefined = <T extends object>(value: T): Partial<T> => {
  * `verification.run`（验收由运行本身执行）。它们仍能通过契约校验，但执行
  * 时返回 failed 并说明原因——比回读一个版本号冒充"已更新"要好。
  */
+/**
+ * 会留下后台工作的命令。
+ *
+ * `run.start` 不再等运行结束，它把运行交给后台并立刻回执。这类命令自己
+ * 负责持久化——`#dispatch` 不能再保存一次，否则会写回命令加载时的旧状态。
+ */
+const BACKGROUND_COMMANDS: ReadonlySet<BackendCommandName> = new Set(["run.start"]);
+
+/**
+ * 只读项目状态、只写旁路文件的命令。
+ *
+ * 决定与澄清写的是决定文件，不写 `project.json`。它们必须**在运行期间**
+ * 可用——运行正等着用户决定——所以不能保存项目状态：后台运行正在改它，
+ * 保存会写回命令加载时的旧快照，把运行进度抹掉。
+ */
+const SIDECAR_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
+  "request.answer",
+  "request.approve",
+  "request.deny",
+]);
+
 export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "project.open",
   "agent.refresh",
