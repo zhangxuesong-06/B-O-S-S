@@ -1194,6 +1194,19 @@ test("capability_limits_gate_commands", () => {
   );
 });
 
+test("an_unknown_task_template_is_refused_before_it_leaves_the_frontend", () => {
+  // 模板的权威列表在共享契约的 BackendPayloads["task.create"] 里。前端另有
+  // 一份运行时数组用来拦未知模板——两者必须同时跟着契约走：类型从契约推，
+  // 运行时数组也要与契约的三档一致，否则契约加了模板而前端仍拒。
+  for (const template of ["single-edit", "literature", "change-and-verify"]) {
+    clientCommandCheck({ type: "task.create", template, goal: "修正一个错字" });
+  }
+  assert.throws(
+    () => clientCommandCheck({ type: "task.create", template: "no-such-template", goal: "x" }),
+    /task\.create.*template/,
+  );
+});
+
 test("client_routes_terminal_input_only_under_a_lease", async () => {
   const terminal = paneSnapshot({
     paneId: "pane_term",

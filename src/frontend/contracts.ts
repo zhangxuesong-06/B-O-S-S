@@ -7,7 +7,7 @@
  * 本文件是前端唯一的契约入口，换接时只改这里的导入。
  */
 
-import type { RequestRef, Route } from "../core/contracts.js";
+import type { BackendPayloads, RequestRef, Route } from "../core/contracts.js";
 
 /** 契约版本；后端与前端不一致时客户端必须拒绝连接。 */
 export const FRONTEND_CONTRACT_VERSION = 1;
@@ -146,16 +146,6 @@ export interface IssueSnapshot {
   path?: string;
 }
 
-/** run.started 事件携带的启动信息。 */
-export interface StartedRun {
-  runId: string;
-  graphId?: string;
-  revision?: number;
-  status: string;
-  pendingRequests: Array<{ request: RequestRef; text: string; command: string | null }>;
-  createdAt?: string;
-}
-
 export interface GraphNodeSnapshot {
   nodeId: string;
   title: string;
@@ -284,7 +274,13 @@ export interface BackendEvent {
   payload: Record<string, unknown>;
 }
 
-export type TaskTemplate = "single-edit" | "literature" | "change-and-verify";
+/**
+ * 任务模板；权威列表在共享契约里，从那里推出来，两边不会分叉。
+ *
+ * 注意这只让**类型**跟着契约走。运行时的 `TASK_TEMPLATES` 数组仍是一份
+ * 硬编码清单，契约加了模板时必须同步改它——否则新模板会被前端拒掉。
+ */
+export type TaskTemplate = BackendPayloads["task.create"]["template"];
 
 /**
  * 副作用命令的路由：每个都带运行、节点、尝试与窗格归属。
