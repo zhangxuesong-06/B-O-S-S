@@ -3,7 +3,7 @@
 
 import { renderSettings } from "../ui/settings.js";
 import { createInProcessBackend } from "../frontend/bridge.js";
-import { FrontendClient } from "../frontend/client.js";
+import { FrontendClient, CLI_CLIENT_ID } from "../frontend/client.js";
 import { legacyWatch, pickPendingRequest, startRun, type StartedRunLine } from "../frontend/cli-shell.js";
 import type { CommandReceipt } from "../frontend/contracts.js";
 import { agentLabel } from "./agents.js";
@@ -149,7 +149,7 @@ async function main(): Promise<void> {
 
   // 其余命令都绑定当前目录的项目；所有状态经后端快照与命令回执读取。
   const transport = createInProcessBackend({ root: cwd });
-  const client = new FrontendClient(transport);
+  const client = new FrontendClient(transport, { client: CLI_CLIENT_ID });
   try {
     const snapshot = await client.open();
     const project = snapshot.project;

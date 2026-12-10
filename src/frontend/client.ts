@@ -66,6 +66,14 @@ const SEEN_LIMIT = 512;
 /** 自动重载连续不前进的次数上限；达到后停止自动重载并标记 stale。 */
 const MAX_STALLED_RELOADS = 3;
 
+/**
+ * 本进程内的 CLI 客户端身份。
+ *
+ * 终端命令必须带身份（后端按信封核验），所以每个构造客户端的入口都要给
+ * 一个。三个 CLI 入口共用这一个值：同一次运行里它们是同一个客户端。
+ */
+export const CLI_CLIENT_ID = "boss-cli";
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -103,9 +111,18 @@ export class FrontendClient {
     rejected: 0,
   };
   #waiters: Array<{ check: () => boolean; resolve: () => void }> = [];
+  /**
+   * 本客户端的身份；写进每条命令的信封。
+   *
+   * 后端按信封核验终端命令的身份，`payload.operator` 只能重复它——客户端
+   * 自报的值不作数，否则任何客户端都能冒名顶替租约持有者。省略时终端命令
+   * 会被 `ERR_REQUIRED_FIELD` 拒。
+   */
+  readonly #client: string | undefined;
 
-  constructor(transport: BackendTransport) {
+  constructor(transport: BackendTransport, options: { client?: string } = {}) {
     this.#transport = transport;
+    this.#client = options.client;
   }
 
   get snapshot(): BackendSnapshot {
@@ -232,6 +249,12 @@ export class FrontendClient {
   async terminal(paneId: string, action: TerminalAction): Promise<CommandReceipt[]> {
     const pane = this.#view.panes.find((entry) => entry.id === paneId);
     if (!pane) return [];
+    // 接管请求里的 operator 必须就是本客户端：后端按信封身份核验，客户端
+    // 自报别的名字只会被 ERR_TAKEOVER_NOT_OWNER 拒。与其送一条注定被拒的
+    // 命令，不如在这里不产生它——用户看到的是"没有动作"，不是一条假回执。
+    if (action.type === "takeover" && this.#client !== undefined && action.operator !== this.#client) {
+      return [];
+    }
     const state = this.#terminalState(pane);
     const commands = terminalCommands(state, action);
     const receipts: CommandReceipt[] = [];
@@ -282,6 +305,8 @@ export class FrontendClient {
       // 未绑定项目时省略这个键：后端把"缺失"读作"尚未绑定项目"，
       // 空字符串是非法值（看起来像一个真实标识，日志与审计无法区分）。
       ...(this.#snapshot ? { projectId: this.#snapshot.project.projectId } : {}),
+      // 身份只认信封；终端命令缺它会被拒，非终端命令带上也无害。
+      ...(this.#client !== undefined ? { client: this.#client } : {}),
       payload,
     };
     const promise = this.#execute(envelope, acceptedAt);

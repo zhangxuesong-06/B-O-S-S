@@ -1258,6 +1258,58 @@ test("client_routes_terminal_input_only_under_a_lease", async () => {
   await client.close();
 });
 
+test("terminal_commands_carry_the_client_identity_the_service_can_verify", async () => {
+  // 契约要求终端命令的信封带 client，且 payload.operator 只能重复它：后端按
+  // 信封核验身份，客户端自报的 operator 不作数（否则任何客户端都能冒名顶替
+  // 租约持有者）。缺 client 会被 ERR_REQUIRED_FIELD 拒。
+  const terminal = paneSnapshot({
+    paneId: "pane_term",
+    nodeId: "cases",
+    attemptId: "att_cases_1",
+    sessionId: "sess_cases",
+    role: "test-author",
+    source: "terminal",
+    attach: "observing",
+    capabilities: ["observe", "takeover"],
+    entries: [],
+    lastProgressAt: null,
+    screen: { columns: 40, rows: 2, lines: ["$ ", ""], alternateScreen: false },
+  });
+  const transport = fakeTransport(snapshotFixture({ panes: [terminal] }), []);
+  const client = new FrontendClient(transport, { client: "alice" });
+  await client.open();
+
+  // 接管：调用方给的 operator 必须与信封身份一致，否则不产生命令。
+  const claimed = await client.terminal("pane_term", { type: "takeover", operator: "alice" });
+  const impersonating = await client.terminal("pane_term", { type: "takeover", operator: "mallory" });
+  const taken = transport.calls.execute[0];
+  // 观察类命令同样带身份。窗格处于 observing，detach 合法（attach 只在
+  // detached 时产生）。
+  const detach = await client.terminal("pane_term", { type: "detach" });
+  await client.close();
+
+  assert.deepEqual(
+    {
+      claimed: claimed.map((receipt) => receipt.type),
+      // 冒名不产生命令：一个客户端不能声称自己是别人。
+      impersonating: impersonating.length,
+      envelopeClient: taken?.client ?? null,
+      payloadOperator: taken?.payload.operator ?? null,
+      // 非终端命令不要求身份，但带上也无害。
+      detachTypes: detach.map((receipt) => receipt.type),
+      detachClient: transport.calls.execute[1]?.client ?? null,
+    },
+    {
+      claimed: ["terminal.takeover"],
+      impersonating: 0,
+      envelopeClient: "alice",
+      payloadOperator: "alice",
+      detachTypes: ["terminal.detach"],
+      detachClient: "alice",
+    },
+  );
+});
+
 test("request_events_keep_the_management_area_consistent", () => {
   const permit = requestRef();
   const ask = requestRef({ kind: "ask", nativeId: "9" });

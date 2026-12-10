@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 
 import { createInProcessBackend } from "../frontend/bridge.js";
-import { FrontendClient } from "../frontend/client.js";
+import { FrontendClient, CLI_CLIENT_ID } from "../frontend/client.js";
 import { decideDelivery, legacyWatch } from "../frontend/cli-shell.js";
 import { agentLabel } from "./agents.js";
 import { runGoalWizard, runSetup, type WizardPrompt } from "./setup.js";
@@ -51,7 +51,7 @@ export async function runHome(): Promise<void> {
     ask(rl, question, fallback);
   // 菜单本身读项目状态；任务流程与交付一律经前端客户端发命令。
   // 客户端必须先打开（取快照并订阅），否则 send() 会因未绑定项目而拒绝。
-  const client = new FrontendClient(createInProcessBackend({ root: state.root }));
+  const client = new FrontendClient(createInProcessBackend({ root: state.root }), { client: CLI_CLIENT_ID });
   try {
     await client.open();
     for (;;) {

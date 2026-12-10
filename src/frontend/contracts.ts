@@ -373,6 +373,13 @@ export interface CommandEnvelope {
   type: BackendCommand["type"];
   /** 已绑定项目时必填；未绑定时省略（不要写空字符串）。 */
   projectId?: string;
+  /**
+   * 提交命令的客户端身份。
+   *
+   * 终端命令必须带：后端按信封核验身份，`payload.operator` 只能重复它。
+   * 省略时终端命令会被 `ERR_REQUIRED_FIELD` 拒。
+   */
+  client?: string;
   payload: Record<string, unknown>;
 }
 

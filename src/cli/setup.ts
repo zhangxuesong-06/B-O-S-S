@@ -7,7 +7,7 @@ import { createInterface } from "node:readline/promises";
 
 import type { Candidate } from "../core/contracts.js";
 import { createInProcessBackend } from "../frontend/bridge.js";
-import { FrontendClient } from "../frontend/client.js";
+import { FrontendClient, CLI_CLIENT_ID } from "../frontend/client.js";
 import {
   createDecisionPrompter,
   decideDelivery,
@@ -315,6 +315,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<void> {
     // 任务流程全部经前端客户端发命令；Agent 发现沿用本次扫描结果，不再重复跑。
     const client = new FrontendClient(
       createInProcessBackend({ root: workspace, discover: async () => candidates }),
+      { client: CLI_CLIENT_ID },
     );
     try {
       await client.open();
