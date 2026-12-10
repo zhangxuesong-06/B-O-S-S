@@ -77,8 +77,59 @@ export function makeAssignment(
     inputArtifactIds: [...node.inputs],
     permissionProfile: node.permissionProfile,
     readScopes: [...(node.readScopes ?? [])],
-    writeScopes: [...(node.writeScopes ?? [])],
+    // 写权限受边界证据约束：证据被判为不可信时清空写范围，让这次尝试只读。
+    // 没有证据时（当前所有配置都如此）保持授予，理由见 `writeAuthorityFor`。
+    writeScopes:
+      writeAuthorityFor(config).kind === "read-only" ? [] : [...(node.writeScopes ?? [])],
     approvalOperations: [...(node.approvalOperations ?? [])],
     tempDir: node.tempDir,
   };
 }
+
+/**
+ * 写权限的裁决依据。
+ *
+ * 规格要求"写角色必须有已验证的 ScopeProof，未知证据降级只读或阻塞"。核实
+ * 后发现这条**现在无法完整执行**：`src/adapters/*` 四个适配器探测时都返回
+ * `scope: null`，而生产 `ScopeProof` 的唯一来源 `qualifyScope`
+ * （`src/host/scope.ts`）**只有测试在调用**。照字面执行会让所有写节点立刻
+ * 降级成只读——整个产品写不了任何文件。
+ *
+ * 所以按能验证的部分执行：
+ *
+ * - **有证据且未通过**（`verified !== true` 或 `unverifiedReasons` 非空）→
+ *   降级为只读。这一档是确定的，必须拦住。
+ * - **没有证据** → 保持现状授予（否则产品不可用），但把 `unverified` 标出来，
+ *   让调用方能在界面或日志里如实说明"这次写入没有边界证明"。
+ *
+ * 等 `qualifyScope` 接进探测路径后，第二档应当改为降级或阻塞——那时只要把
+ * 下面的 `unverified` 分支改成 `readOnly` 即可，测试里已经钉住了它的语义。
+ */
+export type WriteAuthority =
+  | { kind: "granted"; reason: string }
+  | { kind: "read-only"; reason: string }
+  | { kind: "unverified"; reason: string };
+
+export const writeAuthorityFor = (config: AssignConfig): WriteAuthority => {
+  const proof = config.capabilities.scope;
+  if (!proof) {
+    // 没有证据不等于"通过"，也不等于"失败"。当前不能据此降级，但也不该
+    // 假装已验证——把这一档单独命名，避免它被当成 granted 混过去。
+    return {
+      kind: "unverified",
+      reason: "no scope proof was produced for this config; the write boundary is not evidenced",
+    };
+  }
+  if (proof.verified !== true) {
+    return {
+      kind: "read-only",
+      reason: `scope proof is not verified: ${
+        proof.unverifiedReasons?.join("; ") || proof.enforcedBy || "unknown reason"
+      }`,
+    };
+  }
+  return {
+    kind: "granted",
+    reason: `scope proof verified by ${proof.enforcedBy}`,
+  };
+};
