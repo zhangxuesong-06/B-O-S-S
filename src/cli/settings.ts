@@ -37,6 +37,20 @@ export interface ProjectRunState {
   };
   /** 本次尝试实际生效的围栏证据，交付回执据此标注来源。 */
   fenceEvidence?: string[];
+  /**
+   * 每个节点的真实结局，按发生顺序。
+   *
+   * 与窗格状态分开记：`UiPane.status` 只有五档（`done` / `running` /
+   * `waiting` / `awaiting_user` / `awaiting_permission`），表达不了"失败"与
+   * "被挡住"。图运行收尾时把 `failed` 折成 `done`、`blocked` 折成
+   * `awaiting_user`，失败的成员于是在界面上显示成"已完成"——那是肯定的错误
+   * 结论。这里记原始结果，快照据此显示真实状态。
+   */
+  nodeResults?: Array<{
+    nodeId: string;
+    status: string;
+    reason?: string;
+  }>;
   /** 宿主组合后执行的验收命令与退出码（多节点运行）。 */
   verification?: {
     command: string | null;

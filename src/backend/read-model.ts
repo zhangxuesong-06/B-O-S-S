@@ -496,9 +496,10 @@ const nodesOf = (
       nodeId: node.nodeId,
       title: node.title,
       role: node.role,
-      // 节点状态从它自己的窗格推：有窗格在跑就是 running，全都失败才是 failed。
-      // 没有窗格说明这个节点还没开始。
-      status: nodeStatusOf(nodePanes),
+      // 优先用运行记下的真实结局：窗格状态把 failed 折成 done、blocked
+      // 折成 awaiting_user（`UiPane.status` 只有五档），只看窗格会让失败的
+      // 成员显示成"已完成"。没有记录时（运行还没收尾）才退回窗格推断。
+      status: nodeResultStatusOf(run, node.nodeId) ?? nodeStatusOf(nodePanes),
       dependsOn: graph.edges
         .filter((edge) => edge.to === node.nodeId && edge.kind === "depends_on")
         .map((edge) => edge.from),
@@ -511,9 +512,38 @@ const nodesOf = (
   });
 };
 
-const nodeStatusOf = (
-  panes: PaneSnapshot[],
-): NodeSnapshot["status"] => {
+/**
+ * 运行记录里这个节点的结局。
+ *
+ * 把运行层的结果词翻成契约的节点状态。`blocked` 与 `failed` 必须分开：前者
+ * 是被权限或边界挡住，后者是尝试失败——界面要显示不同的下一步。
+ *
+ * 不认识的词返回 undefined（退回窗格推断），而不是硬塞进某个已知状态——
+ * 猜错的代价是把"不知道"显示成确定的结论。
+ */
+const nodeResultStatusOf = (
+  run: ProjectRunState,
+  nodeId: string,
+): NodeSnapshot["status"] | undefined => {
+  const recorded = run.nodeResults?.find((item) => item.nodeId === nodeId);
+  if (!recorded) return undefined;
+  switch (recorded.status) {
+    case "completed":
+      return "done";
+    case "failed":
+      return "failed";
+    case "blocked":
+      return "blocked";
+    case "paused":
+      return "paused";
+    case "running":
+      return "running";
+    default:
+      return undefined;
+  }
+};
+
+const nodeStatusOf = (panes: PaneSnapshot[]): NodeSnapshot["status"] => {
   if (panes.length === 0) return "pending";
   if (panes.some((pane) => pane.status === "running" || pane.status === "awaiting_user" || pane.status === "awaiting_permission")) {
     return "running";
