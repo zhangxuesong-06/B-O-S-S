@@ -63,6 +63,25 @@ export function clientViewSource(client: FrontendClient, runId: string): ViewSou
   };
 }
 
+/**
+ * 为 `--tui` 选视图来源。
+ *
+ * **有事件源就用事件源**，即使这次运行还没有 `view.json`：运行刚启动时
+ * 节点还没写视图文件，那时恰恰最需要看进展。原先先要求 `viewPath` 再判断
+ * 能否订阅，等于在最需要观察的时刻把用户挡在外面。
+ *
+ * 只有没有事件源时才退回文件来源；两者都没有才报错。
+ */
+export function chooseViewSource(
+  client: FrontendClient,
+  runId: string,
+  options: { streams: boolean; viewPath: string | null | undefined },
+): ViewSource {
+  if (options.streams) return clientViewSource(client, runId);
+  if (options.viewPath) return fileViewSource(options.viewPath);
+  throw new Error(`run ${runId} has no view to render`);
+}
+
 export async function watchTui(source: string | ViewSource): Promise<void> {
   if (!process.stdout.isTTY || !process.stdin.isTTY) {
     throw new Error("--tui 需要交互式终端");

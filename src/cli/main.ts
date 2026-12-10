@@ -9,7 +9,7 @@ import type { CommandReceipt } from "../frontend/contracts.js";
 import { agentLabel } from "./agents.js";
 import { runHome } from "./home.js";
 import { auditReleasePackage } from "./release.js";
-import { watchTui, clientViewSource, fileViewSource } from "./watch-tui.js";
+import { watchTui, chooseViewSource } from "./watch-tui.js";
 import { runSetup } from "./setup.js";
 import type { ProjectState } from "./settings.js";
 
@@ -434,11 +434,12 @@ async function main(): Promise<void> {
       if (!runId) throw new Error("run watch requires a run-id");
       const watched = await client.reload({ runId });
       if (raw.includes("--tui")) {
-        // 事件只在进程内；`run watch` 是另一个进程，所以这里退回 view.json。
-        const viewPath = watched.run?.viewPath;
-        if (!viewPath) throw new Error(`run ${runId} has no view to render`);
+        // 有事件源就用事件源，即使这次运行还没写 view.json；两者都没有才报错。
         await watchTui(
-          transport.streams?.(runId) ? clientViewSource(client, runId) : fileViewSource(viewPath),
+          chooseViewSource(client, runId, {
+            streams: transport.streams?.(runId) === true,
+            viewPath: watched.run?.viewPath,
+          }),
         );
         return;
       }

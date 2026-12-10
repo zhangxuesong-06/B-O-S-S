@@ -2612,6 +2612,49 @@ test("view_sources_follow_a_run", async () => {
   );
 });
 
+test("the_tui_prefers_events_even_before_a_view_file_exists", async () => {
+  // 运行刚启动时节点还没写 view.json——那恰恰是最需要看进展的时刻。原先
+  // 先要求 viewPath 再判断能否订阅，有事件源也会被挡在外面。
+  const { chooseViewSource } = await import("../dist/cli/watch-tui.js");
+  const transport = fakeTransport(snapshotFixture({ lastSeq: 0 }), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+
+  const source = (streams, viewPath) =>
+    chooseViewSource(client, "run_1", { streams, viewPath });
+
+  // 事件源优先：没有 viewPath 也照样能用。
+  const eventsNoFile = source(true, null);
+  const eventsWithFile = source(true, "D:\\runs\\run_1\\view.json");
+  // 没有事件源才退回文件。
+  const fileOnly = source(false, "D:\\runs\\run_1\\view.json");
+  // 两者都没有才报错。
+  let refused = null;
+  try {
+    source(false, null);
+  } catch (error) {
+    refused = error instanceof Error ? error.message : String(error);
+  }
+  await client.close();
+
+  assert.deepEqual(
+    {
+      // 事件来源不读盘：read() 直接给客户端视图。
+      eventsNoFile: (await eventsNoFile.read()) === client.view,
+      eventsWithFile: (await eventsWithFile.read()) === client.view,
+      fileOnly: await fileOnly.read(),
+      refused,
+    },
+    {
+      eventsNoFile: true,
+      eventsWithFile: true,
+      // 文件不存在时文件来源返回 null，不抛错。
+      fileOnly: null,
+      refused: "run run_1 has no view to render",
+    },
+  );
+});
+
 test("decision_prompter_answers_each_request_once", async () => {
   const { createDecisionPrompter } = await import("../dist/frontend/cli-shell.js");
   const permit = requestRef();
