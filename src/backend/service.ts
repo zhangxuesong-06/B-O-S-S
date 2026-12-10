@@ -382,10 +382,15 @@ export class BackendService {
         };
       }
       case "agent.refresh": {
-        const { discoverAgents } = await import("../cli/agents.js");
+        const { discoverAgents, summarize } = await import("../cli/agents.js");
         const candidates = await discoverAgents();
+        // 客户端（`main.ts` 的 `agent list`）读 `result.agents` 数组并逐项显示
+        // 产品、版本、入口与不可用原因；只给一个计数等于让它显示"找到 0 个"。
         return {
-          result: { candidates: candidates.length },
+          result: {
+            agents: candidates.map((candidate) => summarize(candidate)),
+            candidates: candidates.length,
+          },
           detail: `${candidates.length} agent candidates`,
         };
       }
@@ -437,19 +442,18 @@ export class BackendService {
           text("goal"),
         );
         return {
-          result: {
-            graphId: summary.graphId,
-            revision: summary.revision,
-            state: summary.state,
-            issues: summary.issues,
-          },
+          // 客户端读 `result.task.graphId` / `.revision` / `.state`（向导）
+          // 与 `result.task.nodeCount`（T14 的 CLI 输出）；压成扁平字段会让
+          // 它打印 `task undefined revision undefined`。
+          result: { task: summary, daemonCount: 1 },
           detail: `${summary.nodeCount} node(s) drafted`,
         };
       }
       case "task.confirm": {
         const confirmed = await confirmTask(state, text("graphId"));
+        // 客户端读 `result.plan`。
         return {
-          result: { ...confirmed },
+          result: { plan: confirmed, daemonCount: 1 },
           detail: "task graph confirmed",
         };
       }
@@ -628,8 +632,9 @@ export class BackendService {
           text("text"),
           payload.request as Parameters<typeof answerRun>[3],
         );
+        // 客户端读 `result.result`。
         return {
-          result: { runId: decided.runId, file: decided.file },
+          result: { result: { runId: decided.runId, answer: text("text") } },
           detail: "answer recorded",
         };
       }
@@ -703,10 +708,14 @@ export class BackendService {
       case "preferences.import": {
         const { discoverAgents } = await import("../cli/agents.js");
         const imported = await importPreferences(state, text("file"), await discoverAgents());
+        // 与 `importPreferences` 的返回结构逐字段一致：客户端读
+        // `result.bindings`、`result.restored.discarded` 与 `result.applied`，
+        // 把它们压成计数会让界面只剩一句话、看不到每一项的绑定状态。
         return {
           result: {
-            applied: imported.applied.length,
-            discarded: imported.restored.discarded,
+            bindings: imported.bindings,
+            restored: { discarded: imported.restored.discarded },
+            applied: imported.applied,
           },
           detail: `${imported.applied.length} binding(s) applied`,
         };

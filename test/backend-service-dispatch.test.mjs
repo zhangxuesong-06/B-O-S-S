@@ -368,11 +368,11 @@ test("run_start_returns_the_run_id_without_waiting_for_the_run_to_finish", async
       payload: { template: "single-edit", goal: "改一处文档" },
     });
     assert.equal(created.status, "completed");
-    const graphId = created.result.graphId;
+    const graphId = created.result.task.graphId;
 
     const confirmed = await service.submit({
       commandId: "c_confirm", type: "task.confirm", projectId,
-      payload: { graphId, revision: created.result.revision },
+      payload: { graphId, revision: created.result.task.revision },
     });
     assert.equal(confirmed.status, "completed");
 
