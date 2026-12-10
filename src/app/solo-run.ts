@@ -30,6 +30,7 @@ import {
 } from "../ui/transcript.js";
 import { previewSoloChanges } from "../workspace/solo-delivery.js";
 import { fenceAttemptWorkspace } from "./team-run.js";
+import { DEFAULT_SCOPE_QUOTA, type ScopeQuota } from "../messaging/scope-guard.js";
 
 export interface SelectedAgent {
   candidateId: string;
@@ -76,6 +77,14 @@ export interface SoloRunOptions {
   /** 事件流里等不到下一件事时的上限。 */
   timeoutMs?: number;
   portFactory?: (config: LaunchConfig) => RuntimePort;
+  /**
+   * 越界配额。
+   *
+   * 成员反复请求越界操作时，逐条拒绝等于邀请它继续试探。超过上限就结束这次
+   * 尝试（`blocked` + 明确原因），由用户决定停节点还是改范围。默认值与
+   * `ScopeGuard` 一致。
+   */
+  scopeQuota?: ScopeQuota;
   /**
    * 外部中止。
    *
@@ -330,6 +339,11 @@ export async function runSoloAgent(
   };
 
   let denials = 0;
+  // 越界目标去重：只看总数，成员可以对同一目标猛试；只看目标数，它可以换着
+  // 目标试。两个维度都要限，所以两个都记。
+  const deniedTargets = new Set<string>();
+  let quotaExceeded = false;
+  const quota = options.scopeQuota ?? DEFAULT_SCOPE_QUOTA;
   let session: RuntimeSession;
   const startContext = {
     plan: { graphId: "tg_solo", revision: 1, hash: "hash-solo" },
@@ -454,13 +468,20 @@ export async function runSoloAgent(
           });
         if (outside.length > 0) {
           denials += 1;
+          for (const target of outside) deniedTargets.add(target);
+          // 超限判定用严格大于：`maxDenials: 8` 意思是"允许 8 次"，第 9 次
+          // 才是反复试探。
+          const overQuota =
+            denials > quota.maxDenials || deniedTargets.size > quota.maxTargets;
           view = reduceView(view, {
             type: "scope.denied",
             paneId: pane.id,
             nativeId: request.nativeId,
             operation: "edit",
             target: outside.join(", "),
-            reason: "outside the node's write scope",
+            reason: overQuota
+              ? `exceeded the scope-denial quota (${denials} denials / ${deniedTargets.size} targets)`
+              : "outside the node's write scope",
             time: now(),
           });
           await port.send(session, {
@@ -469,6 +490,12 @@ export async function runSoloAgent(
             request,
             decision: "deny",
           });
+          if (overQuota) {
+            // 掐断这次尝试：继续拒绝只会陪它一直试下去。结果在循环外按
+            // blocked 收尾，其他节点不受影响（各自是独立的 runSoloAgent）。
+            quotaExceeded = true;
+            break;
+          }
           continue;
         }
         const pendingItem: SoloPending = { request, text, command };
@@ -539,6 +566,30 @@ export async function runSoloAgent(
   // blocked 并说明原因——界面据此显示"已停止"而不是"失败"。
   // 放在回合失败判定之前：中止时 send 往往也不会正常返回，先判中止才能
   // 给出正确的原因。
+  // 越界配额用尽：这次尝试被掐断。与"用户主动停止"分开说，因为下一步不同
+  // ——这里是"这个成员在反复试探边界"，该由用户决定停节点还是修订范围。
+  if (quotaExceeded) {
+    entries(
+      `已停止这次尝试：越界请求超出配额（${denials} 次拒绝，${deniedTargets.size} 个不同目标）`,
+      "result",
+      "host",
+    );
+    // 窗格只有五档，没有 blocked：用 awaiting_user 表示"等用户决定"。
+    // 真实的 blocked 由运行记录（nodeResults）带进快照。
+    setStatus("awaiting_user");
+    return {
+      status: "blocked",
+      reason: `exceeded the scope-denial quota (${denials} denials / ${deniedTargets.size} targets); stop the node or revise its scopes`,
+      finalText: text,
+      entries: view.panes[0]!.entries.length,
+      pending,
+      denials,
+      workspace: prepared.workspace,
+      scopeViolations: [],
+      fenceEvidence,
+      view,
+    };
+  }
   if (stopped) {
     entries("已按用户要求停止这次尝试", "result", "host");
     setStatus("done");
