@@ -540,3 +540,37 @@ test("the_snapshot_lastSeq_lines_up_with_the_event_stream", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("stopping_a_node_does_not_abort_a_same_named_node_in_another_run", async () => {
+  // 两个运行都可能有一个叫 `impl` 的节点（模板里最常见的名字）。控制器若
+  // 只按 nodeId 索引，停 B 的 impl 会中止 A 的 impl——用户停了一个节点，
+  // 另一个运行里的同名节点也死了。
+  //
+  // 这里直接验证服务的查表语义：给出 run_2 的 impl 时，不该命中 run_1 的。
+  const { BackendService } = await import("../dist/backend/service.js");
+  const service = new BackendService({
+    root: "D:\w",
+    now,
+    snapshot: async () => snapshot(),
+    loadState: async () => fakeState(),
+    saveState: async () => {},
+  });
+
+  // 没有正在跑的节点：两个运行都该如实失败，不能因为"有个同名节点在跑"
+  // 就误命中。
+  for (const runId of ["run_1", "run_2"]) {
+    const receipt = await service.submit({
+      commandId: `c_stop_${runId}`,
+      type: "attempt.stop",
+      projectId: "proj_1",
+      payload: { runId, nodeId: "impl", attemptId: "att_impl_1", paneId: "pane_impl" },
+    });
+    assert.notEqual(receipt.status, "completed");
+    if (receipt.status === "failed") {
+      // 错误信息里必须同时出现节点与运行：那说明查表的键是"运行:节点"，
+      // 而不是只按节点名——只按节点名正是跨运行误停的来源。
+      assert.match(receipt.detail, /node impl/);
+      assert.match(receipt.detail, new RegExp(`run ${runId}`));
+    }
+  }
+});

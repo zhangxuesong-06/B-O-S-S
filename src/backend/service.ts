@@ -181,10 +181,12 @@ export class BackendService {
    */
   #background = new Set<Promise<unknown>>();
   /**
-   * 正在跑的节点 → 它的中止控制器。
+   * "运行:节点" → 它的中止控制器。
    *
-   * `attempt.stop` 靠这张表找到"要停哪一个"。节点串行执行，所以任一时刻
-   * 最多一个条目；节点结束时立刻删除，避免停到一个已经结束的尝试。
+   * **必须带上运行编号。** 只按 `nodeId` 索引时，两个运行若有同名节点
+   * （`impl` 是模板里最常见的名字），停止 B 的 `impl` 会中止 A 的 `impl`
+   * ——用户停了一个节点，另一个运行里的同名节点也死了。节点串行执行，
+   * 所以同一个键上任一时刻最多一个条目；节点结束立刻删除。
    */
   #aborts = new Map<string, AbortController>();
 
@@ -487,6 +489,10 @@ export class BackendService {
         const runIdPromise = new Promise<string>((resolve) => {
           resolveRunId = resolve;
         });
+        // 回调里拿不到运行编号（`runTask` 内部生成），但 `onAbort` 需要它做
+        // 索引的一部分。`onStarted` 一定先于任何节点启动，所以这里赋的值在
+        // 节点跑起来时已经有效。
+        const runIdRef: { value: string | null } = { value: null };
         const background = runTask(state, graphId, {
           ...(typeof payload.baseFrom === "string" ? { baseFrom: payload.baseFrom } : {}),
           onStarted: (run) => {
@@ -498,6 +504,7 @@ export class BackendService {
                 status: run.status,
               }),
             );
+            runIdRef.value = run.runId;
             resolveRunId(run.runId);
           },
           onNode: (nodeId, status) => {
@@ -526,9 +533,11 @@ export class BackendService {
             }
           },
           // 登记/注销中止控制器，`attempt.stop` 据此找到要停的节点。
+          // 键带上运行编号：两个运行可能有同名节点。
           onAbort: (nodeId, controller) => {
-            if (controller) this.#aborts.set(nodeId, controller);
-            else this.#aborts.delete(nodeId);
+            const key = `${runIdRef.value ?? ""}:${nodeId}`;
+            if (controller) this.#aborts.set(key, controller);
+            else this.#aborts.delete(key);
           },
         })
           .then((finished) => {
@@ -590,10 +599,11 @@ export class BackendService {
         // 只停这一个节点的尝试。运行本身继续：其他节点照常跑，用户可以在
         // 管理区继续处理别的请求。
         const nodeId = text("nodeId");
-        const controller = this.#aborts.get(nodeId);
+        const runId = text("runId");
+        const controller = this.#aborts.get(`${runId}:${nodeId}`);
         if (!controller) {
           throw new Error(
-            `no running attempt for node ${nodeId}; it may have finished already`,
+            `no running attempt for node ${nodeId} in run ${runId}; it may have finished already`,
           );
         }
         controller.abort();
