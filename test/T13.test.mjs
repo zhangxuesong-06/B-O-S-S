@@ -1821,6 +1821,97 @@ test("goal_wizard_runs_everything_through_commands", async () => {
   );
 });
 
+test("the_wizard_reads_the_real_service_receipt_shape", async () => {
+  // 正式服务的 task.create 回执是扁平的 { graphId, revision, state, issues }
+  // （src/backend/service.ts）；过渡桥接给的是嵌套的 { task: {...} }。向导按
+  // 桥接的形状写，接真后端时会在发 task.confirm 之前退出——同一个 graphId 与
+  // revision 必须从创建一直传到确认。
+  const { runGoalWizard } = await import("../dist/cli/setup.js");
+  const permit = requestRef();
+  const delivered = snapshotFixture({
+    run: runHeader({ runId: "run_new", status: "completed", unresolvedRequests: 0 }),
+    panes: [],
+    nodes: [],
+    requests: [],
+    delivery: {
+      status: "pending",
+      pending: 1,
+      deletions: 0,
+      detail: "等待用户批准后写回",
+      items: [{ path: "a.ts", status: "ready", mode: "replace" }],
+    },
+  });
+  const transport = fakeTransport(snapshotFixture(), []);
+  transport.snapshots = [snapshotFixture(), delivered];
+  const inner = transport.execute.bind(transport);
+  transport.execute = async (envelope) => {
+    if (envelope.type === "run.start") {
+      transport.push(
+        backendEvent(6, "run.started", {
+          run: { runId: "run_new", graphId: "tg_new", revision: 3, status: "running", pendingRequests: [] },
+        }, { origin: "scheduler", source: "backend" }),
+      );
+      transport.push(
+        backendEvent(7, "request.created", {
+          paneId: "",
+          requestRef: permit,
+          text: "写入 a.ts",
+          command: "edit a.ts",
+          scope: null,
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // 后台运行：回执只说"已启动"，结束状态随 run.finished 到达。
+      transport.push(
+        backendEvent(8, "run.finished", { runId: "run_new", status: "completed", reason: null }, { origin: "scheduler", source: "backend" }),
+      );
+    }
+    return inner(envelope);
+  };
+  transport.setReceipt((envelope) => {
+    switch (envelope.type) {
+      case "task.create":
+        // 正式服务的形状：没有 task 这一层。
+        return { status: "completed", result: { graphId: "tg_new", revision: 3, state: "draft", issues: [] } };
+      case "task.confirm":
+        return { status: "completed", result: { graphId: "tg_new", revision: 3, hash: "h" } };
+      case "run.start":
+        return { status: "completed", result: { runId: "run_new", graphId: "tg_new", status: "running", background: true } };
+      case "request.approve":
+        return { status: "completed" };
+      case "delivery.approve":
+        return { status: "completed", result: { delivery: { status: "applied" } } };
+      default:
+        return { status: "rejected", detail: `unexpected ${envelope.type}` };
+    }
+  });
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  const log = console.log;
+  console.log = () => {};
+  try {
+    await runGoalWizard(client, "修正一个错字", async (_q, fallback) => (fallback === "n" ? "y" : ""), false, "single-edit");
+  } finally {
+    console.log = log;
+  }
+  const confirm = transport.calls.execute.find((envelope) => envelope.type === "task.confirm");
+  await client.close();
+
+  assert.deepEqual(
+    {
+      // 断言存在性而非顺序：提示器在 run.start 期间处理请求，命令先后取决于
+      // 事件到达时机，与"回执形状是否读对"无关。
+      types: [...new Set(transport.calls.execute.map((envelope) => envelope.type))].sort(),
+      // 创建回执给出的标识与修订号必须原样传给确认。
+      confirm: confirm ? { graphId: confirm.payload.graphId, revision: confirm.payload.revision } : null,
+    },
+    {
+      types: ["delivery.approve", "request.approve", "run.start", "task.confirm", "task.create"],
+      confirm: { graphId: "tg_new", revision: 3 },
+    },
+  );
+});
 
 const withTempDir = async (prefix) => {
   const { mkdtemp } = await import("node:fs/promises");
@@ -1828,7 +1919,6 @@ const withTempDir = async (prefix) => {
   const path = await import("node:path");
   return mkdtemp(path.join(os.tmpdir(), prefix));
 };
-
 const legacyProjectState = (project, dataDir, runRoot) => {
   const createdAt = "2026-12-08T09:00:00.000Z";
   const permit = requestRef({

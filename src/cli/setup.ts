@@ -154,12 +154,17 @@ export async function runGoalWizard(
   console.log("");
   console.log("创建任务…");
   const created = await client.send({ type: "task.create", template, goal });
-  const task = created.result?.task as { graphId?: string; revision?: number } | undefined;
-  const graphId = task?.graphId;
-  if (!graphId || typeof task?.revision !== "number") {
+  // 正式服务给扁平的 { graphId, revision, state, issues }；过渡桥接给嵌套的
+  // { task: {...} }。两种都认，桥接删除后只留前者。
+  const result = created.result ?? {};
+  const flat = result as { graphId?: unknown; revision?: unknown };
+  const nested = result.task as { graphId?: unknown; revision?: unknown } | undefined;
+  const graphId = typeof flat.graphId === "string" ? flat.graphId : nested?.graphId;
+  const revision = typeof flat.revision === "number" ? flat.revision : nested?.revision;
+  if (typeof graphId !== "string" || !graphId || typeof revision !== "number") {
     throw new Error(created.detail ?? "task.create did not return a task");
   }
-  const confirmed = await client.send({ type: "task.confirm", graphId, revision: task.revision });
+  const confirmed = await client.send({ type: "task.confirm", graphId, revision });
   if (confirmed.status !== "completed") {
     throw new Error(confirmed.detail ?? "task.confirm was refused");
   }
