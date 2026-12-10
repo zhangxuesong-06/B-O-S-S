@@ -604,3 +604,73 @@ test("a_run_does_not_claim_a_workspace_it_has_no_evidence_for", () => {
     (error) => error.code === "ERR_REQUIRED_FIELD" && error.path === "run.workspace",
   );
 });
+
+test("a_failed_member_is_not_reported_as_done_in_the_snapshot", () => {
+  // 窗格状态只有五档（UiPane.status），图运行收尾时把 failed 折成 done、
+  // blocked 折成 awaiting_user。失败的成员因此在界面上显示"已完成"——
+  // 那是肯定的错误结论。运行记下每个节点的真实结局，快照据此显示。
+  const twoMembers = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        status: "failed",
+        reason: "impl failed",
+        // 一个失败、一个被挡住、一个完成：三种结局必须分开显示。
+        nodeResults: [
+          { nodeId: "impl", status: "failed", reason: "tests failed: exit 1" },
+          { nodeId: "cases", status: "blocked", reason: "write scope denied" },
+        ],
+      },
+    },
+  });
+  const snapshot = assertBackendSnapshot(
+    build({ state: twoMembers, view: view([pane({ status: "done" })]) }),
+  );
+  const byId = Object.fromEntries(snapshot.nodes.map((node) => [node.nodeId, node.status]));
+  // 窗格说 done，但运行记录说 failed——以记录为准。
+  assert.equal(byId.impl, "failed");
+  assert.equal(byId.cases, "blocked");
+});
+
+test("a_completed_member_is_reported_as_done", () => {
+  // 反向：正常完成仍然是 done，别把一切都当成失败。
+  const done = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        status: "completed",
+        nodeResults: [
+          { nodeId: "impl", status: "completed" },
+          { nodeId: "cases", status: "completed" },
+        ],
+      },
+    },
+  });
+  const snapshot = assertBackendSnapshot(build({ state: done, view: null }));
+  assert.deepEqual(
+    snapshot.nodes.map((node) => node.status),
+    ["done", "done"],
+  );
+});
+
+test("without_recorded_outcomes_the_pane_is_still_the_fallback", () => {
+  // 运行还没收尾时没有记录，此时按窗格推断——不能因为新字段存在就把
+  // 还在跑的节点报成 pending。
+  const snapshot = assertBackendSnapshot(build());
+  assert.equal(snapshot.nodes.find((node) => node.nodeId === "impl").status, "running");
+});
+
+test("an_unknown_recorded_outcome_falls_back_instead_of_guessing", () => {
+  // 运行层将来加了新词（比如 cancelled），快照不该把它硬塞进某个已知状态。
+  const odd = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        nodeResults: [{ nodeId: "impl", status: "cancelled-by-lead" }],
+      },
+    },
+  });
+  const snapshot = assertBackendSnapshot(build({ state: odd }));
+  // 退回窗格推断（该窗格是 running）。
+  assert.equal(snapshot.nodes.find((node) => node.nodeId === "impl").status, "running");
+});

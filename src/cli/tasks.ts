@@ -641,6 +641,16 @@ async function runGraphTask(
   run.pendingRequests = [];
   run.fenceEvidence = result.fenceEvidence;
   run.verification = result.verification;
+  // 记下每个节点的真实结局。窗格状态会把 failed 折成 done、blocked 折成
+  // awaiting_user（`UiPane.status` 只有五档，表达不了这两档），所以快照不能
+  // 只看窗格——否则失败的成员在界面上显示成"已完成"。
+  if (result.nodes.length > 0) {
+    run.nodeResults = result.nodes.map((node) => ({
+      nodeId: node.nodeId,
+      status: node.status,
+      ...(node.reason ? { reason: node.reason } : {}),
+    }));
+  }
   await saveSoloView(runRoot, result.view);
   run.viewPath = path.join(runRoot, "view.json");
 
