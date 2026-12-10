@@ -3146,6 +3146,46 @@ test("decide_refuses_when_several_requests_of_the_same_kind_are_pending", () => 
   );
 });
 
+test("an_explicit_request_key_picks_one_of_several", () => {
+  // 多条同类待办时用户必须能指定哪一条：只列候选而不给选择，等于让用户
+  // 猜。给了 key 就精确匹配，不再看数量；key 不在待决列表里要给出原因，
+  // 不能静默落回"取第一条"。
+  const first = requestRef({ nativeId: "11", attemptId: "att_A", sessionId: "sess_A" });
+  const second = requestRef({ nativeId: "12", attemptId: "att_B", sessionId: "sess_B" });
+  const decided = requestRef({ nativeId: "14", attemptId: "att_D", sessionId: "sess_D" });
+  const snapshot = snapshotFixture({
+    run: runHeader({ status: "awaiting_user", unresolvedRequests: 2 }),
+    requests: [
+      { request: first, paneId: null, kind: "permit", text: "写入 a.ts", command: "edit a.ts", scope: null, status: "pending" },
+      { request: second, paneId: null, kind: "permit", text: "写入 b.ts", command: "edit b.ts", scope: null, status: "pending" },
+      // 已决定的请求：即使 key 匹配也不再是待办。
+      { request: decided, paneId: null, kind: "permit", text: "已处理", command: null, scope: null, status: "decided" },
+    ],
+  });
+
+  const chosen = pickPendingRequest(snapshot, "run_1", "permit", requestKey(second));
+  const unknown = pickPendingRequest(snapshot, "run_1", "permit", "no-such-key");
+  const stale = pickPendingRequest(snapshot, "run_1", "permit", requestKey(decided));
+  // 不给 key 时仍是原来的消歧行为。
+  const ambiguous = pickPendingRequest(snapshot, "run_1", "permit");
+
+  assert.deepEqual(
+    {
+      chosen: chosen.ok ? { requestKey: requestKey(chosen.request), text: chosen.text } : null,
+      // 不存在的 key 与已过期的 key 都要拒绝并说明原因，且不列出候选充数。
+      unknown: unknown.ok ? null : { reason: unknown.reason, candidates: unknown.candidates?.length ?? 0 },
+      stale: stale.ok ? null : { reason: stale.reason, candidates: stale.candidates?.length ?? 0 },
+      ambiguousOk: ambiguous.ok,
+    },
+    {
+      chosen: { requestKey: requestKey(second), text: "写入 b.ts" },
+      unknown: { reason: "no pending request matches that key", candidates: 0 },
+      stale: { reason: "no pending request matches that key", candidates: 0 },
+      ambiguousOk: false,
+    },
+  );
+});
+
 test("decide_takes_the_single_request_of_its_kind", () => {
   // 每种各一条（团队运行的常见形态）不算歧义：按 kind 区分维度。
   const permit = requestRef();

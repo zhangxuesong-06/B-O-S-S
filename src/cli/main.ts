@@ -5,6 +5,7 @@ import { renderSettings } from "../ui/settings.js";
 import { createInProcessBackend } from "../frontend/bridge.js";
 import { FrontendClient, CLI_CLIENT_ID } from "../frontend/client.js";
 import { legacyWatch, pickPendingRequest, startRun, type StartedRunLine } from "../frontend/cli-shell.js";
+import type { RequestRef } from "../core/contracts.js";
 import type { CommandReceipt } from "../frontend/contracts.js";
 import { agentLabel } from "./agents.js";
 import { runHome } from "./home.js";
@@ -18,9 +19,21 @@ const json = raw.includes("--json");
 const args = raw.filter((arg) => arg !== "--json");
 const cwd = process.cwd();
 
+/**
+ * 取具名选项的值。
+ *
+ * 缺值时报错而不是误取下一个参数：`run answer run_1 --request-key --text 答`
+ * 若把 `--text` 当成 key，用户会得到一条"key 不匹配"的假拒绝，而真正的问题
+ * 是选项没写全。
+ */
 const option = (name: string): string | undefined => {
   const index = args.indexOf(name);
-  return index >= 0 ? args[index + 1] : undefined;
+  if (index < 0) return undefined;
+  const value = args[index + 1];
+  if (value === undefined || value.startsWith("--")) {
+    throw new Error(`${name} requires a value`);
+  }
+  return value;
 };
 
 const emit = (value: unknown, human: string[] = []): void => {
@@ -58,6 +71,40 @@ const legacyRun = (run: Record<string, unknown>): Record<string, unknown> => ({
   status: run.status,
   ...(typeof run.reason === "string" ? { reason: run.reason } : {}),
 });
+
+/**
+ * 挑出这次决定要作用于的那条待办请求。
+ *
+ * 前端不能凭空造 RequestRef：只对快照里确实待决的请求发决定。同一 `kind`
+ * 有多条时拒绝并列出候选——静默取第一条会让用户以为在批准 A、实际批准 B。
+ * 候选顺序与快照 `requests[]` 一致（与后端歧义回执同序）。
+ *
+ * `--request-key` 指定哪一条：多条时必须给，单条时给了也无害。给的 key
+ * 匹配不上（不存在，或已不再是待决）时报出原因，不落回"取第一条"。
+ */
+const resolveDecision = async (
+  client: FrontendClient,
+  runId: string,
+  kind: "ask" | "permit",
+  noun: string,
+): Promise<{ request: RequestRef; text: string }> => {
+  const snapshot = await client.reload({ runId });
+  const picked = snapshot.run
+    ? pickPendingRequest(snapshot, runId, kind, option("--request-key"))
+    : null;
+  if (!picked) throw new Error(`no pending ${noun} for run ${runId}`);
+  if (picked.ok) return { request: picked.request, text: picked.text };
+  const candidates = picked.candidates;
+  if (candidates.length > 1) {
+    throw new Error(
+      `${candidates.length} pending ${noun}s for run ${runId}; choose one with --request-key: ${candidates
+        .map((entry) => entry.requestKey)
+        .join(", ")}`,
+    );
+  }
+  // 给了 key 却匹配不上时给原因；没给 key 而落空时沿用既有文案。
+  throw new Error(picked.reason ?? `no pending ${noun} for run ${runId}`);
+};
 
 async function main(): Promise<void> {
   const [group, command, ...rest] = args;
@@ -376,22 +423,7 @@ async function main(): Promise<void> {
       if (!runId || (decision !== "approve" && decision !== "deny")) {
         throw new Error("run decide requires <run-id> approve|deny");
       }
-      // 前端不能凭空造 RequestRef：只对快照里确实待决的许可请求发决定。
-      // 同一 kind 有多条时拒绝并列出候选——静默取第一条会让用户以为在批准 A、
-      // 实际批准 B。候选顺序与快照 requests[] 一致（与后端歧义回执同序）。
-      const snapshot = await client.reload({ runId });
-      const picked = snapshot.run ? pickPendingRequest(snapshot, runId, "permit") : null;
-      if (!picked || !picked.ok) {
-        const candidates = picked?.candidates ?? [];
-        if (candidates.length > 1) {
-          throw new Error(
-            `${candidates.length} pending permission requests for run ${runId}; choose one: ${candidates
-              .map((entry) => entry.requestKey)
-              .join(", ")}`,
-          );
-        }
-        throw new Error(`no pending permission request for run ${runId}`);
-      }
+      const picked = await resolveDecision(client, runId, "permit", "permission request");
       const result = resultOf(
         await client.send({
           type: decision === "approve" ? "request.approve" : "request.deny",
@@ -405,23 +437,22 @@ async function main(): Promise<void> {
 
     if (group === "run" && command === "answer") {
       const runId = rest[0];
-      const text = option("--text") ?? rest.slice(1).join(" ");
+      // 位置参数拼成回答文本时要跳过具名选项及其值：否则
+      // `run answer <id> --request-key <key> 保留换行` 会把选项当回答发出去。
+      const positional: string[] = [];
+      for (let index = 1; index < rest.length; index += 1) {
+        const token = rest[index] as string;
+        if (token === "--text" || token === "--request-key") {
+          index += 1;
+          continue;
+        }
+        positional.push(token);
+      }
+      const text = option("--text") ?? positional.join(" ");
       if (!runId || !text) {
         throw new Error("run answer requires <run-id> --text <answer>");
       }
-      const snapshot = await client.reload({ runId });
-      const picked = snapshot.run ? pickPendingRequest(snapshot, runId, "ask") : null;
-      if (!picked || !picked.ok) {
-        const candidates = picked?.candidates ?? [];
-        if (candidates.length > 1) {
-          throw new Error(
-            `${candidates.length} pending questions for run ${runId}; choose one: ${candidates
-              .map((entry) => entry.requestKey)
-              .join(", ")}`,
-          );
-        }
-        throw new Error(`no pending question for run ${runId}`);
-      }
+      const picked = await resolveDecision(client, runId, "ask", "question");
       const result = resultOf(
         await client.send({ type: "request.answer", runId, request: picked.request, text }),
       );

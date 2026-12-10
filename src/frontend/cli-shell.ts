@@ -28,7 +28,7 @@ export interface RequestCandidate {
 
 export type PickedRequest =
   | { ok: true; request: RequestRef; text: string; command: string | null }
-  | { ok: false; candidates: RequestCandidate[] };
+  | { ok: false; candidates: RequestCandidate[]; reason?: string };
 
 /**
  * 从快照里挑出这次决定要作用于的那条待办请求。
@@ -36,21 +36,34 @@ export type PickedRequest =
  * 消歧规则（与后端一致）：
  * - 只看该运行、该 `kind`、仍待决的请求；`kind` 是区分维度，所以
  *   "1 条 permit + 1 条 ask" 不算歧义；
+ * - 给了 `requestKey`：精确匹配那一条，不再看数量；
  * - 恰好一条：取它；
  * - 多条：**拒绝**并列出候选——静默取第一条会让用户以为在批准 A、实际批准 B。
  *
  * 候选顺序按快照 `requests[]`，与后端歧义回执的 `candidates` 一致；不经
  * `listApprovals`（那是窗格在前、未归属在后，顺序不同）。
+ *
+ * 给了 key 却匹配不上（不存在，或已经不再是待决）时返回带 `reason` 的失败，
+ * 且不列候选：候选列表是给"还没选"的用户的，已经选了却落空时列候选只会
+ * 让用户以为自己选对了其中一条。
  */
 export function pickPendingRequest(
   snapshot: BackendSnapshot,
   runId: string,
   kind: "ask" | "permit",
+  key?: string,
 ): PickedRequest {
   const pending = snapshot.requests.filter(
     (entry) =>
       entry.status === "pending" && entry.kind === kind && entry.request.runId === runId,
   );
+  if (key !== undefined) {
+    const chosen = pending.find((entry) => requestKey(entry.request) === key);
+    if (chosen) {
+      return { ok: true, request: chosen.request, text: chosen.text, command: chosen.command };
+    }
+    return { ok: false, candidates: [], reason: "no pending request matches that key" };
+  }
   const first = pending[0];
   if (pending.length === 1 && first) {
     return {
