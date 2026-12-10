@@ -95,7 +95,7 @@ test(`the_four_user_actions_work_end_to_end [${validatorName}]`, async () => {
   // ---- 动作 1：打开含两个成员的任务图 ----
   const created = await svc.submit({ commandId:"a1c", type:"task.create", projectId: pid, payload:{ template:"change-and-verify", goal:"改文档并验证" } });
   assert.equal(created.status, "completed", created.detail ?? "");
-  const gid = created.result?.graphId;
+  const gid = created.result?.task?.graphId;
 
   const snapDraft = await svc.snapshot();
   const draftProblems = validateSnapshot(snapDraft);
@@ -103,7 +103,7 @@ test(`the_four_user_actions_work_end_to_end [${validatorName}]`, async () => {
   assert.ok(Array.isArray(snapDraft.graph?.nodes) && snapDraft.graph.nodes.length > 0, "snapshot must carry graph nodes");
   assert.ok(Array.isArray(snapDraft.graph?.issues), "snapshot must carry graph.issues");
 
-  const confirmed = await svc.submit({ commandId:"a1k", type:"task.confirm", projectId: pid, payload:{ graphId: gid, revision: created.result.revision } });
+  const confirmed = await svc.submit({ commandId:"a1k", type:"task.confirm", projectId: pid, payload:{ graphId: gid, revision: created.result.task.revision } });
   assert.equal(confirmed.status, "completed", confirmed.detail ?? "");
 
   const started = await svc.submit({ commandId:"a1r", type:"run.start", projectId: pid, payload:{ graphId: gid, baseFrom: null } });
