@@ -40,6 +40,26 @@ export interface ScopeBlocker {
 }
 
 /**
+ * 一次尝试的越界配额。
+ *
+ * 成员反复请求越界操作时，逐条返回"换个别的位置试试"没有意义——那是在邀请
+ * 它继续试探。超出配额后结论要变：不再给替代方案，而是明确说这个节点在
+ * 反复越界、应当停下由用户或 Lead 处理。
+ *
+ * 两个维度都要限：只看总数，成员可以换着目标反复试；只看不同目标数，它
+ * 可以对同一个目标猛试。
+ */
+export interface ScopeQuota {
+  /** 一次尝试里允许被拒绝的总次数。 */
+  maxDenials: number;
+  /** 一次尝试里允许触及的不同越界目标数。 */
+  maxTargets: number;
+}
+
+/** 默认配额。正常的一次修正通常 1-2 条拒绝就够，这里留足余量。 */
+export const DEFAULT_SCOPE_QUOTA: ScopeQuota = { maxDenials: 8, maxTargets: 4 };
+
+/**
  * 可归属的拒绝事件：说明是谁、在哪次尝试、哪个原生调用被拒。
  * 界面据此显示“某成员被宿主拒绝”，而不是笼统的“命令失败”。
  */
@@ -54,6 +74,13 @@ export interface ScopeDenialEvent {
   alternatives: string[];
   /** 同一原始调用被重复上报时仍为 true，便于界面标注重试。 */
   repeated: boolean;
+  /**
+   * 这次拒绝是否已超出配额。
+   *
+   * 超限后的理由是"这个节点在反复越界"，不是"这个路径不在范围内"——前者
+   * 要求用户做决定（停止或修订），后者只是让成员换个位置。
+   */
+  quotaExceeded: boolean;
 }
 
 const normalize = (value: string): string =>
@@ -117,9 +144,38 @@ export class ScopeGuard {
   readonly #deniedCalls = new Map<string, string>();
   readonly #approvalCalls = new Map<string, RequestRef>();
   readonly #events: ScopeDenialEvent[] = [];
+  readonly #quota: ScopeQuota;
+  /** 这个尝试累计被拒绝的次数（含重复上报）。 */
+  #denialCount = 0;
 
-  constructor(assignment: Assignment) {
+  constructor(assignment: Assignment, quota: ScopeQuota = DEFAULT_SCOPE_QUOTA) {
     this.assignment = assignment;
+    this.#quota = quota;
+  }
+
+  /**
+   * 配额用尽了吗。
+   *
+   * 用尽不等于"拒绝这次调用"——拒绝一直都在做。它表示**结论该变了**：
+   * 不再建议成员换个位置，而是应当停下这个节点。调用方（编排层）据此暂停
+   * 该节点，其他节点不受影响。
+   */
+  quotaExceeded(): boolean {
+    // 严格大于：`maxDenials: 8` 的意思是"允许 8 次"，第 8 次仍是正常修正，
+    // 第 9 次才算反复试探。用 >= 会提前一次判定，把正常修正误判成越界。
+    return (
+      this.#denialCount > this.#quota.maxDenials ||
+      this.#denials.size > this.#quota.maxTargets
+    );
+  }
+
+  /** 当前计数，供界面与日志说明"为什么停了它"。 */
+  quotaUsage(): { denials: number; targets: number; limit: ScopeQuota } {
+    return {
+      denials: this.#denialCount,
+      targets: this.#denials.size,
+      limit: this.#quota,
+    };
   }
 
   evaluate(call: ScopeCall): ScopeVerdict {
@@ -212,9 +268,24 @@ export class ScopeGuard {
       aggregate.calls.add(callKey);
       this.#denials.set(targetKey, aggregate);
     }
+    // 每次拒绝都计数（重复上报也算）：成员在同一次调用上反复重试，同样是
+    // 在耗配额——"只算不同调用"会让它绕开限制。
+    this.#denialCount += 1;
+
+    const exceeded = this.quotaExceeded();
     const aggregate = this.#denials.get(targetKey);
-    const alternatives =
-      aggregate?.alternatives ?? alternativesFor(call.operation);
+    // 超限后换一套话术：不再建议"换个位置试试"（那是邀请它继续试探），
+    // 而是说明这个节点在反复越界、该由用户决定停它还是修订范围。
+    const finalReason = exceeded
+      ? `attempt ${this.assignment.attemptId} exceeded its scope-denial quota (${this.#denialCount} denials / ${this.#denials.size} targets); the node should be stopped or its scopes revised`
+      : (aggregate?.reason ?? reason);
+    const alternatives = exceeded
+      ? [
+          "停止这个节点；其他节点继续",
+          "请求 Lead 提交一次最小范围修订",
+        ]
+      : (aggregate?.alternatives ?? alternativesFor(call.operation));
+
     this.#events.push({
       attemptId: this.assignment.attemptId,
       nodeId: this.assignment.nodeId,
@@ -222,14 +293,15 @@ export class ScopeGuard {
       nativeId: call.ref.nativeId,
       operation: call.operation,
       target: normalizedTarget,
-      reason: aggregate?.reason ?? reason,
+      reason: finalReason,
       alternatives,
       repeated,
+      quotaExceeded: exceeded,
     });
     return {
       action: "deny",
       normalizedTarget,
-      reason: aggregate?.reason ?? reason,
+      reason: finalReason,
       alternatives,
       callKey,
     };
