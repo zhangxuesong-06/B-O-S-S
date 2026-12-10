@@ -354,3 +354,57 @@ test("a_config_without_evidence_is_not_registered", async () => {
   assert.equal(registry.get("cfg_test"), undefined);
   assert.deepEqual(registry.list(), []);
 });
+
+test("the_scheduler_and_the_registry_agree_on_what_counts_as_proven", async () => {
+  // 两处判断分叉的后果很具体：注册表说不该选，调度器却选了——于是运行用了
+  // 一个没有真实证据的入口。这里把两边对同一批证据的判断对齐。
+  const { isProven } = await import("../dist/adapters/runtime-registry.js");
+  const { configCanTake } = await import("../dist/scheduler/assign.js");
+
+  const node = {
+    id: "n1",
+    title: "N",
+    role: "worker",
+    instruction: "i",
+    inputs: [],
+    outputs: [],
+    requiredCapabilities: ["conversation.send"],
+    workspacePolicy: "w",
+    permissionProfile: "standard",
+    acceptance: [],
+    readScopes: ["."],
+    writeScopes: ["."],
+    approvalOperations: [],
+    tempDir: "tmp/n1",
+  };
+
+  const configWith = (ev) => ({
+    configId: "cfg_1",
+    product: "P",
+    roles: ["*"],
+    capacity: 1,
+    active: 0,
+    capabilities: { configId: "cfg_1", capabilities: { "conversation.send": ev } },
+  });
+
+  // 逐种证据比对：调度器的判断必须等于 isProven。
+  const cases = [
+    ["verified + live + version", evidence()],
+    ["fixture source", evidence({ source: "fixture" })],
+    ["metadata source", evidence({ source: "metadata" })],
+    ["no version", evidence({ version: null })],
+    ["unknown state", evidence({ state: "unknown" })],
+    ["failed state", evidence({ state: "failed" })],
+  ];
+  for (const [label, ev] of cases) {
+    assert.equal(
+      configCanTake(node, configWith(ev)),
+      isProven(ev),
+      `scheduler and registry disagree on: ${label}`,
+    );
+  }
+
+  // 反向确认：夹具证据现在不能通过调度器（收紧前它是能过的）。
+  assert.equal(configCanTake(node, configWith(evidence({ source: "fixture" }))), false);
+  assert.equal(configCanTake(node, configWith(evidence())), true);
+});

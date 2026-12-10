@@ -82,8 +82,12 @@ export interface RuntimeEntry {
  *
  * 三个条件缺一不可：状态是 verified、来源不是夹具/元数据、带版本。没有版本
  * 的证据无法绑定到具体配置，下次升级就可能失效——那种证据不能用来选模式。
+ *
+ * **调度器必须用同一个函数**。它原来自己查 `state === "verified"`，不看来源
+ * 与版本——于是同一份夹具证据在调度器那边能通过、在注册表这边不能。两处
+ * 判断分叉正是"注册表说不该选、调度器却选了"的来源。
  */
-const isProven = (evidence: CapabilityEvidence | undefined): boolean => {
+export const isProven = (evidence: CapabilityEvidence | undefined): boolean => {
   if (!evidence) return false;
   if (evidence.state !== "verified") return false;
   // 夹具与纯元数据不授予真实能力（与 contracts.ts 的规则一致）。
