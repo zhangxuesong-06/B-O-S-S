@@ -6,6 +6,7 @@
 
 import type { Assignment, CapabilitySet } from "../core/contracts.js";
 import type { GraphNode } from "../planning/graph.js";
+import { isProven } from "../adapters/runtime-registry.js";
 
 export interface AssignConfig {
   configId: string;
@@ -17,9 +18,19 @@ export interface AssignConfig {
   capabilities: CapabilitySet;
 }
 
+/**
+ * 这条能力是否已被证实。
+ *
+ * 用注册表的 `isProven` 而不是本地再写一份：它要求状态 verified、来源不是
+ * 夹具/元数据、且带版本。只查 `state` 会把夹具证据当成真实能力——夹具证明
+ * 的是"替身能跑通"，不是"这个入口能跑通"。
+ */
 const verified = (config: AssignConfig, capability: string): boolean =>
-  config.capabilities.capabilities[capability as keyof typeof config.capabilities.capabilities]
-    ?.state === "verified";
+  isProven(
+    config.capabilities.capabilities[
+      capability as keyof typeof config.capabilities.capabilities
+    ],
+  );
 
 export const configCanTake = (
   node: GraphNode,
