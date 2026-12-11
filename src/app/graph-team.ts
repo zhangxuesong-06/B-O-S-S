@@ -11,7 +11,7 @@ import { cp, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { TaskGraph } from "../planning/graph.js";
-import type { UiPane, ViewState } from "../ui/transcript.js";
+import type { PaneStatus, UiPane, ViewState } from "../ui/transcript.js";
 import type { SelectedAgent } from "./solo-run.js";
 import {
   runSoloAgent,
@@ -228,8 +228,22 @@ export async function runGraphTeam(
     });
     if (pane) {
       pane.entries = [...result.view.panes[0]?.entries ?? []];
-      pane.status =
-        result.status === "completed" ? "done" : result.status === "blocked" ? "awaiting_user" : "done";
+      // 一对一映射，不用兜底：原来的三元把 failed 落进 "done"（成员失败显示成
+      // "已完成"），把 blocked 落进 "awaiting_user"（用户会去找一个不存在的待办）。
+      //
+      // `view.json` 是磁盘上的事实，会被别的进程读到（`run watch` 的文件来源、
+      // 旧桥接、打包后的 CLI），所以这里必须写真实状态，而不是"反正没人看"。
+      //
+      // TODO(merge): 七档 `PaneStatus` 目前只在共同基线之外——前端分支的
+      // `src/ui/transcript.ts` 已从 `src/frontend/contracts.ts` 导入七档，本分支
+      // 的 `src/ui/transcript.ts` 仍是五档旧版。等七档进共同基线后去掉断言。
+      pane.status = (
+        result.status === "completed"
+          ? "done"
+          : result.status === "blocked"
+            ? "blocked"
+            : "failed"
+      ) as PaneStatus;
       pane.pendingApprovals = [];
       await writeView();
     }

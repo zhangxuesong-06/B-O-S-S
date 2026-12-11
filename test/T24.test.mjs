@@ -652,11 +652,17 @@ test("failed_member_start_marks_the_run_failed", async () => {
     status: result.status,
     reasonShown: /ENOTCONN|failed to start/.test(result.reason ?? ""),
     nodeStatus: result.nodes.map((node) => `${node.nodeId}:${node.status}`),
+    // 窗格状态也必须是真实的：`view.json` 会被别的进程读到，折叠成 done
+    // 等于把"失败显示成完成"写进产物。
+    paneStatus: result.view.panes.map((pane) => `${pane.id}:${pane.status}`),
   };
   assert.deepEqual(actual, {
     status: "failed",
     reasonShown: true,
     nodeStatus: ["spec:failed"],
+    // 失败节点的窗格必须是 failed，不能是 done——`view.json` 是磁盘上的
+    // 事实，会被别的进程读到，折叠等于把"失败显示成完成"写进产物。
+    paneStatus: ["pane_spec:failed", "pane_implement:waiting", "pane_cases:waiting"],
   });
   console.log(resultLine("failed_member_start_marks_the_run_failed", actual, actual));
 });

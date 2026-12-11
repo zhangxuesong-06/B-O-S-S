@@ -682,11 +682,17 @@ export class BackendService {
             ? { selectedPaths: payload.selectedPaths as string[] }
             : {}),
         });
+        // 逐项明细不能压成计数：客户端要按 `status` 打印 applied / conflict，
+        // T14 也要用 `operations.filter(op => op.status === "applied")` 区分
+        // 真正写进去的文件与冲突项。给一个数字，这些判断全做不了。
         return {
           result: {
             runId: delivered.runId,
+            decision: delivered.decision,
             status: delivered.delivery?.status ?? null,
-            operations: delivered.operations.length,
+            operations: delivered.operations,
+            applied: delivered.operations.filter((item) => item.status === "applied").length,
+            conflicted: delivered.operations.filter((item) => item.status === "conflict").length,
           },
           detail: delivered.delivery?.detail ?? null,
         };
@@ -696,7 +702,11 @@ export class BackendService {
         return {
           result: {
             runId: delivered.runId,
+            decision: delivered.decision,
             status: delivered.delivery?.status ?? null,
+            operations: delivered.operations,
+            applied: 0,
+            conflicted: 0,
           },
           detail: delivered.delivery?.detail ?? null,
         };
