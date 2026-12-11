@@ -285,6 +285,7 @@ export class FrontendClient {
         completedAt: acceptedAt,
         status: "unknown",
         detail: "client is closed",
+        result: null,
       };
     }
     if (this.#stale) {
@@ -296,6 +297,7 @@ export class FrontendClient {
         completedAt: acceptedAt,
         status: "rejected",
         detail: "snapshot is stale; reload required",
+        result: null,
       };
     }
     const { type, commandId: _ignored, ...payload } = command;
@@ -338,6 +340,7 @@ export class FrontendClient {
           completedAt: null,
           status: "unknown",
           detail: "receipt does not match the command",
+          result: null,
         };
       }
       return receipt;
@@ -349,6 +352,7 @@ export class FrontendClient {
         completedAt: null,
         status: "unknown",
         detail: error instanceof Error ? error.message : String(error),
+        result: null,
       };
     }
   }

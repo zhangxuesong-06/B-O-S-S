@@ -482,7 +482,8 @@ export function createInProcessBackend(
     completedAt: status === "accepted" ? null : new Date().toISOString(),
     status,
     detail,
-    ...(result ? { result } : {}),
+    // 没有结果时是 null 而不是缺席："执行了但没有结果"是后端能确定的事实。
+    result: result ?? null,
   });
 
   /** 命令体：成功返回结果，失败抛错（由 `execute` 转成 rejected 回执）。 */

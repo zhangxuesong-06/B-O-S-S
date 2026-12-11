@@ -114,7 +114,15 @@ export interface RunHeader {
   graphId: string;
   revision: number;
   status: string;
-  workspace: string;
+  /**
+   * 这次运行的工作区。
+   *
+   * **没有证据时是 `null`，不是项目根。** 运行通常在 `<dataDir>/runs/<id>/`
+   * 下的副本里跑，那个路径没被记进运行状态；用 `viewPath` 的目录顶替会给出
+   * 运行目录，用项目根顶替会给出用户原目录——两个都是错的，而界面会把它当成
+   * "文件改在这里"显示给用户。界面的处理应是"不知道工作区"。
+   */
+  workspace: string | null;
   lead: { agentId: string; product: string; model: string | null } | null;
   member: { agentId: string; product: string; model: string | null } | null;
   /** 未决请求数；没有运行头部时为 null。 */
@@ -353,7 +361,14 @@ export interface CommandReceipt {
   detail: string | null;
   /** 拒绝或失败时的稳定错误码；前端只显示，不自行解释。 */
   code?: string | null;
-  result?: Record<string, unknown>;
+  /**
+   * 完成后的结果数据。
+   *
+   * 没有结果时是 `null`，不是缺席："命令执行了但没有结果"与"这个字段不
+   * 存在"是两件事，前者是后端能确定的事实。**不要写 `!== undefined` 判断
+   * 有没有结果**——那样会把 `null` 当成"有结果"。
+   */
+  result: Record<string, unknown> | null;
 }
 
 /**
