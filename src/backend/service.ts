@@ -293,7 +293,11 @@ export class BackendService {
 
   async #submitOne(raw: unknown): Promise<CommandReceipt> {
     const context: CommandContext = {
-      snapshot: await this.#deps.snapshot(),
+      // 按命令指向的那次运行取快照。不带查询时总是取"最近一次运行"，于是项目
+      // 里有两次运行之后，针对旧运行的命令必被拒（`ERR_UNKNOWN_RUN: the
+      // selected run is run_bad`）——客户端明明看着那一次运行、也传了它的
+      // runId，却因为校验用错了快照而失败。
+      snapshot: await this.#deps.snapshot(this.#queryFor(raw)),
       leases: [],
     };
     const outcome = executeCommand(raw, context, this.#ledger);
@@ -334,6 +338,21 @@ export class BackendService {
         "ERR_DISPATCH_FAILED",
       );
     }
+  }
+
+  /**
+   * 这条命令指向哪一次运行。
+   *
+   * 从**原始信封**里读，而不是从校验后的命令：校验需要快照，快照要先知道
+   * 选哪次运行，所以必须在 `executeCommand` 之前拿到。读不到就给 undefined
+   * （引导命令、`run.start`、`project.open` 之类本来就没有 runId）。
+   */
+  #queryFor(raw: unknown): SnapshotQuery | undefined {
+    if (typeof raw !== "object" || raw === null) return undefined;
+    const payload = (raw as { payload?: unknown }).payload;
+    if (typeof payload !== "object" || payload === null) return undefined;
+    const runId = (payload as { runId?: unknown }).runId;
+    return typeof runId === "string" && runId.length > 0 ? { runId } : undefined;
   }
 
   /** 把一条已校验的命令翻译成领域模块调用。 */
