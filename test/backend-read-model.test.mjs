@@ -674,3 +674,100 @@ test("an_unknown_recorded_outcome_falls_back_instead_of_guessing", () => {
   // 退回窗格推断（该窗格是 running）。
   assert.equal(snapshot.nodes.find((node) => node.nodeId === "impl").status, "running");
 });
+
+test("a_pending_request_gets_a_session_even_with_no_view_file", () => {
+  // 合成运行（单节点 `task run`）不建 `runs/<runId>/` 目录，所以没有 view、
+  // 没有窗格。但请求是从运行状态给出的——用户看得见一条待办，点批准却被
+  // `ERR_UNKNOWN_SESSION` 拒，因为快照里没有那个会话。
+  //
+  // 请求引用自己带着 sessionId / connectionEpoch / 完整路由，足够补一条会话。
+  const pending = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        status: "awaiting_user",
+        pendingRequests: [
+          {
+            request: {
+              projectId: "proj_1",
+              runId: "run_1",
+              revision: 1,
+              nodeId: "impl",
+              attemptId: "att_impl_1",
+              sessionId: "sess_impl_1",
+              kind: "permit",
+              connectionEpoch: 2,
+              nativeId: "7",
+            },
+            text: "运行 shell 命令",
+            command: "npm test",
+          },
+        ],
+      },
+    },
+  });
+
+  const snapshot = assertBackendSnapshot(build({ state: pending, view: null }));
+  assert.deepEqual(snapshot.panes, []);
+  assert.equal(snapshot.sessions.length, 1);
+  const session = snapshot.sessions[0];
+  assert.equal(session.sessionId, "sess_impl_1");
+  assert.equal(session.route.attemptId, "att_impl_1");
+  // 代次必须用引用自己的：校验器要求它等于会话当前代次。
+  assert.equal(session.connectionEpoch, 2);
+  // 它有一条待决请求，所以状态是等待用户。
+  assert.equal(session.state, "waiting");
+  // 请求本身仍然不归属任何窗格（没有窗格可归属）。
+  assert.equal(snapshot.requests[0].paneId, null);
+});
+
+test("a_decision_command_can_run_when_there_is_no_view_file", async () => {
+  // 第一条的端到端后果：没有会话时，`request.approve` 会被
+  // `ERR_UNKNOWN_SESSION` 拒——看得见却批不了。
+  const { BackendService } = await import("../dist/backend/service.js");
+  const pendingRun = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        status: "awaiting_user",
+        pendingRequests: [
+          {
+            request: {
+              projectId: "proj_1",
+              runId: "run_1",
+              revision: 1,
+              nodeId: "impl",
+              attemptId: "att_impl_1",
+              sessionId: "sess_impl_1",
+              kind: "permit",
+              connectionEpoch: 1,
+              nativeId: "7",
+            },
+            text: "运行 shell 命令",
+            command: "npm test",
+          },
+        ],
+      },
+    },
+  });
+  const snapshotWithRequest = assertBackendSnapshot(
+    build({ state: pendingRun, view: null }),
+  );
+  const service = new BackendService({
+    root: "D:\w",
+    now,
+    snapshot: async () => snapshotWithRequest,
+    loadState: async () => pendingRun,
+    saveState: async () => {},
+  });
+  const receipt = await service.submit({
+    commandId: "c_approve",
+    type: "request.approve",
+    projectId: "proj_1",
+    payload: {
+      runId: "run_1",
+      request: snapshotWithRequest.requests[0].request,
+    },
+  });
+  assert.equal(receipt.status, "completed", `${receipt.code} ${receipt.detail}`);
+});

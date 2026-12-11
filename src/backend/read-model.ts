@@ -113,7 +113,8 @@ export function buildSnapshot(input: SnapshotInput): BackendSnapshot {
     authorisations: selected ? authorisationsOf(graph, selected, panes) : [],
     panes,
     // 终端会话与接管租约属于 Task 7；结构化窗格的会话由 panesOf 一并给出。
-    sessions: selected && input.view ? sessionsOf(state, selected, panes) : [],
+    // 会话不只从窗格来：待决请求引用的会话也必须在（合成运行没有 view.json）。
+    sessions: selected ? sessionsOf(state, selected, panes) : [],
     terminals: [],
     requests: selected ? requestsOf(selected, panes) : [],
     artifacts: [],
@@ -637,10 +638,11 @@ const sessionsOf = (
   state: ProjectState,
   run: ProjectRunState,
   panes: PaneSnapshot[],
-): SessionSnapshot[] =>
-  panes
-    .filter((pane) => pane.source === "structured" || pane.source === "result-only")
-    .map((pane) => ({
+): SessionSnapshot[] => {
+  const byId = new Map<string, SessionSnapshot>();
+  for (const pane of panes) {
+    if (pane.source !== "structured" && pane.source !== "result-only") continue;
+    byId.set(pane.sessionId, {
       sessionId: pane.sessionId,
       route: {
         projectId: state.projectId,
@@ -657,7 +659,52 @@ const sessionsOf = (
       connectionEpoch: 1,
       state: sessionStateOf(pane.status),
       inputEnabled: pane.inputEnabled,
-    }));
+    });
+  }
+  // 待决请求引用的会话也必须存在，哪怕这次运行还没写过 view.json。
+  //
+  // 合成运行（单节点 `task run`）根本不建 `runs/<runId>/` 目录，于是没有
+  // 窗格、`panes` 为空。但请求是从运行状态给出的——用户看得见一条待办，
+  // 点批准却被 `ERR_UNKNOWN_SESSION` 拒，因为快照里没有那个会话。这正是
+  // 之前 paneId 缺陷的同一形态：看得见却批不了。
+  //
+  // 请求引用本身带着 sessionId / connectionEpoch / 完整路由，足够补一条会话。
+  for (const item of run.pendingRequests) {
+    const ref = item.request;
+    if (byId.has(ref.sessionId)) continue;
+    const configId = configIdFor(state, ref.nodeId);
+    byId.set(ref.sessionId, {
+      sessionId: ref.sessionId,
+      route: {
+        projectId: state.projectId,
+        runId: run.runId,
+        revision: ref.revision,
+        nodeId: ref.nodeId,
+        attemptId: ref.attemptId,
+        sessionId: ref.sessionId,
+      },
+      configId,
+      agentId: configId,
+      role: roleOfNode(state, run, ref.nodeId),
+      source: "structured",
+      // 用引用自己的代次：校验器要求它等于会话当前代次，重连后的旧请求不得复活。
+      connectionEpoch: ref.connectionEpoch,
+      // 它有一条待决请求，所以状态是等待用户。
+      state: "waiting",
+      inputEnabled: false,
+    });
+  }
+  return [...byId.values()];
+};
+
+/** 节点在任务图里的角色；查不到时给一个明确的占位而不是空串。 */
+const roleOfNode = (
+  state: ProjectState,
+  run: ProjectRunState,
+  nodeId: string,
+): string =>
+  state.graphs[run.graphId]?.nodes.find((node) => node.id === nodeId)?.role ??
+  "unknown";
 
 const sessionStateOf = (status: PaneStatus): SessionSnapshot["state"] => {
   switch (status) {

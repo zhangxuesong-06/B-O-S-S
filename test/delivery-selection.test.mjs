@@ -121,3 +121,49 @@ test("an_explicit_empty_selection_is_not_reported_as_applied", async () => {
   assert.equal(result.operations.length, 0);
   assert.notEqual(result.delivery.status, "applied");
 });
+
+test("the_service_receipt_carries_the_operation_list_not_just_a_count", async () => {
+  // 客户端要按 `status` 逐条打印 applied / conflict；T14 也用
+  // `operations.filter(op => op.status === "applied")` 区分真正写进去的文件
+  // 与冲突项。压成计数两个都做不了。
+  const { project, state } = await preparedRun("receipt");
+  const { BackendService } = await import("../dist/backend/service.js");
+  const { buildSnapshot } = await import("../dist/backend/read-model.js");
+
+  const snapshot = buildSnapshot({
+    state,
+    runId: "run_ready",
+    view: null,
+    configs: [],
+    now: () => new Date().toISOString(),
+  });
+
+  const service = new BackendService({
+    root: project,
+    loadState: async () => state,
+    saveState: async () => {},
+    snapshot: async () => snapshot,
+  });
+
+  const receipt = await service.submit({
+    commandId: "c_deliver",
+    type: "delivery.approve",
+    projectId: state.projectId,
+    payload: { runId: "run_ready", selectedPaths: ["a.txt"] },
+  });
+
+  assert.equal(receipt.status, "completed", `${receipt.code} ${receipt.detail}`);
+  // 明细是数组，且带 path 与 status。
+  assert.ok(Array.isArray(receipt.result.operations), "operations must be a list");
+  assert.deepEqual(
+    receipt.result.operations.map((op) => ({
+      path: path.relative(project, op.path),
+      status: op.status,
+    })),
+    [{ path: "a.txt", status: "applied" }],
+  );
+  // 计数与明细一致。
+  assert.equal(receipt.result.applied, 1);
+  assert.equal(receipt.result.conflicted, 0);
+  assert.equal(receipt.result.status, "applied");
+});
