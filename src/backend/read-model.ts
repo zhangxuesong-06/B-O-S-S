@@ -88,7 +88,21 @@ export interface SnapshotInput {
 export function buildSnapshot(input: SnapshotInput): BackendSnapshot {
   const now = input.now ?? (() => new Date().toISOString());
   const state = input.state;
-  const selected = selectRun(state, input.runId);
+  let selected = selectRun(state, input.runId);
+
+  // 查询点名了另一张图 → 取消选中运行。
+  //
+  // 快照里 `run.graphId` 必须等于 `graph.graphId`（校验器会核对），所以
+  // "选中运行 + 另一张图"是自相矛盾的组合。原来的做法是让运行赢、忽略
+  // 查询——结果 `task show <另一张图>` 拿回运行那张图，客户端比对 id 后报
+  // "unknown graph"。这条在共享数据目录里必现：项目里还留着上一次运行的
+  // 时候，再去看别的图就失败。
+  //
+  // 正确做法是让快照保持自洽：既然问的是另一张图，这次就不带运行。运行列表
+  // 仍完整给出，客户端可以自己再切回去。
+  if (input.graphId && selected && selected.graphId !== input.graphId) {
+    selected = null;
+  }
 
   const graph = graphOf(state, selected, input.graphId);
   const panes = selected && input.view ? panesOf(state, selected, input.view, input.configs) : [];
