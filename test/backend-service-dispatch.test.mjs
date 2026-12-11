@@ -635,3 +635,101 @@ test("a_graph_query_still_works_when_an_earlier_run_exists", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("the_service_asks_for_the_snapshot_of_the_run_the_command_targets", async () => {
+  // 不带查询时快照总是"最近一次运行"，于是项目里有两次运行之后，针对旧运行
+  // 的命令必被拒（`ERR_UNKNOWN_RUN: the selected run is run_bad`）——客户端
+  // 明明看着那一次运行、也传了它的 runId。
+  const queries = [];
+  const { BackendService } = await import("../dist/backend/service.js");
+  const service = new BackendService({
+    root: "D:\w",
+    now,
+    snapshot: async (query) => {
+      queries.push(query ?? null);
+      return snapshot();
+    },
+    loadState: async () => fakeState(),
+    saveState: async () => {},
+  });
+
+  // 带 runId 的命令。
+  await service.submit({
+    commandId: "c_with_run",
+    type: "delivery.reject",
+    projectId: "proj_1",
+    payload: { runId: "run_old" },
+  });
+  // 不带 runId 的命令（引导命令）。
+  await service.submit({
+    commandId: "c_no_run",
+    type: "project.open",
+    payload: { root: "D:\w" },
+  });
+
+  assert.deepEqual(queries[0], { runId: "run_old" });
+  // 没有 runId 的命令（引导命令）不带查询。
+  assert.equal(queries[1], null);
+});
+
+test("a_command_targeting_an_older_run_is_not_refused_as_unknown_run", async () => {
+  // 行为层面：两次运行之后，针对第一次运行下命令必须过校验（执行可能因为
+  // 别的原因失败，但不能是 ERR_UNKNOWN_RUN）。
+  const { createService } = await import("../dist/backend/service.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-oldrun-"));
+  try {
+    const root = path.join(dir, "proj");
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, "readme.md"), "# demo\n", "utf8");
+    const service = createService({ root, dataDir: path.join(dir, "data") });
+    const projectId = (await service.snapshot()).projectId;
+
+    const created = await service.submit({
+      commandId: "c_create",
+      type: "task.create",
+      projectId,
+      payload: { template: "single-edit", goal: "改一处" },
+    });
+    const graphId = created.result.task.graphId;
+    await service.submit({
+      commandId: "c_confirm",
+      type: "task.confirm",
+      projectId,
+      payload: { graphId, revision: created.result.task.revision },
+    });
+
+    const first = await service.submit({
+      commandId: "c_run_1",
+      type: "run.start",
+      projectId,
+      payload: { graphId, baseFrom: null },
+    });
+    await service.drain();
+    const firstRunId = first.result.runId;
+
+    // 第二次运行（同一张图）。
+    const second = await service.submit({
+      commandId: "c_run_2",
+      type: "run.start",
+      projectId,
+      payload: { graphId, baseFrom: null },
+    });
+    await service.drain();
+    assert.notEqual(second.result.runId, firstRunId);
+
+    // 针对**第一次**运行下命令：现在它已经不是"最近一次"了。
+    const receipt = await service.submit({
+      commandId: "c_old_run_command",
+      type: "delivery.reject",
+      projectId,
+      payload: { runId: firstRunId },
+    });
+    assert.notEqual(
+      receipt.code,
+      "ERR_UNKNOWN_RUN",
+      `an older run must still be addressable: ${receipt.detail}`,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
