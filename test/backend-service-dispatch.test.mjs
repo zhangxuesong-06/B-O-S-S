@@ -574,3 +574,64 @@ test("stopping_a_node_does_not_abort_a_same_named_node_in_another_run", async ()
     }
   }
 });
+
+test("a_graph_query_still_works_when_an_earlier_run_exists", async () => {
+  // T14 的 `BOSS_DATA_DIR` 全测试共用一个，所以项目里会累积之前测试的运行。
+  // 客户端看另一张图时用 `reload({ graphId })`（走 snapshot(query)），若快照
+  // 让"选中运行"赢、忽略查询，拿回的是运行那张图 —— 客户端比对 id 后报
+  // "unknown graph"。实测在团队运行路径上必现。
+  const { createService } = await import("../dist/backend/service.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-gq-"));
+  try {
+    const root = path.join(dir, "proj");
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, "readme.md"), "# demo\n", "utf8");
+    const service = createService({ root, dataDir: path.join(dir, "data") });
+    const projectId = (await service.snapshot()).projectId;
+
+    // 第一张图：确认并起一次运行。
+    const first = await service.submit({
+      commandId: "c_first",
+      type: "task.create",
+      projectId,
+      payload: { template: "single-edit", goal: "第一张图" },
+    });
+    const firstId = first.result.task.graphId;
+    await service.submit({
+      commandId: "c_first_confirm",
+      type: "task.confirm",
+      projectId,
+      payload: { graphId: firstId, revision: first.result.task.revision },
+    });
+    await service.submit({
+      commandId: "c_first_run",
+      type: "run.start",
+      projectId,
+      payload: { graphId: firstId, baseFrom: null },
+    });
+
+    // 第二张图：还没跑。
+    const second = await service.submit({
+      commandId: "c_second",
+      type: "task.create",
+      projectId,
+      payload: { template: "single-edit", goal: "第二张图" },
+    });
+    const secondId = second.result.task.graphId;
+    assert.notEqual(secondId, firstId);
+
+    // 运行存在的前提下查第二张图：必须拿到第二张，且不带运行。
+    const { assertBackendSnapshot } = await import("../dist/backend/contracts.js");
+    const snapshot = assertBackendSnapshot(
+      await service.snapshot({ graphId: secondId }),
+    );
+    assert.equal(snapshot.graph.graphId, secondId);
+    assert.equal(snapshot.run, null);
+    // 运行列表仍然完整。
+    assert.ok(snapshot.runs.length >= 1);
+
+    await service.drain();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

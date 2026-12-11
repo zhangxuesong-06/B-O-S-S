@@ -557,10 +557,23 @@ test("a_query_can_pick_which_run_and_which_graph_to_show", () => {
   const older = assertBackendSnapshot(build2({ runId: "run_old" }));
   assert.equal(older.run.runId, "run_old");
   assert.equal(older.run.status, "completed");
-  // 有选中运行时以它为准：快照里 run.graphId 必须等于 graph.graphId，
-  // 听查询的点名会产出自相矛盾的快照，整份被拒。
-  const withRun = assertBackendSnapshot(build2({ runId: "run_new", graphId: "tg_2" }));
-  assert.equal(withRun.graph.graphId, "tg_1");
+  // 查询点名了另一张图 → 取消选中运行，让快照自洽。
+  //
+  // 快照里 `run.graphId` 必须等于 `graph.graphId`，所以"选中运行 + 另一张图"
+  // 是矛盾组合。原来的做法是让运行赢、忽略查询，结果 `task show <另一张图>`
+  // 拿回运行那张图、客户端比对 id 后报 "unknown graph"——共享数据目录里必现。
+  const anotherGraph = assertBackendSnapshot(build2({ runId: "run_new", graphId: "tg_2" }));
+  assert.equal(anotherGraph.run, null, "a query for another graph must not carry the run");
+  assert.equal(anotherGraph.graph.graphId, "tg_2");
+  // 运行列表仍然完整给出，客户端可以自己再切回去。
+  assert.deepEqual(
+    anotherGraph.runs.map((item) => item.runId).sort(),
+    ["run_new", "run_old"],
+  );
+  // 点名的是同一张图时，运行照旧带出。
+  const sameGraph = assertBackendSnapshot(build2({ runId: "run_new", graphId: "tg_1" }));
+  assert.equal(sameGraph.run.runId, "run_new");
+  assert.equal(sameGraph.graph.graphId, "tg_1");
   // 没有运行时，查询的 graphId 才起作用——客户端可能先看图、还没跑。
   const noRun = assertBackendSnapshot(
     buildSnapshot({ state: { ...twoRuns, runs: {} }, graphId: "tg_2", view: null, configs: [], now }),
