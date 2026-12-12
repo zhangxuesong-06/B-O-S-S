@@ -651,11 +651,12 @@ export class BackendService {
           text("text"),
           payload.request as Parameters<typeof answerRun>[3],
         );
-        // 客户端读 `result.result`。原样带出 `answerRun` 的结果（含 `ok` 与
-        // `file`）：`file` 是决定文件路径，丢了它用户就不知道答案写到哪。
-        // 与 `request.approve` 保持一致。
+        // **扁平**：与 `request.approve` / `request.deny` 同形，客户端不必为
+        // 两条决定命令记两套形状。曾经包了一层 `{ result: ... }`，而 approve
+        // 是扁平的——同一个概念两种形状，只会让读取方写双兼容。
+        // `file` 是决定文件路径，丢了它用户就不知道答案写到哪。
         return {
-          result: { result: decided },
+          result: { ...decided },
           detail: "answer recorded",
         };
       }

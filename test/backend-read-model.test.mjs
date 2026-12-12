@@ -836,12 +836,13 @@ test("an_answer_receipt_keeps_ok_and_the_decision_file", async () => {
     },
   });
   assert.equal(receipt.status, "completed", `${receipt.code} ${receipt.detail}`);
-  const inner = receipt.result.result;
-  assert.equal(inner.ok, true);
-  assert.equal(inner.answer, "用 CSV");
+  // 扁平形状，与 `request.approve` 一致——没有嵌套的 `result.result`。
+  assert.equal("result" in receipt.result, false, "the receipt must not nest a result again");
+  assert.equal(receipt.result.ok, true);
+  assert.equal(receipt.result.answer, "用 CSV");
   // 决定文件路径必须带出。
-  assert.equal(typeof inner.file, "string");
-  assert.match(inner.file, /decisions\.json$/);
+  assert.equal(typeof receipt.result.file, "string");
+  assert.match(receipt.result.file, /decisions\.json$/);
 });
 
 test("a_team_run_carries_the_evidence_the_user_needs_to_verify", () => {
