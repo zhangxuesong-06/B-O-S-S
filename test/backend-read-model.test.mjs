@@ -891,3 +891,31 @@ test("team_evidence_with_an_empty_answer_is_refused", () => {
     (error) => error.code === "ERR_REQUIRED_FIELD" && error.path === "run.team.askToolAnswer",
   );
 });
+
+test("the_selected_agents_carry_their_launch_arguments", () => {
+  // `agent show` 会打印"启动：<executable> <argv>"。快照只给可执行文件路径时，
+  // 用户看不出这个入口是以什么模式启动的——`--profile acp` 与
+  // `--profile headless` 是两种完全不同的运行模式。
+  const snapshot = assertBackendSnapshot(build());
+  assert.deepEqual(snapshot.agents.member.argv, []);
+  // 空数组是合法的（没有额外参数）；缺字段才是生产者漏了。
+  assert.deepEqual(snapshot.agents.lead.argv, []);
+});
+
+test("an_agent_ref_without_argv_is_refused", () => {
+  const broken = build();
+  broken.agents = {
+    ...broken.agents,
+    member: {
+      agentId: "cfg_member",
+      product: "Member",
+      version: "1.0",
+      model: null,
+      executable: "member.exe",
+    },
+  };
+  assert.throws(
+    () => assertBackendSnapshot(broken),
+    (error) => error.code === "ERR_REQUIRED_FIELD" && error.path === "agents.member.argv",
+  );
+});

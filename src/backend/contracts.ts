@@ -424,6 +424,8 @@ const assertAgentRef = (value: unknown, path: string): AgentRef | null => {
     version: nullableString(record.version, `${path}.version`),
     model: nullableString(record.model, `${path}.model`),
     executable: stringField(record, "executable", path),
+    // 空数组是合法的（没有额外参数）；缺字段才是生产者漏了。
+    argv: stringList(record.argv, `${path}.argv`),
   };
 };
 

@@ -517,6 +517,14 @@ export interface AgentRef {
   /** 选中的模型；未指定时为 null，沿用工具默认。 */
   model: string | null;
   executable: string;
+  /**
+   * 启动参数（不含可执行文件本身）。
+   *
+   * 界面用它显示"将要运行的完整命令"——只给可执行文件路径，用户看不出
+   * 这个入口是以什么模式启动的（`--profile acp` 与 `--profile headless`
+   * 是两种完全不同的运行模式）。
+   */
+  argv: string[];
 }
 
 /** 任务图里的一个节点：足以在关系图上画出一个方框。 */

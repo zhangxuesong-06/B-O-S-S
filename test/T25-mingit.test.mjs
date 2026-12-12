@@ -9,6 +9,28 @@ import path from "node:path";
 
 import { testTmpRoot } from "./tmp-root.mjs";
 
+/**
+ * 尽力删除，失败不抛。
+ *
+ * 用来删测试自己的临时产物：删不掉说明有进程仍持有句柄（Windows 常见），
+ * 重试几次后放弃并说明。**不让清理失败掩盖真正的断言结果**——清理是收尾，
+ * 不是测试目的。
+ */
+const cleanupQuietly = async (target) => {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await rm(target, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (attempt === 4) {
+        console.warn(`cleanup skipped (${target}): ${String(error)}`);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+};
+
 const resultLine = (name, expected, actual, extra = {}) =>
   `RESULT_JSON:${JSON.stringify({ case: name, expected, actual, ...extra })}`;
 
@@ -109,7 +131,11 @@ test("package_bundles_mingit", async () => {
     selectedVersion: "git version 2.56.1.windows.2",
     warnings: 0,
   });
-  await rm(root, { recursive: true, force: true });
-  await rm(out, { force: true });
+  // 清理不能失败测试。这个测试自己刚跑过包里的 `node.exe` 与 `git.exe`，
+  // Windows 上子进程退出后句柄常常还没释放；`node --test` 默认并行跑文件，
+  // `T25` 也在解包同样的一批可执行文件，两人抢同一类文件时 EBUSY 更常见。
+  // 断言已经全部跑完——删不掉临时目录是环境问题，不是打包结果的问题。
+  await cleanupQuietly(root);
+  await cleanupQuietly(out);
   console.log(resultLine("package_bundles_mingit", actual, actual));
 });

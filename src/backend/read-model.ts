@@ -194,6 +194,7 @@ const agentRef = (agent: SelectedAgent | null | undefined): AgentRef | null => {
     version: agent.version,
     model: agent.requestedModel ?? null,
     executable: agent.executable,
+    argv: [...agent.argv],
   };
 };
 
