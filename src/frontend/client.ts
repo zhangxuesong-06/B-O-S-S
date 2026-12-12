@@ -89,6 +89,14 @@ export class FrontendClient {
   #snapshot: BackendSnapshot | null = null;
   #view: ViewState = createViewState([]);
   #runId: string | undefined;
+  /**
+   * 订阅要按哪次运行过滤；只有调用方**显式点名**运行时才设。
+   *
+   * 不能直接用 `#runId`：打开已有运行的项目时它就是那次旧运行，而客户端还要
+   * 能启动新运行——按旧运行过滤会把新运行的事件全部丢掉，`startRun` 等不到
+   * 起始行，一直等到超时。显式点名（`run watch`）才需要只看那一次运行。
+   */
+  #scopedRunId: string | undefined;
   #subscription: { close(): void } | null = null;
   #closed = false;
   #lastSeq = -1;
@@ -160,6 +168,7 @@ export class FrontendClient {
     if (this.#snapshot) throw new Error("client is already open");
     const snapshot = await this.#load(query);
     this.#runId = snapshot.run?.runId ?? query.runId;
+    this.#scopedRunId = query.runId;
     this.#startSubscription();
     return snapshot;
   }
@@ -195,6 +204,8 @@ export class FrontendClient {
   async reload(query: SnapshotQuery = {}): Promise<BackendSnapshot> {
     const snapshot = await this.#load({ runId: this.#runId, ...query });
     this.#runId = snapshot.run?.runId ?? this.#runId;
+    // 显式点名了就按那次运行过滤；没点名就保持原样（可能一直不过滤）。
+    if (query.runId !== undefined) this.#scopedRunId = query.runId;
     this.#stopSubscription();
     this.#startSubscription();
     return snapshot;
@@ -379,7 +390,7 @@ export class FrontendClient {
 
   #startSubscription(): void {
     const afterSeq = this.#lastSeq;
-    const iterable = this.#transport.subscribe(afterSeq, this.#runId);
+    const iterable = this.#transport.subscribe(afterSeq, this.#scopedRunId);
     let stopped = false;
     const iterator = iterable[Symbol.asyncIterator]();
     const close = (): void => {
@@ -475,8 +486,10 @@ export class FrontendClient {
     if (this.#snapshot) this.#snapshot = { ...this.#snapshot, lastSeq: event.seq };
     if (event.kind === "run.started") {
       // 新运行的标识以事件为准，后续重载与重连都指向它。
-      const run = event.payload.run;
-      if (isRecord(run) && typeof run.runId === "string" && run.runId) {
+      // 真服务发扁平 payload，过渡桥接发嵌套的 { run: {...} }，两种都认。
+      const nested = event.payload.run;
+      const run = isRecord(nested) ? nested : event.payload;
+      if (typeof run.runId === "string" && run.runId) {
         this.#runId = run.runId;
       }
     }

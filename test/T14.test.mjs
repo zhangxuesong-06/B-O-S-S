@@ -92,7 +92,10 @@ test("resume_same_project", async () => {
 
   const started = run(["task", "run", graphId, "--json"]);
   const runId = started.run.runId;
-  assert.equal(started.run.pendingRequests.length, 1);
+  // 起始行不能断言待办数量：run.start 后台化后，起始行来自 run.started 事件，
+  // 那时第一个 Agent 进程还没起，待批请求必然为空。要看待办得读快照。
+  assert.ok(Array.isArray(started.run.pendingRequests));
+  assert.equal(started.run.pendingRequests.length, 0);
 
   // 关界面后 watch：同一 runId、待答仍在、后台没有重复。
   const watched = run(["run", "watch", runId, "--json"]);
@@ -1246,21 +1249,21 @@ test("cli_deliver_writes_only_what_was_approved", async () => {
     deny: {
       exit: deniedResult.status,
       ok: deniedBody.ok,
-      status: deniedBody.result.delivery.status,
+      status: deniedBody.result.status,
       files: await denied.files(),
     },
     only: {
       exit: onlyResult.status,
       ok: onlyBody.ok,
-      status: onlyBody.result.delivery.status,
-      applied: onlyBody.result.operations.filter((op) => op.status === "applied").length,
+      status: onlyBody.result.status,
+      applied: onlyBody.result.applied,
       files: await only.files(),
     },
     all: {
       exit: allResult.status,
       ok: allBody.ok,
-      status: allBody.result.delivery.status,
-      applied: allBody.result.operations.filter((op) => op.status === "applied").length,
+      status: allBody.result.status,
+      applied: allBody.result.applied,
       files: await all.files(),
     },
     watched: JSON.parse(watched.stdout.trim()).run.delivery.status,

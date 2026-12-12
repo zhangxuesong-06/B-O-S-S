@@ -6,7 +6,9 @@ import path from "node:path";
 import { createInterface } from "node:readline/promises";
 
 import type { Candidate } from "../core/contracts.js";
-import { createInProcessBackend } from "../frontend/bridge.js";
+import { serviceTransport } from "../frontend/service-transport.js";
+import { createService } from "../backend/service.js";
+import { EventStream } from "../backend/event-stream.js";
 import { FrontendClient, CLI_CLIENT_ID } from "../frontend/client.js";
 import {
   createDecisionPrompter,
@@ -200,10 +202,10 @@ export async function runGoalWizard(
   }
   const receipt = await decideDelivery(client, outcome.runId, prompt, autoApprove);
   if (receipt) {
-    const delivery = (receipt.result?.delivery as { status?: string } | undefined)?.status;
-    const result = (receipt.result?.result as { delivery?: { status?: string } } | undefined)
-      ?.delivery?.status;
-    console.log(`交付：${delivery ?? result ?? receipt.status}`);
+    // 服务给扁平 { status }；旧的嵌套 { delivery: { status } } 也读。
+    const flat = typeof receipt.result?.status === "string" ? receipt.result.status : null;
+    const nested = (receipt.result?.delivery as { status?: string } | undefined)?.status;
+    console.log(`交付：${flat ?? nested ?? receipt.status}`);
   }
 }
 
@@ -312,9 +314,10 @@ export async function runSetup(options: SetupOptions = {}): Promise<void> {
           "第一个任务要做什么？（默认：在 hello.txt 写入 Hello）",
           "在 hello.txt 写入 Hello，并给出可审阅的差异",
         );
-    // 任务流程全部经前端客户端发命令；Agent 发现沿用本次扫描结果，不再重复跑。
+    // 任务流程全部经前端客户端发命令。真后端没有 discover 注入口，`agent.refresh`
+    // 会自己再扫一次——结果等价，只是多一次扫描。
     const client = new FrontendClient(
-      createInProcessBackend({ root: workspace, discover: async () => candidates }),
+      serviceTransport(createService({ root: workspace, events: new EventStream() })),
       { client: CLI_CLIENT_ID },
     );
     try {

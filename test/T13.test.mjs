@@ -3367,3 +3367,111 @@ test("a_blocking_run_still_reports_its_receipt_status", async () => {
   );
   await client.close();
 });
+
+test("the_real_service_drives_the_client_through_service_transport", async () => {
+  // CLI 从过渡桥接切到真后端：BackendService 的五个成员与 BackendTransport
+  // 逐个对齐，只差 submit ↔ execute 一个名字。这条测试走真服务、真读模型、
+  // 真文件系统，确认适配层接上之后客户端照样能取快照、发命令、收事件。
+  const { serviceTransport } = await import("../dist/frontend/service-transport.js");
+  const { createService } = await import("../dist/backend/service.js");
+  const { EventStream } = await import("../dist/backend/event-stream.js");
+  const { mkdir, writeFile } = await import("node:fs/promises");
+  const dir = await withTempDir("boss-t13-svc-");
+  const root = path.join(dir, "proj");
+  const dataDir = path.join(dir, "data");
+  await mkdir(root, { recursive: true });
+  await writeFile(path.join(root, "readme.md"), "# demo\n", "utf8");
+
+  const events = new EventStream();
+  const service = createService({ root, dataDir, events });
+  const transport = serviceTransport(service);
+  const client = new FrontendClient(transport, { client: "boss-cli" });
+  const snapshot = await client.open();
+  const projectId = snapshot.project.projectId;
+
+  // 命令经信封进服务：submit 就是 execute。
+  const created = await client.send({
+    type: "task.create",
+    template: "single-edit",
+    goal: "修正一个错字",
+  });
+  // 事件源可用：传了 events 给 createService，streams() 为真。
+  const streams = transport.streams?.("run_1") === true;
+  // 适配层不得改形状：回执仍是契约的形状，result 是对象或 null。
+  await client.close();
+
+  assert.deepEqual(
+    {
+      created: created.status,
+      // 回执两种形状都认：扁平 { graphId } 与嵌套 { task: { graphId } }。
+      // 服务给哪一种取决于版本，客户端不该只认一种。
+      hasGraph:
+        typeof created.result?.graphId === "string" ||
+        typeof created.result?.task?.graphId === "string",
+      streams,
+      projectBound: typeof projectId === "string" && projectId.length > 0,
+    },
+    { created: "completed", hasGraph: true, streams: true, projectBound: true },
+  );
+});
+
+test("a_client_that_can_start_runs_still_sees_the_new_run_start", async () => {
+  // 打开已有运行的项目后再启动一次新运行：新运行的 run.started / run.finished
+  // 必须送到客户端，否则 startRun 等不到起始行，一直等到超时。
+  // 订阅若按 open() 时选中的那次运行过滤，新运行的事件会被全部丢掉。
+  const { serviceTransport } = await import("../dist/frontend/service-transport.js");
+  const { createService } = await import("../dist/backend/service.js");
+  const { EventStream } = await import("../dist/backend/event-stream.js");
+  const { mkdir } = await import("node:fs/promises");
+  const dir = await withTempDir("boss-t13-scope-");
+  const project = path.join(dir, "proj");
+  const dataDir = path.join(dir, "data");
+  await mkdir(project, { recursive: true });
+
+  const startOne = async (client, goal) => {
+    const created = await client.send({ type: "task.create", template: "single-edit", goal });
+    const task = created.result?.task ?? created.result;
+    await client.send({ type: "task.confirm", graphId: task.graphId, revision: task.revision });
+    return client.send({ type: "run.start", graphId: task.graphId, baseFrom: null });
+  };
+
+  // 第一个进程跑一次，留下已有运行。
+  const first = new FrontendClient(
+    serviceTransport(createService({ root: project, dataDir, events: new EventStream() })),
+    { client: "boss-cli" },
+  );
+  await first.open();
+  await startOne(first, "第一个");
+
+  // 第二个进程：打开时已有运行，再启动新运行。
+  const events = new EventStream();
+  const second = new FrontendClient(
+    serviceTransport(createService({ root: project, dataDir, events })),
+    { client: "boss-cli" },
+  );
+  await second.open();
+  const selectedAtOpen = second.runId;
+  const started = await startOne(second, "第二个");
+  await second.waitFor(() => second.stats.events > 0, 3_000);
+  const received = second.stats.events;
+  // 显式点名某次运行时才按运行过滤：run watch 不该被别的运行打断。
+  await second.reload({ runId: selectedAtOpen });
+  await second.close();
+
+  assert.deepEqual(
+    {
+      // 打开时选中的是旧运行。
+      hadPriorRun: typeof selectedAtOpen === "string",
+      startedNewRun: typeof started.result?.runId === "string",
+      // 新运行的事件必须送达，尽管订阅建立时选中的不是它。
+      receivedNewRunEvents: received > 0,
+      bufferedKinds: events.snapshotBuffer().map((event) => event.kind),
+    },
+    {
+      hadPriorRun: true,
+      startedNewRun: true,
+      receivedNewRunEvents: true,
+      bufferedKinds: ["run.started", "run.finished"],
+    },
+  );
+});

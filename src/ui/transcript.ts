@@ -602,9 +602,13 @@ export function applyBackendEvent(
       if (!state.run || typeof payload.status !== "string") return state;
       return reduceView(state, { type: "run.status", status: payload.status });
     case "run.started": {
-      const run = payload.run;
-      if (typeof run !== "object" || run === null) return state;
-      const started = run as Record<string, unknown>;
+      // 两种形状都认：真服务发扁平的 { runId, graphId, revision, status }，
+      // 过渡桥接与既有夹具发嵌套的 { run: {...} }。只认一种会让另一种的
+      // 起始行永远到不了视图，startRun 一直等到超时。
+      const nested = payload.run;
+      const started = (
+        typeof nested === "object" && nested !== null ? nested : payload
+      ) as Record<string, unknown>;
       if (!nonEmpty(started.runId) || typeof started.status !== "string") return state;
       const pendingRequests = Array.isArray(started.pendingRequests)
         ? started.pendingRequests.filter(

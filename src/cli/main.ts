@@ -2,7 +2,9 @@
 /** 开发 CLI 入口（T14；前后端架构 Task 6：命令经前端客户端发出）。 */
 
 import { renderSettings } from "../ui/settings.js";
-import { createInProcessBackend } from "../frontend/bridge.js";
+import { serviceTransport } from "../frontend/service-transport.js";
+import { createService } from "../backend/service.js";
+import { EventStream } from "../backend/event-stream.js";
 import { FrontendClient, CLI_CLIENT_ID } from "../frontend/client.js";
 import { legacyWatch, pickPendingRequest, startRun, type StartedRunLine } from "../frontend/cli-shell.js";
 import type { RequestRef } from "../core/contracts.js";
@@ -195,7 +197,9 @@ async function main(): Promise<void> {
   }
 
   // 其余命令都绑定当前目录的项目；所有状态经后端快照与命令回执读取。
-  const transport = createInProcessBackend({ root: cwd });
+  // 传输是真后端服务：给出事件流时 `run watch --tui` 直接订阅，不再退回
+  // 轮询 view.json。
+  const transport = serviceTransport(createService({ root: cwd, events: new EventStream() }));
   const client = new FrontendClient(transport, { client: CLI_CLIENT_ID });
   try {
     const snapshot = await client.open();
@@ -424,6 +428,8 @@ async function main(): Promise<void> {
         throw new Error("run decide requires <run-id> approve|deny");
       }
       const picked = await resolveDecision(client, runId, "permit", "permission request");
+      // resultOf 已经返回 receipt.result；再取一层 .result 会得到 undefined，
+      // 输出就只剩 {"ok":true}，用户看不到决定了哪条。
       const result = resultOf(
         await client.send({
           type: decision === "approve" ? "request.approve" : "request.deny",
@@ -431,7 +437,7 @@ async function main(): Promise<void> {
           request: picked.request,
         }),
       );
-      emit({ ok: true, result: result.result });
+      emit({ ok: true, result });
       return;
     }
 
@@ -456,7 +462,9 @@ async function main(): Promise<void> {
       const result = resultOf(
         await client.send({ type: "request.answer", runId, request: picked.request, text }),
       );
-      emit({ ok: true, result: result.result });
+      // 服务给嵌套 { result: { runId, answer } }，也认扁平的 { runId, answer }。
+      const nested = asRecord(result.result);
+      emit({ ok: true, result: Object.keys(nested).length > 0 ? nested : result });
       return;
     }
 
@@ -503,6 +511,7 @@ async function main(): Promise<void> {
               }
               return paths;
             })();
+      // resultOf 已经返回 receipt.result；再取一层 .result 会得到 undefined。
       const result = resultOf(
         await client.send(
           decision === "approve"
@@ -513,11 +522,16 @@ async function main(): Promise<void> {
               }
             : { type: "delivery.reject", runId },
         ),
-      ).result as Record<string, unknown>;
+      );
+      // 服务给的回执是扁平的 { runId, status, operations: 条数 }；旧的嵌套
+      // { delivery: { status } } 形状已不再产出，两种都读以免换接时断裂。
       const delivery = asRecord(result.delivery);
-      const operations = (result.operations ?? []) as Array<{ status: string; path: string }>;
-      emit({ ok: delivery.status !== "blocked", result }, [
-        `deliver ${String(result.decision)}: ${String(delivery.status ?? "unknown")}`,
+      const status = typeof result.status === "string" ? result.status : String(delivery.status ?? "unknown");
+      const operations = Array.isArray(result.operations)
+        ? (result.operations as Array<{ status: string; path: string }>)
+        : [];
+      emit({ ok: status !== "blocked", result }, [
+        `deliver ${String(result.decision)}: ${status}`,
         ...operations.map((op) => `  ${op.status} ${op.path}`),
       ]);
       return;
