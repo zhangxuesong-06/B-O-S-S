@@ -784,3 +784,62 @@ test("a_decision_command_can_run_when_there_is_no_view_file", async () => {
   });
   assert.equal(receipt.status, "completed", `${receipt.code} ${receipt.detail}`);
 });
+
+test("an_answer_receipt_keeps_ok_and_the_decision_file", async () => {
+  // `answerRun` 返回 `{ ok, runId, answer, file }`。服务若只重建
+  // `{ runId, answer }`，`file` 就丢了——用户不知道答案写到哪个文件，
+  // 客户端也无法把它显示出来。与 `request.approve` 保持一致。
+  const { BackendService } = await import("../dist/backend/service.js");
+  const pendingRun = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        status: "awaiting_user",
+        pendingRequests: [
+          {
+            request: {
+              projectId: "proj_1",
+              runId: "run_1",
+              revision: 1,
+              nodeId: "impl",
+              attemptId: "att_impl_1",
+              sessionId: "sess_impl_1",
+              kind: "ask",
+              connectionEpoch: 1,
+              nativeId: "ask-1",
+            },
+            text: "用 CSV 还是 TSV？",
+            command: null,
+          },
+        ],
+      },
+    },
+  });
+  const snapshotWithRequest = assertBackendSnapshot(
+    build({ state: pendingRun, view: null }),
+  );
+  const service = new BackendService({
+    root: "D:\w",
+    now,
+    snapshot: async () => snapshotWithRequest,
+    loadState: async () => pendingRun,
+    saveState: async () => {},
+  });
+  const receipt = await service.submit({
+    commandId: "c_answer",
+    type: "request.answer",
+    projectId: "proj_1",
+    payload: {
+      runId: "run_1",
+      request: snapshotWithRequest.requests[0].request,
+      text: "用 CSV",
+    },
+  });
+  assert.equal(receipt.status, "completed", `${receipt.code} ${receipt.detail}`);
+  const inner = receipt.result.result;
+  assert.equal(inner.ok, true);
+  assert.equal(inner.answer, "用 CSV");
+  // 决定文件路径必须带出。
+  assert.equal(typeof inner.file, "string");
+  assert.match(inner.file, /decisions\.json$/);
+});
