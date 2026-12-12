@@ -54,6 +54,7 @@ import {
   type RunListItem,
   type RunAgentRef,
   type RunSnapshot,
+  type RunTeamEvidence,
   type ScreenBuffer,
   type SessionSnapshot,
   type TakeoverLease,
@@ -548,6 +549,20 @@ const assertRunAgentRef = (value: unknown, path: string): RunAgentRef | null => 
   };
 };
 
+/**
+ * 团队证据摘要。三个字段都必填、都要非空：`askToolAnswer` 空字符串与"没有
+ * 证据"是两件事，后者应该整体为 null。
+ */
+const assertRunTeam = (value: unknown, path: string): RunTeamEvidence | null => {
+  if (value === null || value === undefined) return null;
+  const record = requiredRecord(value, path);
+  return {
+    askToolAnswer: requiredString(record.askToolAnswer, `${path}.askToolAnswer`),
+    userDecisionSource: requiredString(record.userDecisionSource, `${path}.userDecisionSource`),
+    executions: requiredInteger(record.executions, `${path}.executions`, 0),
+  };
+};
+
 const assertRun = (value: unknown, path: string): RunSnapshot | null => {
   if (value === null) return null;
   const record = requiredRecord(value, path);
@@ -575,6 +590,7 @@ const assertRun = (value: unknown, path: string): RunSnapshot | null => {
       record.viewPath === null || record.viewPath === undefined
         ? null
         : requiredString(record.viewPath, `${path}.viewPath`),
+    team: assertRunTeam(record.team, `${path}.team`),
     verification:
       record.verification === null || record.verification === undefined
         ? null

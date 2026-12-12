@@ -296,6 +296,14 @@ const runOf = (
   lead: runAgentRef(state.leadAgent),
   unresolvedRequests: run.pendingRequests.length,
   viewPath: run.viewPath ?? null,
+  // 团队证据只有团队运行才有；单会话与图运行给 null，不省略字段。
+  team: run.teamEvidence
+    ? {
+        askToolAnswer: run.teamEvidence.askToolAnswer,
+        userDecisionSource: run.teamEvidence.userDecisionSource,
+        executions: run.teamEvidence.executions,
+      }
+    : null,
   verification: verificationOf(run),
   reason: run.reason ?? null,
 });

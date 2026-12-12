@@ -603,6 +603,22 @@ export interface RunAgentRef {
   model: string | null;
 }
 
+/**
+ * 团队运行的证据摘要。
+ *
+ * 只放"用户批准之后最该核对"的三项：澄清请求是否真的收到了答案、这个决定
+ * 来自哪里、以及实际执行了几次许可。**完整的团队审计不进契约**——它有二十
+ * 多个字段、`audit` 还是随实现变的异构结构，冻进来只会让契约跟着实现漂。
+ */
+export interface RunTeamEvidence {
+  /** 澄清请求的原生调用最终拿到的答案；证明用户的回答真的送达了工具。 */
+  askToolAnswer: string;
+  /** 决定来源，例如 `cli-user`。 */
+  userDecisionSource: string;
+  /** 实际执行的许可次数（批准为 1，拒绝为 0）。 */
+  executions: number;
+}
+
 /** 选中的那一次运行。 */
 export interface RunSnapshot {
   runId: string;
@@ -638,6 +654,13 @@ export interface RunSnapshot {
   unresolvedRequests: number;
   /** 同屏视图文件的路径；只供兼容读取，不是快照的数据来源。 */
   viewPath: string | null;
+  /**
+   * 团队运行的证据摘要；单会话运行与图运行为 null。
+   *
+   * 没有证据时给 `null` 而不是省略字段：与 `reason` / `verification` 一致，
+   * 客户端读到 `null` 就知道"这次运行没有团队证据"，不必再区分"字段缺席"。
+   */
+  team: RunTeamEvidence | null;
   /** 宿主组合后的验收结果；尚未执行时为 null。 */
   verification: VerificationSnapshot | null;
   /**

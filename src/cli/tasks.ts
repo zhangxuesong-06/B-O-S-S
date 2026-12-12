@@ -160,6 +160,30 @@ export interface RunTaskOptions {
   };
 }
 
+/**
+ * 从团队结果里摘出契约要的三项证据。
+ *
+ * `audit` 是异构记录（脚本化路径是小对象、现场路径是嵌套结构），`executions`
+ * 可能缺席——缺席时按 0 计，但**不编造一个非零值**：0 的意思是"没有记录到
+ * 执行许可"，与"确实一次都没执行"在脚本化拒绝路径上是同一件事。
+ */
+const teamEvidenceOf = (result: TeamRunResult): {
+  askToolAnswer: string;
+  userDecisionSource: string;
+  executions: number;
+} => {
+  const audit = result.audit as { executions?: unknown };
+  const executions =
+    typeof audit?.executions === "number" && Number.isInteger(audit.executions) && audit.executions >= 0
+      ? audit.executions
+      : 0;
+  return {
+    askToolAnswer: result.askToolAnswer,
+    userDecisionSource: result.userDecisionSource,
+    executions,
+  };
+};
+
 const pendingToRun = (
   pending: TeamRunPending,
 ): ProjectRunState["pendingRequests"] => [
@@ -388,6 +412,7 @@ export async function runTask(
       run.status = "blocked";
       run.reason = result.blocked;
       (run as ProjectRunState & { team?: TeamRunResult }).team = result;
+      run.teamEvidence = teamEvidenceOf(result);
       await saveProjectState(state);
       return {
         runId,
@@ -404,6 +429,7 @@ export async function runTask(
     run.status = "completed";
     delete run.reason;
     (run as ProjectRunState & { team?: TeamRunResult }).team = result;
+    run.teamEvidence = teamEvidenceOf(result);
     await saveProjectState(state);
     return {
       runId,
