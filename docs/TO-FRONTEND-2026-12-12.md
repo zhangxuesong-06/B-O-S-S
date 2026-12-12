@@ -65,3 +65,52 @@
 
 你只剩"切 `src/frontend/contracts.ts` 到 `src/core/contracts.ts`"。切的时候如果
 发现契约里有字段的快照产出是错的或缺失，直接说；`snapshot()` 的字段我这边都能改。
+
+---
+
+# 追加（2026-12-12 晚）：三条你会看到的契约变化
+
+## A. `AgentRef.argv: string[]`（`f83aa4a`）
+
+你的 `main.ts:258` 打印 `启动：<executable> <argv>`。之前契约里没有 `argv`，
+切换后那行会打印 `undefined`。已补上：`agents.member` / `agents.lead` 都带
+`argv`（空数组合法，缺字段被拒）。
+
+顺带核了你其它独有字段：`daemonInstanceId` / `delivery.previewPath` /
+`delivery.applied` / `identityHash` / `selectedAt` **只由过渡桥接产出、无人消费**，
+切换时丢掉不影响行为，我没有把它们加进契约。
+
+## B. 窗格能力会变多——这是修复，不是回归（`bde7c45`）
+
+**注意：切换后你的窗格可能第一次真的收到 `send` / `answer` / `approve`。**
+
+原因：`authorisationsOf` 之前从 `panes` 里找节点的 `configId`，而构造窗格时
+又要授权，调用方只能传**空数组**进去 → 永远返回 `[]` → 每个窗格都落到
+"未验证、只读"的默认授权。**即使有已验证证据，也永远不给这三个动作。**
+
+另外 `approvalOperations` 恒给空数组，而契约里空数组表示"这个节点没有需要
+逐次决定的许可" → `approve` 也永久关掉。
+
+两处都修了：授权按"这次用哪个配置"直接推（不再依赖窗格），
+`approvalOperations` 从任务图里的节点定义取。
+
+**你要做的**：如果 UI 对"能力突然出现"有硬编码假设（比如默认认为
+`send` 一定不存在），检查一下。正常渲染路径应该只是多显示一个可用动作。
+
+## C. 窗格来源按入口传输方式给，不再恒为 `structured`（`bde7c45`）
+
+- `acp` / `app-server` → `structured`
+- `command` → `result-only`
+
+`command` 传输只产出最终结果与服务端拒绝文本，标成结构化会让界面显示一个
+发不出消息的输入框。查不到入口时退回 `structured`——能力仍由证据把关。
+
+**你要做的**：如果你的 UI 按 `source === "structured"` 决定是否渲染输入框，
+`result-only` 窗格现在会正确地不渲染。这正是 Task 8 要的行为。
+
+## D. 状态
+
+- 后端 `bde7c45` 已推送，全套 **291 项 278 通过 / 0 失败 / 13 跳过**
+- 另修了打包测试的清理：`EBUSY` 是清理阶段删临时目录时句柄未释放（两个打包
+  测试并行跑、都执行包里的 `node.exe`），断言在清理前已完成，清理失败不再
+  让测试失败（`f83aa4a`）
