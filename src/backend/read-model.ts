@@ -124,7 +124,7 @@ export function buildSnapshot(input: SnapshotInput): BackendSnapshot {
     run: selected ? runOf(state, selected) : null,
     runs: Object.values(state.runs).map(listItemOf),
     nodes,
-    authorisations: selected ? authorisationsOf(graph, selected, panes) : [],
+    authorisations: selected ? authorisationsOf(state, graph, selected) : [],
     panes,
     // 终端会话与接管租约属于 Task 7；结构化窗格的会话由 panesOf 一并给出。
     // 会话不只从窗格来：待决请求引用的会话也必须在（合成运行没有 view.json）。
@@ -384,7 +384,7 @@ const panesOf = (
   view: ViewState,
   configs: CapabilitySet[],
 ): PaneSnapshot[] => {
-  const authorisations = authorisationsOf(graphOf(state, run), run, []);
+  const authorisations = authorisationsOf(state, graphOf(state, run), run);
   return view.panes.map((pane) => {
     const pending = run.pendingRequests.filter(
       (item) => item.request.nodeId === pane.nodeId,
@@ -393,7 +393,14 @@ const panesOf = (
       authorisations.find((item) => item.nodeId === pane.nodeId) ??
       unverifiedAuthorisation(pane.nodeId);
     const status = paneStatusOf(pane, run, pending.length > 0);
-    const source = "structured" as const;
+    // 窗格来源由入口的传输方式决定，**不能恒写 structured**：`command`
+    // 传输只产出最终结果与服务端拒绝文本，标成结构化会让界面显示一个发不出
+    // 消息的输入框。
+    //
+    // 这里用的是传输方式（配置自己声明的结构事实），不是探测证据。证据不足
+    // 时退回 `structured` 是安全的：`capabilitiesFor` 仍会按证据挡住 send /
+    // approve，所以标错不会换来不该有的动作。
+    const source = paneSourceFor(state, authorisation.configId);
     const capabilities = capabilitiesFor({
       config: configOf(configs, authorisation.configId) ?? NO_EVIDENCE,
       auth: authorisation,
@@ -585,15 +592,29 @@ const nodeStatusOf = (panes: PaneSnapshot[]): NodeSnapshot["status"] => {
  * 用一个占位串填进去会通过不了校验，也确实没有意义——没有配置就没有
  * 能力证据，也就谈不上"这个节点允许做什么"。缺条目本身就是"不知道"。
  */
+/**
+ * 节点授权。
+ *
+ * `configId` 直接从选中的 Agent 推（`configIdFor`），**不再从窗格里找**。
+ * 之前从 `panes` 里找，而 `panesOf` 构造窗格时又需要授权——于是调用方只能
+ * 传空数组进来，`authorisationsOf` 永远返回 `[]`。后果是每个窗格都落到
+ * "未验证、只读"的默认授权：**即使有已验证的能力证据，也永远不会给出
+ * send / answer / approve**。
+ *
+ * 授权依据的是"这个节点这次用哪个配置"，那是运行状态里的事实，不依赖窗格。
+ */
 const authorisationsOf = (
+  state: ProjectState,
   graph: TaskGraphSnapshot | null,
   run: ProjectRunState,
-  panes: PaneSnapshot[],
 ): NodeAuthorisation[] => {
   if (!graph) return [];
   return graph.nodes.flatMap((node) => {
-    const configId = panes.find((pane) => pane.nodeId === node.nodeId)?.agentId;
-    if (!configId) return [];
+    const configId = configIdFor(state, node.nodeId);
+    const graphNode = run.graphId
+      ? state.graphs[run.graphId]?.nodes.find((item) => item.id === node.nodeId)
+      : undefined;
+    if (!configId || configId === "cfg_unknown") return [];
     return [
       {
         nodeId: node.nodeId,
@@ -602,7 +623,10 @@ const authorisationsOf = (
         readOnly: isReadOnlyRole(node.role),
         allowMemberInput: !isReadOnlyRole(node.role),
         allowAnswer: true,
-        approvalOperations: [],
+        // 逐次审批的命令来自**任务图里的节点定义**，不能给空数组：空数组在
+        // 契约里表示"这个节点没有需要逐次决定的许可"，`capabilitiesFor`
+        // 据此不授予 approve。恒给空数组等于把这一档能力永久关掉。
+        approvalOperations: [...(graphNode?.approvalOperations ?? [])],
       },
     ];
   });
@@ -633,6 +657,28 @@ const configsWithEvidence = (input: SnapshotInput): CapabilitySet[] => {
 /** 只读角色；与 `graph-team.ts` 用同一份判断，避免两处不一致。 */
 const isReadOnlyRole = (role: string): boolean =>
   role === "lead" || role === "analysis" || role === "verification";
+
+/**
+ * 窗格来源：由产生它的入口传输方式决定。
+ *
+ * - `acp` / `app-server`：双向通道，能收能发 → `structured`
+ * - `command`：只给最终结果 → `result-only`
+ * - 查不到入口时退回 `structured`（见调用处的说明：能力仍由证据把关）
+ */
+const paneSourceFor = (
+  state: ProjectState,
+  configId: string,
+): PaneSnapshot["source"] => {
+  // 配置编号的规则与 `solo-run.ts` 造 `LaunchConfig` 时一致：`cfg_<candidateId>`。
+  const agent =
+    configId === `cfg_${state.agent?.candidateId}`
+      ? state.agent
+      : configId === `cfg_${state.leadAgent?.candidateId}`
+        ? state.leadAgent
+        : null;
+  if (!agent) return "structured";
+  return agent.transport === "command" ? "result-only" : "structured";
+};
 
 /**
  * 某个节点本次运行用的配置标识。
