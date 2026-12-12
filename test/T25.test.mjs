@@ -9,6 +9,24 @@ import path from "node:path";
 
 import { testTmpRoot } from "./tmp-root.mjs";
 
+/**
+ * 尽力删除，失败不抛。删测试自己的临时产物；删不掉说明有进程仍持有句柄。
+ */
+const cleanupQuietly = async (target) => {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await rm(target, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (attempt === 4) {
+        console.warn(`cleanup skipped (${target}): ${String(error)}`);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+};
+
 const resultLine = (name, expected, actual, extra = {}) =>
   `RESULT_JSON:${JSON.stringify({ case: name, expected, actual, ...extra })}`;
 
@@ -84,7 +102,9 @@ test("internal_package_manifest_matches", async () => {
     launcherUsesPrivateNode: true,
     cliRuns: true,
   });
-  await rm(root, { recursive: true, force: true });
-  await rm(outDir, { recursive: true, force: true });
+  // 清理不能失败测试：断言已跑完，删不掉临时目录是环境问题（Windows 上
+  // 子进程刚退出时句柄常常还没释放）。
+  await cleanupQuietly(root);
+  await cleanupQuietly(outDir);
   console.log(resultLine("internal_package_manifest_matches", actual, actual));
 });

@@ -279,8 +279,8 @@ const snapshot = (overrides = {}) => {
       settings: { filePolicy: "auto", delegation: "auto", memberInput: false, concurrency: 2 },
     },
     agents: {
-      lead: { agentId: "cfg_lead", product: "Lead", version: "1.0", model: "gpt-5", executable: "lead.exe" },
-      member: { agentId: "cfg_member", product: "Member", version: "1.0", model: "claude", executable: "member.exe" },
+      lead: { agentId: "cfg_lead", product: "Lead", version: "1.0", model: "gpt-5", executable: "lead.exe", argv: ["--profile", "acp"] },
+      member: { agentId: "cfg_member", product: "Member", version: "1.0", model: "claude", executable: "member.exe", argv: [] },
     },
     configs: [verifiedConfig, memberConfig, unknownPermissionConfig, noSendConfig],
     graph,
