@@ -207,7 +207,7 @@ test("team_cli_user_decision", async () => {
   }
   assert.equal(watched.run.pendingRequests.length, 2);
   assert.equal(watched.run.status, "awaiting_user");
-  assert.equal(watched.run.team, undefined);
+  assert.equal(watched.run.team, null);
 
   run(["run", "decide", runId, "approve", "--json"]);
   run(["run", "answer", runId, "--text", "保留末尾换行", "--json"]);
@@ -222,7 +222,7 @@ test("team_cli_user_decision", async () => {
   assert.equal(completed.run.pendingRequests.length, 0);
   assert.equal(completed.run.team.askToolAnswer, "保留末尾换行");
   assert.equal(completed.run.team.userDecisionSource, "cli-user");
-  assert.equal(completed.run.team.audit.executions, 1);
+  assert.equal(completed.run.team.executions, 1);
 
   console.log(
     resultLine(
@@ -237,7 +237,7 @@ test("team_cli_user_decision", async () => {
         pendingBeforeDecision: 2,
         statusBeforeDecision: "awaiting_user",
         statusAfterDecision: completed.run.status,
-        executions: completed.run.team.audit.executions,
+        executions: completed.run.team.executions,
       },
       {
         runId,

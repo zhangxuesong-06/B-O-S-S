@@ -142,8 +142,21 @@ export interface RunHeader {
     stderr: string;
     attempts: number;
   } | null;
-  /** 团队运行的结果记录（T23 证据）；前端只展示，不解释。 */
-  team?: Record<string, unknown> | null;
+  /**
+   * 团队运行的证据；单会话与图运行为 `null`。
+   *
+   * 只有前端核对的三项进契约：答案是否真送达了工具、决定来自哪里、实际执行了
+   * 几次许可。完整的团队审计有二十多个字段且 `audit` 是异构结构，冻进契约只会
+   * 让契约跟着实现漂。
+   */
+  team?: {
+    /** 澄清请求的原生调用最终拿到的答案。 */
+    askToolAnswer: string;
+    /** 决定来源，例如 `cli-user`。 */
+    userDecisionSource: string;
+    /** 实际执行的许可次数（批准为 1，拒绝为 0）。 */
+    executions: number;
+  } | null;
 }
 
 export interface IssueSnapshot {

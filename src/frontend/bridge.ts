@@ -160,7 +160,9 @@ const deliveryOf = (run: ProjectRunState): DeliverySnapshot | null => {
 };
 
 const headerOf = (state: ProjectState, run: ProjectRunState): RunHeader => {
-  const team = (run as ProjectRunState & { team?: unknown }).team;
+  // 团队证据的摘要存在 `teamEvidence`；完整的 `team` 是实现证据，不进契约。
+  // 没有证据时给 null 而不是空对象——空对象会被读成"有证据但内容为空"。
+  const evidence = run.teamEvidence;
   return {
     runId: run.runId,
     graphId: run.graphId,
@@ -189,7 +191,7 @@ const headerOf = (state: ProjectState, run: ProjectRunState): RunHeader => {
     daemonInstanceId: state.daemon.instanceId,
     ...(run.verification ? { verification: run.verification } : {}),
     // 团队运行的结果记录原样带给前端展示；展开成匿名对象以满足索引签名。
-    ...(team && typeof team === "object" ? { team: { ...(team as object) } } : {}),
+    team: evidence ?? null,
   };
 };
 
@@ -625,8 +627,7 @@ export function createInProcessBackend(
             }
           },
         });
-        const team = (value.runs[result.runId] as ProjectRunState & { team?: unknown } | undefined)
-          ?.team;
+        const evidence = value.runs[result.runId]?.teamEvidence;
         return {
           run: {
             runId: result.runId,
@@ -636,7 +637,7 @@ export function createInProcessBackend(
             pendingRequests: result.pendingRequests,
             daemonCount: 1,
             ...(result.reason ? { reason: result.reason } : {}),
-            ...(team && typeof team === "object" ? { team: { ...(team as object) } } : {}),
+            team: evidence ?? null,
           },
           daemonCount: 1,
         };

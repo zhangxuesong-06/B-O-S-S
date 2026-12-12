@@ -2301,7 +2301,8 @@ test("bridge_runs_the_task_flow_through_commands", async () => {
         status: "awaiting_user",
         daemonCount: 1,
         pending: 1,
-        keys: ["daemonCount", "daemonInstanceId", "graphId", "mode", "pendingRequests", "reason", "revision", "runId", "status"],
+        // team 现在总是存在：无证据时为 null。
+        keys: ["daemonCount", "daemonInstanceId", "graphId", "mode", "pendingRequests", "reason", "revision", "runId", "status", "team"],
       },
       refused: ["rejected", "task graph must be confirmed before run"],
       events: 1,
@@ -2331,7 +2332,8 @@ test("shell_projects_a_snapshot_to_the_legacy_watch_shape", async () => {
       showsEntry: watched.view.lines.some((line) => line.includes("开始写导出")),
     },
     {
-      keys: ["daemonCount", "delivery", "graphId", "mode", "pendingRequests", "reason", "revision", "runId", "status", "view"],
+      // team 现在总是存在：无证据时为 null（契约用它表达"没有团队证据"）。
+      keys: ["daemonCount", "delivery", "graphId", "mode", "pendingRequests", "reason", "revision", "runId", "status", "team", "view"],
       runId: "run_1",
       pending: [{ request: permit, text: "写入", command: "edit a.ts" }],
       delivery: { pending: 1, deletions: 0, status: "pending", detail: "等待用户批准后写回" },

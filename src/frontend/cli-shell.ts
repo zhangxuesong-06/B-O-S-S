@@ -116,8 +116,17 @@ export interface LegacyWatch {
     stderr: string;
     attempts: number;
   };
-  /** 团队运行的结果记录；前端只展示，不解释。 */
-  team?: Record<string, unknown>;
+  /**
+   * 团队运行的证据摘要；单会话与图运行为 `null`。
+   *
+   * 保留 `null` 而不是省略字段：契约用 `null` 表达"这次运行没有团队证据"，
+   * 用真值判断省略掉会让客户端分不清"没有证据"与"这个投影没带这一项"。
+   */
+  team: {
+    askToolAnswer: string;
+    userDecisionSource: string;
+    executions: number;
+  } | null;
 }
 
 /** 起始行：后端启动事件给出的运行信息；字段缺失时按空值显示，不编造。 */
@@ -349,12 +358,14 @@ export function legacyWatch(snapshot: BackendSnapshot): LegacyWatch {
         command: request.command,
       })),
     daemonCount: snapshot.project.daemonCount ?? 1,
+    // team 用 null 表达"没有团队证据"，不能靠真值判断省略：省略会让客户端
+    // 分不清"没有证据"与"这个投影没带这一项"。
+    team: run.team ?? null,
   };
   if (run.reason) watched.reason = run.reason;
   if (run.mode) watched.mode = run.mode;
   if (run.daemonInstanceId) watched.daemonInstanceId = run.daemonInstanceId;
   if (run.verification) watched.verification = run.verification;
-  if (run.team) watched.team = run.team;
   if (snapshot.panes.length > 0) {
     watched.view = {
       lines: frame.lines.map((line) => line.replace(/\s+$/, "")),
