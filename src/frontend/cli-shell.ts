@@ -98,6 +98,15 @@ export interface LegacyWatch {
   status: string;
   reason?: string;
   mode?: "live" | "synthetic" | "team";
+  /** 这次运行改了哪里；没有证据时为 null（运行副本路径没被记进状态）。 */
+  workspace: string | null;
+  /** 这次运行实际用的成员与 Lead；未用到的为 null。 */
+  member: { agentId: string; product: string; model: string | null } | null;
+  lead: { agentId: string; product: string; model: string | null } | null;
+  /** 运行什么时候开始；前端副本未带时为 null。 */
+  createdAt: string | null;
+  /** 同屏视图路径；`run watch` 用它重开视图。 */
+  viewPath: string | null;
   pendingRequests: LegacyPendingRequest[];
   view?: { lines: string[]; panes: number };
   delivery?: {
@@ -350,6 +359,15 @@ export function legacyWatch(snapshot: BackendSnapshot): LegacyWatch {
     graphId: run.graphId,
     revision: run.revision,
     status: run.status,
+    // 这五项按"`run watch` 的用户需不需要"挑：改了哪里、是谁在跑、什么时候
+    // 开始、以及重开视图要用的路径。不搬 graphRevision（revision 已够）与
+    // unresolvedRequests（pendingRequests.length 就是它）——同一个事实不给两条路。
+    workspace: run.workspace,
+    member: run.member,
+    lead: run.lead,
+    // 前端契约副本里这两项是可选的；缺失时给 null，不编造空串。
+    createdAt: run.createdAt ?? null,
+    viewPath: run.viewPath ?? null,
     pendingRequests: snapshot.requests
       .filter((request) => request.status === "pending")
       .map((request) => ({
