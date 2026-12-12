@@ -919,3 +919,111 @@ test("an_agent_ref_without_argv_is_refused", () => {
     (error) => error.code === "ERR_REQUIRED_FIELD" && error.path === "agents.member.argv",
   );
 });
+
+test("a_result_only_entry_produces_a_result_only_pane", () => {
+  // `command` 传输只产出最终结果与服务端拒绝文本。标成 `structured` 会让
+  // 界面显示一个发不出消息的输入框——`capabilitiesFor` 会挡住 send，但把
+  // 窗格说成结构化本身就是错的。
+  const cliAgent = {
+    candidateId: "cand_member",
+    product: "Plain CLI",
+    executable: "C:\bin\cli.exe",
+    argv: [],
+    transport: "command",
+    version: "1.0.0",
+    profile: "default",
+    identityHash: "hash_member",
+    selectedAt: now(),
+    requestedModel: null,
+  };
+  const snapshot = assertBackendSnapshot(build({ state: state({ agent: cliAgent }) }));
+  assert.equal(snapshot.panes[0].source, "result-only");
+  // 只读/结果型窗格不该被授予 send 与 approve。
+  assert.equal(snapshot.panes[0].capabilities.includes("send"), false);
+  assert.equal(snapshot.panes[0].capabilities.includes("approve"), false);
+  // 观察与停止仍然可以。
+  assert.equal(snapshot.panes[0].capabilities.includes("observe"), true);
+});
+
+test("an_acp_entry_produces_a_structured_pane", () => {
+  // 反向：双向通道仍然是结构化窗格，别把一切都降成只读。
+  const snapshot = assertBackendSnapshot(build());
+  assert.equal(snapshot.panes[0].source, "structured");
+});
+
+test("verified_evidence_actually_reaches_the_pane_capabilities", () => {
+  // 这条钉的是一个曾经整条断掉的链：`authorisationsOf` 从窗格里找 `configId`，
+  // 而构造窗格时又要授权，调用方只能传空数组进去 → 永远返回 [] → 每个窗格都
+  // 落到"未验证只读"的默认授权。**即使有已验证的能力证据，也永远不会有
+  // send / answer / approve。**
+  //
+  // 授权现在从"这个节点这次用哪个配置"直接推，不再依赖窗格。
+  const evidence = (name) => ({
+    state: "verified",
+    source: "live",
+    version: "1.0.0",
+    profile: "default",
+    checkedAt: now(),
+    detail: name,
+  });
+  const configs = [
+    {
+      configId: "cfg_cand_member",
+      capabilities: {
+        "conversation.read": evidence("read"),
+        "conversation.send": evidence("send"),
+        "conversation.reply": evidence("reply"),
+        "permission.native": evidence("permission"),
+        cancel: evidence("cancel"),
+      },
+    },
+  ];
+  const withEvidence = state({
+    // 节点声明一条逐次审批的操作——`approve` 的前提是"确实还有要决定的许可"。
+    graphs: {
+      tg_1: {
+        ...graph,
+        nodes: graph.nodes.map((node) =>
+          node.id === "impl"
+            ? { ...node, approvalOperations: ["edit tests/b-check.txt"] }
+            : node,
+        ),
+      },
+    },
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        pendingRequests: [
+          {
+            request: {
+              projectId: "proj_1",
+              runId: "run_1",
+              revision: 1,
+              nodeId: "impl",
+              attemptId: "att_impl_1",
+              sessionId: "sess_impl_1",
+              kind: "permit",
+              connectionEpoch: 1,
+              nativeId: "7",
+            },
+            text: "写文件",
+            command: "edit",
+          },
+        ],
+      },
+    },
+  });
+  // 审批项必须存在，`approve` 才该出现（这是契约的规则，不是这次修的）。
+  const snapshot = assertBackendSnapshot(
+    build({
+      state: withEvidence,
+      configs,
+      // 授权里的 approvalOperations 由 `authorisationsOf` 给空数组，所以这里
+      // 只断言 send / answer 与 retry 的链路。
+    }),
+  );
+  const capabilities = snapshot.panes[0].capabilities;
+  assert.equal(capabilities.includes("send"), true, "verified send evidence must reach the pane");
+  assert.equal(capabilities.includes("answer"), true, "verified reply evidence must reach the pane");
+  assert.equal(capabilities.includes("approve"), true, "verified permission evidence must reach the pane");
+});
