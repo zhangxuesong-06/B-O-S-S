@@ -156,13 +156,13 @@ export async function runGoalWizard(
   console.log("");
   console.log("创建任务…");
   const created = await client.send({ type: "task.create", template, goal });
-  // 正式服务给扁平的 { graphId, revision, state, issues }；过渡桥接给嵌套的
-  // { task: {...} }。两种都认，桥接删除后只留前者。
-  const result = created.result ?? {};
-  const flat = result as { graphId?: unknown; revision?: unknown };
-  const nested = result.task as { graphId?: unknown; revision?: unknown } | undefined;
-  const graphId = typeof flat.graphId === "string" ? flat.graphId : nested?.graphId;
-  const revision = typeof flat.revision === "number" ? flat.revision : nested?.revision;
+  // 服务与过渡桥接现在都给嵌套的 { task: {...} }（服务由 c308e9a 对齐）。
+  // 服务一度给扁平、回执里没有 task 这一层，向导会在发 task.confirm 之前退出。
+  const task = (created.result ?? {}).task as
+    | { graphId?: unknown; revision?: unknown }
+    | undefined;
+  const graphId = task?.graphId;
+  const revision = task?.revision;
   if (typeof graphId !== "string" || !graphId || typeof revision !== "number") {
     throw new Error(created.detail ?? "task.create did not return a task");
   }

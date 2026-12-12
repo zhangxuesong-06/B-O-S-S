@@ -1874,10 +1874,10 @@ test("goal_wizard_runs_everything_through_commands", async () => {
 });
 
 test("the_wizard_reads_the_real_service_receipt_shape", async () => {
-  // 正式服务的 task.create 回执是扁平的 { graphId, revision, state, issues }
-  // （src/backend/service.ts）；过渡桥接给的是嵌套的 { task: {...} }。向导按
-  // 桥接的形状写，接真后端时会在发 task.confirm 之前退出——同一个 graphId 与
-  // revision 必须从创建一直传到确认。
+  // 服务与过渡桥接的 task.create 回执都是嵌套的 { task: {...} }（服务的形状由
+  // c308e9a 对齐）。这条钉住向导把同一个 graphId 与 revision 从创建一直传到
+  // 确认——曾经向导读的是 result.task.graphId，而服务一度给扁平、回执里没有
+  // task 这一层，向导会在发 task.confirm 之前退出。
   const { runGoalWizard } = await import("../dist/cli/setup.js");
   const permit = requestRef();
   const delivered = snapshotFixture({
@@ -1923,8 +1923,8 @@ test("the_wizard_reads_the_real_service_receipt_shape", async () => {
   transport.setReceipt((envelope) => {
     switch (envelope.type) {
       case "task.create":
-        // 正式服务的形状：没有 task 这一层。
-        return { status: "completed", result: { graphId: "tg_new", revision: 3, state: "draft", issues: [] } };
+        // 服务与桥接现在都是 { task: {...} }（c308e9a 对齐）。
+        return { status: "completed", result: { task: { graphId: "tg_new", revision: 3, state: "draft", nodeCount: 1, issues: [] }, daemonCount: 1 } };
       case "task.confirm":
         return { status: "completed", result: { graphId: "tg_new", revision: 3, hash: "h" } };
       case "run.start":
