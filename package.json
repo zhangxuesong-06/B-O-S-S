@@ -10,6 +10,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node tools/copy-assets.mjs",
     "verify:task": "node tools/check-task.mjs",
+    "pretest": "npm run build",
     "test": "node --test \"test/*.test.mjs\""
   },
   "devDependencies": {

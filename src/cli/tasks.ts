@@ -191,6 +191,18 @@ const externalRunRoot = (state: ProjectState, runId: string): string => {
   return path.join(base, runId);
 };
 
+/**
+ * 等用户对一次团队运行的决定。
+ *
+ * 决定文件有两种写法：旧的扁平 `permit` / `answer`，以及按请求寻址的
+ * `permits` / `answers`（键是 `requestKey`）。**写入方已经改成了后者**
+ * （`decideRun` / `answerRun` 带引用时写 `permits[key]`），这里只读扁平形状
+ * 就会永远等不到——实测团队运行一直停在 `awaiting_user`，决定写进去了却
+ * 不生效。
+ *
+ * 所以两种都读：优先取一条尚未消费的按请求决定（取走后删除，避免被下一次
+ * 请求复用），没有再退回扁平形状（旧调用方与既有测试走的仍是那条）。
+ */
 async function waitForDecisions(
   dataDir: string,
   runId: string,
@@ -203,13 +215,32 @@ async function waitForDecisions(
       const value = JSON.parse(await readFile(file, "utf8")) as {
         permit?: "approve" | "deny";
         answer?: string;
+        permits?: Record<string, "approve" | "deny">;
+        answers?: Record<string, string>;
       };
-      if (value.permit && typeof value.answer === "string") {
-        return {
-          permit: value.permit,
-          answer: value.answer,
-          source: "cli-user",
-        };
+      const permits = { ...(value.permits ?? {}) };
+      const answers = { ...(value.answers ?? {}) };
+      const permitEntry = Object.entries(permits)[0];
+      const answerEntry = Object.entries(answers)[0];
+      const permit = permitEntry?.[1] ?? value.permit;
+      const answer = answerEntry?.[1] ?? value.answer;
+      if (permit && typeof answer === "string") {
+        if (permitEntry) delete permits[permitEntry[0]];
+        if (answerEntry) delete answers[answerEntry[0]];
+        if (permitEntry || answerEntry) {
+          // 消费掉这一对，写回文件；否则同一个决定会被下一次请求再取走。
+          await writeFile(
+            file,
+            `${JSON.stringify(
+              { ...value, permits, answers, updatedAt: new Date().toISOString() },
+              null,
+              2,
+            )}
+`,
+            "utf8",
+          );
+        }
+        return { permit, answer, source: "cli-user" };
       }
     } catch {
       // 文件尚未创建或尚未写完整；继续等。

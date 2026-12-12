@@ -651,9 +651,11 @@ export class BackendService {
           text("text"),
           payload.request as Parameters<typeof answerRun>[3],
         );
-        // 客户端读 `result.result`。
+        // 客户端读 `result.result`。原样带出 `answerRun` 的结果（含 `ok` 与
+        // `file`）：`file` 是决定文件路径，丢了它用户就不知道答案写到哪。
+        // 与 `request.approve` 保持一致。
         return {
-          result: { result: { runId: decided.runId, answer: text("text") } },
+          result: { result: decided },
           detail: "answer recorded",
         };
       }
