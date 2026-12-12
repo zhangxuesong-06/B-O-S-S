@@ -843,3 +843,50 @@ test("an_answer_receipt_keeps_ok_and_the_decision_file", async () => {
   assert.equal(typeof inner.file, "string");
   assert.match(inner.file, /decisions\.json$/);
 });
+
+test("a_team_run_carries_the_evidence_the_user_needs_to_verify", () => {
+  // 用户批准之后最该核对的三项：澄清请求是否真的收到了答案、决定来自哪里、
+  // 实际执行了几次许可。它们原先只在项目状态里，快照不给——客户端读
+  // `run.team` 恒为 undefined。完整的团队审计仍留在运行状态里，不进契约。
+  const withTeam = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        status: "completed",
+        teamEvidence: {
+          askToolAnswer: "保留末尾换行",
+          userDecisionSource: "cli-user",
+          executions: 1,
+        },
+      },
+    },
+  });
+  const snapshot = assertBackendSnapshot(build({ state: withTeam, view: null }));
+  assert.deepEqual(snapshot.run.team, {
+    askToolAnswer: "保留末尾换行",
+    userDecisionSource: "cli-user",
+    executions: 1,
+  });
+});
+
+test("a_run_without_team_evidence_reports_null_not_a_guess", () => {
+  // 单会话与图运行没有团队证据。给 null 而不是省略字段：与 reason /
+  // verification 一致，客户端读 null 就知道"没有团队证据"。
+  const snapshot = assertBackendSnapshot(build({ view: null }));
+  assert.equal(snapshot.run.team, null);
+});
+
+test("team_evidence_with_an_empty_answer_is_refused", () => {
+  // 空字符串与"没有证据"是两件事：后者应该整体为 null。
+  const broken = {
+    ...build({ view: null }),
+    run: {
+      ...build({ view: null }).run,
+      team: { askToolAnswer: "", userDecisionSource: "cli-user", executions: 1 },
+    },
+  };
+  assert.throws(
+    () => assertBackendSnapshot(broken),
+    (error) => error.code === "ERR_REQUIRED_FIELD" && error.path === "run.team.askToolAnswer",
+  );
+});

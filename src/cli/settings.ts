@@ -59,6 +59,17 @@ export interface ProjectRunState {
     stderr: string;
     attempts: number;
   };
+  /**
+   * 团队运行的证据摘要，快照据此给出 `run.team`。
+   *
+   * 只留三项：澄清请求是否真的收到了答案、决定来自哪里、实际执行了几次
+   * 许可。完整证据（`TeamRunResult`）仍留在运行状态的 `team` 里，不冻进契约。
+   */
+  teamEvidence?: {
+    askToolAnswer: string;
+    userDecisionSource: string;
+    executions: number;
+  };
   /** 本轮基线来自哪一次运行（后续交付需先写回前置）。 */
   baseFrom?: string;
   /** 依赖的前置交付路径。 */

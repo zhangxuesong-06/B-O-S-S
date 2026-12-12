@@ -119,6 +119,24 @@ test("a_team_run_receives_decisions_written_by_request_key", async () => {
       "awaiting_user",
       `the run must consume the decision, not wait for the timeout: ${JSON.stringify(finished.pendingRequests)}`,
     );
+
+    // 团队证据落进运行状态，再由读模型带进快照的 `run.team`。
+    const persisted = state.runs[run.runId];
+    assert.deepEqual(persisted.teamEvidence, {
+      askToolAnswer: "保留末尾换行",
+      userDecisionSource: "cli-user",
+      executions: 1,
+    });
+
+    const { buildSnapshot } = await import("../dist/backend/read-model.js");
+    const snapshot = buildSnapshot({
+      state,
+      runId: run.runId,
+      view: null,
+      configs: [],
+      now: () => new Date().toISOString(),
+    });
+    assert.deepEqual(snapshot.run.team, persisted.teamEvidence);
   } finally {
     if (previous === undefined) delete process.env.BOSS_TEAM_FAKE;
     else process.env.BOSS_TEAM_FAKE = previous;
