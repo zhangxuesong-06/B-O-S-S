@@ -57,17 +57,17 @@ import {
   type BackendEvent,
   type BackendSnapshot,
   type BackendTransport,
-  type CommandEnvelope,
+  type BackendCommandEnvelope,
   type CommandReceipt,
-  type CommandStatus,
+  type CommandReceiptStatus,
   type DeliverySnapshot,
-  type GraphSnapshot,
+  type TaskGraphSnapshot,
   type NodeSnapshot,
   type PaneEntry,
   type PaneSnapshot,
   type PaneStatus,
   type RequestSnapshot,
-  type RunHeader,
+  type RunSnapshot,
   type SnapshotQuery,
   type TaskTemplate,
 } from "./contracts.js";
@@ -123,15 +123,13 @@ const agentRefOf = (agent: SelectedAgent | null | undefined): AgentRef | null =>
         version: agent.version,
         model: agent.requestedModel ?? null,
         executable: agent.executable,
+        // 契约的 AgentRef 只带这些；transport / profile / identityHash /
+        // selectedAt 是实现细节，不进契约。
         argv: agent.argv,
-        transport: agent.transport,
-        profile: agent.profile,
-        identityHash: agent.identityHash,
-        selectedAt: agent.selectedAt,
       }
     : null;
 
-const runModeOf = (run: ProjectRunState): RunHeader["mode"] =>
+const runModeOf = (run: ProjectRunState): RunSnapshot["mode"] =>
   run.mode === "synthetic" ? "synthetic" : "live";
 
 /** 运行状态里的待决请求 → 快照里的请求。进程内桥接证明不了窗格归属，一律未归属。 */
@@ -153,13 +151,16 @@ const deliveryOf = (run: ProjectRunState): DeliverySnapshot | null => {
     pending: run.delivery.pending,
     deletions: run.delivery.deletions,
     ...(run.delivery.detail ? { detail: run.delivery.detail } : {}),
-    previewPath: run.delivery.previewPath,
-    ...(run.delivery.applied !== undefined ? { applied: run.delivery.applied } : {}),
+    // 契约的 DeliverySnapshot 不带 previewPath / applied：预览路径是实现细节。
     items: [],
   };
 };
 
-const headerOf = (state: ProjectState, run: ProjectRunState): RunHeader => {
+/** 图修订号：运行状态里记的是运行修订，图修订从任务图取。 */
+const graphRevisionOf = (state: ProjectState, run: ProjectRunState): number =>
+  state.graphs[run.graphId]?.revision ?? run.revision;
+
+const headerOf = (state: ProjectState, run: ProjectRunState): RunSnapshot => {
   // 团队证据的摘要存在 `teamEvidence`；完整的 `team` 是实现证据，不进契约。
   // 没有证据时给 null 而不是空对象——空对象会被读成"有证据但内容为空"。
   const evidence = run.teamEvidence;
@@ -167,6 +168,7 @@ const headerOf = (state: ProjectState, run: ProjectRunState): RunHeader => {
     runId: run.runId,
     graphId: run.graphId,
     revision: run.revision,
+    graphRevision: graphRevisionOf(state, run),
     status: run.status,
     workspace: state.root,
     lead: state.leadAgent
@@ -185,17 +187,17 @@ const headerOf = (state: ProjectState, run: ProjectRunState): RunHeader => {
       : null,
     unresolvedRequests: run.pendingRequests.length,
     mode: runModeOf(run),
-    ...(run.reason ? { reason: run.reason } : {}),
-    ...(run.viewPath ? { viewPath: run.viewPath } : {}),
+    reason: run.reason ?? null,
+    viewPath: run.viewPath ?? null,
     createdAt: run.createdAt,
-    daemonInstanceId: state.daemon.instanceId,
-    ...(run.verification ? { verification: run.verification } : {}),
+
+    verification: run.verification ?? null,
     // 团队运行的结果记录原样带给前端展示；展开成匿名对象以满足索引签名。
     team: evidence ?? null,
   };
 };
 
-const graphOf = (state: ProjectState, graphId: string): GraphSnapshot | null => {
+const graphOf = (state: ProjectState, graphId: string): TaskGraphSnapshot | null => {
   const graph = state.graphs[graphId];
   if (!graph) return null;
   return {
@@ -223,6 +225,15 @@ const graphOf = (state: ProjectState, graphId: string): GraphSnapshot | null => 
   };
 };
 
+/** 运行状态到节点状态的映射：契约的 NodeSnapshot 不接受 awaiting_user 等运行档。 */
+const nodeStatusOfRun = (status: ProjectRunState["status"]): NodeSnapshot["status"] => {
+  if (status === "completed") return "done";
+  if (status === "failed") return "failed";
+  if (status === "blocked") return "blocked";
+  if (status === "running" || status === "awaiting_user") return "running";
+  return "pending";
+};
+
 const nodesOf = (
   state: ProjectState,
   run: ProjectRunState,
@@ -239,7 +250,7 @@ const nodesOf = (
       nodeId: node.id,
       title: node.title,
       role: node.role,
-      status: waiting ? "awaiting_user" : run.status,
+      status: waiting ? "running" : nodeStatusOfRun(run.status),
       dependsOn: graph.edges
         .filter((edge) => edge.to === node.id && edge.kind === "depends_on")
         .map((edge) => edge.from),
@@ -353,7 +364,7 @@ export function createInProcessBackend(
   const publish = (
     kind: string,
     payload: Record<string, unknown>,
-    origin = "user",
+    origin: BackendEvent["origin"] = "user",
   ): void => {
     seq += 1;
     const event: BackendEvent = {
@@ -362,6 +373,7 @@ export function createInProcessBackend(
       time: new Date().toISOString(),
       origin,
       source: "backend",
+      channel: { kind: "project", projectId: state?.projectId ?? "" },
       kind,
       payload,
     };
@@ -407,18 +419,15 @@ export function createInProcessBackend(
     const panes = run ? panesOf(view, run) : [];
     return {
       contractVersion: FRONTEND_CONTRACT_VERSION,
+      projectId: value.projectId,
       revision,
       lastSeq: seq,
+      generatedAt: new Date().toISOString(),
       project: {
         projectId: value.projectId,
         root: value.root,
         dataDir: value.dataDir,
-        daemonInstanceId: value.daemon.instanceId,
-        daemonCount: 1,
         settings: { ...value.settings },
-        graphCount: Object.keys(value.graphs).length,
-        runCount: Object.keys(value.runs).length,
-        latestRunId: latestRun(value)?.runId ?? null,
       },
       agents: { member: agentRefOf(value.agent), lead: agentRefOf(value.leadAgent) },
       graph,
@@ -429,6 +438,21 @@ export function createInProcessBackend(
       artifacts: [],
       delivery: run ? deliveryOf(run) : null,
       audit: run ? auditOf(view) : { denials: 0, decisions: 0, stops: null },
+      // 契约的这些字段桥接不产出：按"无"给，而不是省略键——省略会让读取方
+      // 分不清"没有"与"这个生产者没带"。
+      configs: [],
+      runs: Object.values(value.runs).map((item) => ({
+        runId: item.runId,
+        graphId: item.graphId,
+        revision: item.revision,
+        status: item.status,
+        createdAt: item.createdAt,
+      })),
+      sessions: [],
+      terminals: [],
+      authorisations: [],
+      receipts: [],
+      leases: [],
     };
   };
 
@@ -472,9 +496,9 @@ export function createInProcessBackend(
   };
 
   const receipt = (
-    envelope: CommandEnvelope,
+    envelope: BackendCommandEnvelope,
     acceptedAt: string,
-    status: CommandStatus,
+    status: CommandReceiptStatus,
     detail: string | null = null,
     result?: Record<string, unknown>,
   ): CommandReceipt => ({
@@ -484,13 +508,15 @@ export function createInProcessBackend(
     completedAt: status === "accepted" ? null : new Date().toISOString(),
     status,
     detail,
+    // 契约里 code 是必填的 string | null；桥接不产生稳定错误码。
+    code: null,
     // 没有结果时是 null 而不是缺席："执行了但没有结果"是后端能确定的事实。
     result: result ?? null,
   });
 
   /** 命令体：成功返回结果，失败抛错（由 `execute` 转成 rejected 回执）。 */
   const runCommand = async (
-    envelope: CommandEnvelope,
+    envelope: BackendCommandEnvelope,
   ): Promise<Record<string, unknown> | undefined> => {
     const payload = envelope.payload;
     switch (envelope.type) {
@@ -717,7 +743,7 @@ export function createInProcessBackend(
   return {
     snapshot,
     subscribe,
-    async execute(envelope: CommandEnvelope): Promise<CommandReceipt> {
+    async execute(envelope: BackendCommandEnvelope): Promise<CommandReceipt> {
       const acceptedAt = new Date().toISOString();
       try {
         const result = await runCommand(envelope);

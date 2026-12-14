@@ -2153,8 +2153,11 @@ test("bridge_snapshot_of_a_legacy_run_is_valid_and_observe_only", async () => {
     stop: [],
     approve: [{ type: "request.approve", runId: "run_legacy", request: permit }],
     audit: { denials: 1, decisions: 1, stops: null },
-    node: ["edit", "awaiting_user", ["pane_lead"]],
-    project: ["proj_bridge", 1],
+    // 节点状态用契约的 NodeSnapshot 档位：成员在等用户决定时节点仍在运行
+    // （真读模型 read-model.ts:579 也是这么给的）。
+    node: ["edit", "running", ["pane_lead"]],
+    // 契约的 ProjectSnapshot 不带 daemonCount。
+    project: ["proj_bridge", undefined],
   });
 
   // 决定经命令回执落到决定文件；后端按完整 RequestRef 复核。
@@ -2302,7 +2305,8 @@ test("bridge_runs_the_task_flow_through_commands", async () => {
         daemonCount: 1,
         pending: 1,
         // team 现在总是存在：无证据时为 null。
-        keys: ["createdAt", "daemonCount", "daemonInstanceId", "graphId", "lead", "member", "mode", "pendingRequests", "reason", "revision", "runId", "status", "team", "viewPath", "workspace"],
+        // 契约不带 daemonInstanceId：投影不再透传它。
+        keys: ["createdAt", "daemonCount", "graphId", "lead", "member", "mode", "pendingRequests", "reason", "revision", "runId", "status", "team", "viewPath", "workspace"],
       },
       refused: ["rejected", "task graph must be confirmed before run"],
       events: 1,

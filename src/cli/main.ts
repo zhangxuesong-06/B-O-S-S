@@ -8,7 +8,7 @@ import { EventStream } from "../backend/event-stream.js";
 import { FrontendClient, CLI_CLIENT_ID } from "../frontend/client.js";
 import { legacyWatch, pickPendingRequest, startRun, type StartedRunLine } from "../frontend/cli-shell.js";
 import type { RequestRef } from "../core/contracts.js";
-import type { CommandReceipt } from "../frontend/contracts.js";
+import type { ClientReceipt } from "../frontend/contracts.js";
 import { agentLabel } from "./agents.js";
 import { runHome } from "./home.js";
 import { auditReleasePackage } from "./release.js";
@@ -56,7 +56,7 @@ const asRecord = (value: unknown): Record<string, unknown> =>
     : {};
 
 /** 命令回执 → CLI 结果：拒绝/失败/未知一律报错，不假装成功。 */
-const resultOf = (receipt: CommandReceipt): Record<string, unknown> => {
+const resultOf = (receipt: ClientReceipt): Record<string, unknown> => {
   if (receipt.status !== "completed") {
     throw new Error(receipt.detail ?? `${receipt.type} ${receipt.status}`);
   }
@@ -355,7 +355,7 @@ async function main(): Promise<void> {
               clarifications: [],
             },
           },
-          daemonCount: project.daemonCount ?? 1,
+          daemonCount: 1,
         },
       );
       return;

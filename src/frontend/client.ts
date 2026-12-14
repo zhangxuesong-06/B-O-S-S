@@ -26,11 +26,12 @@ import {
   assertCommandRoutable,
   validateEvent,
   validateSnapshot,
-  type BackendCommand,
+  type ClientCommand,
+  type ClientReceipt,
   type BackendEvent,
   type BackendSnapshot,
   type BackendTransport,
-  type CommandEnvelope,
+  type BackendCommandEnvelope,
   type CommandReceipt,
   type SnapshotQuery,
 } from "./contracts.js";
@@ -81,7 +82,7 @@ type Subscriber = (snapshot: BackendSnapshot, view: ViewState) => void;
 
 export class FrontendClient {
   readonly #transport: BackendTransport;
-  readonly #receipts = new Map<string, Promise<CommandReceipt>>();
+  readonly #receipts = new Map<string, Promise<ClientReceipt>>();
   /** 按到达顺序排列的最近 eventId；最老的先淘汰。 */
   readonly #seen: string[] = [];
   readonly #seenIndex = new Set<string>();
@@ -247,9 +248,9 @@ export class FrontendClient {
   }
 
   /** 管理区动作：先在本地确认能产生命令，再发送并返回回执。 */
-  async act(action: ManagementAction): Promise<CommandReceipt[]> {
+  async act(action: ManagementAction): Promise<ClientReceipt[]> {
     const commands = managementCommands(this.#view, action);
-    const receipts: CommandReceipt[] = [];
+    const receipts: ClientReceipt[] = [];
     for (const command of commands) {
       receipts.push(await this.send(command));
     }
@@ -257,7 +258,7 @@ export class FrontendClient {
   }
 
   /** 终端动作：没有租约就没有输入命令。 */
-  async terminal(paneId: string, action: TerminalAction): Promise<CommandReceipt[]> {
+  async terminal(paneId: string, action: TerminalAction): Promise<ClientReceipt[]> {
     const pane = this.#view.panes.find((entry) => entry.id === paneId);
     if (!pane) return [];
     // 接管请求里的 operator 必须就是本客户端：后端按信封身份核验，客户端
@@ -268,7 +269,7 @@ export class FrontendClient {
     }
     const state = this.#terminalState(pane);
     const commands = terminalCommands(state, action);
-    const receipts: CommandReceipt[] = [];
+    const receipts: ClientReceipt[] = [];
     for (const command of commands) {
       receipts.push(await this.send(command));
     }
@@ -276,11 +277,11 @@ export class FrontendClient {
   }
 
   /** 发送一条命令；同一 commandId 只发送一次。 */
-  async send(command: BackendCommand): Promise<CommandReceipt> {
+  async send(command: ClientCommand): Promise<ClientReceipt> {
     const commandId = command.commandId ?? randomUUID();
     const existing = this.#receipts.get(commandId);
     if (existing) return existing;
-    assertCommandRoutable({ ...command, commandId } as BackendCommand);
+    assertCommandRoutable({ ...command, commandId } as ClientCommand);
     // 未绑定项目时只有引导命令可以发出；其余命令没有 projectId 可带。
     const bootstrap = command.type === "project.open" || command.type === "agent.refresh";
     if (!this.#snapshot && !bootstrap) {
@@ -296,6 +297,7 @@ export class FrontendClient {
         completedAt: acceptedAt,
         status: "unknown",
         detail: "client is closed",
+        code: null,
         result: null,
       };
     }
@@ -308,11 +310,12 @@ export class FrontendClient {
         completedAt: acceptedAt,
         status: "rejected",
         detail: "snapshot is stale; reload required",
+        code: null,
         result: null,
       };
     }
     const { type, commandId: _ignored, ...payload } = command;
-    const envelope: CommandEnvelope = {
+    const envelope: BackendCommandEnvelope = {
       commandId,
       type,
       // 未绑定项目时省略这个键：后端把"缺失"读作"尚未绑定项目"，
@@ -337,9 +340,9 @@ export class FrontendClient {
   }
 
   async #execute(
-    envelope: CommandEnvelope,
+    envelope: BackendCommandEnvelope,
     acceptedAt: string,
-  ): Promise<CommandReceipt> {
+  ): Promise<ClientReceipt> {
     try {
       const receipt = await this.#transport.execute(envelope);
       // 回执必须回指原命令；否则视为未知结果。
@@ -351,7 +354,8 @@ export class FrontendClient {
           completedAt: null,
           status: "unknown",
           detail: "receipt does not match the command",
-          result: null,
+          code: null,
+        result: null,
         };
       }
       return receipt;
@@ -363,6 +367,7 @@ export class FrontendClient {
         completedAt: null,
         status: "unknown",
         detail: error instanceof Error ? error.message : String(error),
+        code: null,
         result: null,
       };
     }
@@ -567,6 +572,8 @@ export class FrontendClient {
         time: "",
         origin: "user",
         source: "terminal",
+        // 本地重建用的等价事件：补上通道，形状与真后端事件一致。
+        channel: { kind: "project", projectId: pane.runId ?? "" },
         kind: "terminal.takeover",
         payload: { paneId: pane.id, operator: pane.operator },
       });
@@ -577,6 +584,7 @@ export class FrontendClient {
         time: "",
         origin: "host",
         source: "terminal",
+        channel: { kind: "project", projectId: pane.runId ?? "" },
         kind: "pane.attach",
         payload: { paneId: pane.id, attach: pane.attach, operator: null },
       });

@@ -11,7 +11,7 @@
  */
 
 import type { BackendService } from "../backend/service.js";
-import type { BackendTransport, CommandEnvelope, CommandReceipt } from "./contracts.js";
+import type { BackendTransport, BackendCommandEnvelope, CommandReceipt } from "./contracts.js";
 
 /**
  * 把一个已构造的服务包成前端传输。
@@ -24,7 +24,7 @@ export function serviceTransport(service: BackendService): BackendTransport {
     snapshot: (query) => service.snapshot(query),
     subscribe: (afterSeq, runId) => service.subscribe(afterSeq, runId),
     // 唯一的名字差异：服务的 submit 就是传输的 execute。
-    execute: (envelope: CommandEnvelope): Promise<CommandReceipt> => service.submit(envelope),
+    execute: (envelope: BackendCommandEnvelope): Promise<CommandReceipt> => service.submit(envelope),
     streams: (runId) => service.streams(),
     close: () => service.close(),
   };

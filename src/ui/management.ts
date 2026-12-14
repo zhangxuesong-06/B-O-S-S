@@ -9,8 +9,8 @@
 import type { RequestRef } from "../core/contracts.js";
 import { requestKey } from "../core/validate.js";
 import type {
-  AttemptRoute,
-  BackendCommand,
+  AttemptTarget,
+  ClientCommand,
   FrontendCapability,
 } from "../frontend/contracts.js";
 import type { UiAction, UiPane, ViewState } from "./transcript.js";
@@ -79,7 +79,7 @@ const unownedOf = (state: ViewState) => state.unowned ?? [];
 const allows = (pane: UiPane, capability: FrontendCapability): boolean =>
   pane.capabilities === undefined || pane.capabilities.includes(capability);
 
-const attemptRoute = (pane: UiPane): AttemptRoute | null =>
+const attemptRoute = (pane: UiPane): AttemptTarget | null =>
   pane.runId && pane.nodeId && pane.attemptId
     ? {
         runId: pane.runId,
@@ -92,7 +92,7 @@ const attemptRoute = (pane: UiPane): AttemptRoute | null =>
 export function managementCommands(
   state: ViewState,
   action: ManagementAction,
-): BackendCommand[] {
+): ClientCommand[] {
   switch (action.type) {
     case "approve":
     case "reject":

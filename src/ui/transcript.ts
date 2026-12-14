@@ -21,7 +21,8 @@ import {
   type PaneSnapshot,
   type PaneSource,
   type PaneStatus,
-  type RunHeader,
+  type RunSnapshot,
+  type RunStatus,
   type ScreenBuffer,
 } from "../frontend/contracts.js";
 import { terminalBodyLines } from "../frontend/terminal-pane.js";
@@ -87,7 +88,7 @@ export interface ViewState {
   focus: "transcript" | "management";
   revision: number;
   /** 运行头部：状态、工作区、Lead、成员模型与未决请求数。 */
-  run?: RunHeader | null;
+  run?: RunSnapshot | null;
   /** 视图最后一次应用的后端事件序号。 */
   lastSeq?: number;
   /**
@@ -173,14 +174,14 @@ export type ViewEvent =
     }
   | { type: "terminal.detached"; paneId: string }
   | { type: "pane.screen"; paneId: string; screen: ScreenBuffer }
-  | { type: "run.status"; status: string; unresolvedRequests?: number; reason?: string | null }
+  | { type: "run.status"; status: RunStatus; unresolvedRequests?: number; reason?: string | null }
     | {
       /** 一次新运行被后端启动；头部由后端给出，前端只登记未决请求。 */
       type: "run.started";
       runId: string;
       graphId?: string;
       revision?: number;
-      status: string;
+      status: RunStatus;
       pendingRequests: Array<{ request: RequestRef; text: string; command: string | null }>;
       createdAt?: string;
       mode?: "live" | "synthetic" | "team";
@@ -193,7 +194,7 @@ export type ViewEvent =
 
 export function createViewState(
   panes: UiPane[],
-  run: RunHeader | null = null,
+  run: RunSnapshot | null = null,
 ): ViewState {
   return {
     panes,
@@ -274,16 +275,25 @@ const totalPending = (state: ViewState): number =>
   unownedOf(state).length;
 
 /** 还没有运行头部时的占位头部；启动事件会补上标识、状态与图信息。 */
-const emptyRunHeader = (): RunHeader => ({
+const emptyRunSnapshot = (): RunSnapshot => ({
   runId: "",
   graphId: "",
   revision: 0,
-  status: "",
-  workspace: "",
+  // 还没有运行：状态用契约允许的最早一档，未决数从 0 起，workspace 无证据。
+  // 契约的 RunStatus 不接受空串，unresolvedRequests 也不接受 null。
+  status: "starting",
+  workspace: null,
   lead: null,
   member: null,
-  unresolvedRequests: null,
+  unresolvedRequests: 0,
   mode: "live",
+  // 契约的 RunSnapshot 这六项也是必填；还没有运行时按"无证据"填。
+  graphRevision: 0,
+  createdAt: "",
+  viewPath: null,
+  verification: null,
+  reason: null,
+  team: null,
 });
 
 /** 未决请求的归属：某个窗格，或管理区里没有窗格的条目。 */
@@ -387,7 +397,7 @@ export function reduceView(state: ViewState, event: ViewEvent): ViewState {
     }
     next.unowned = kept;
     next.run = {
-      ...(next.run ?? emptyRunHeader()),
+      ...(next.run ?? emptyRunSnapshot()),
       runId: event.runId,
       status: event.status,
       ...(event.graphId !== undefined ? { graphId: event.graphId } : {}),
@@ -566,6 +576,21 @@ export function reduceView(state: ViewState, event: ViewEvent): ViewState {
   }
 }
 
+/** 契约的运行状态；事件 payload 里的状态是未知来源，先收窄再写进视图。 */
+const RUN_STATUSES: ReadonlySet<string> = new Set([
+  "starting",
+  "running",
+  "awaiting_user",
+  "paused",
+  "completed",
+  "failed",
+  "blocked",
+  "cancelled",
+]);
+
+const asRunStatus = (value: unknown): RunStatus | null =>
+  typeof value === "string" && RUN_STATUSES.has(value) ? (value as RunStatus) : null;
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -587,20 +612,25 @@ export function applyBackendEvent(
   const payload = event.payload;
   const paneId = asText(payload.paneId);
   switch (event.kind) {
-    case "run.status":
-      if (!state.run || typeof payload.status !== "string") return state;
+    case "run.status": {
+      // 状态来自未知来源的 payload：先收窄到契约允许的值，认不出就不改。
+      const status = asRunStatus(payload.status);
+      if (!state.run || status === null) return state;
       return reduceView(state, {
         type: "run.status",
-        status: payload.status,
+        status,
         ...(typeof payload.unresolvedRequests === "number"
           ? { unresolvedRequests: payload.unresolvedRequests }
           : {}),
         ...("reason" in payload ? { reason: payload.reason as string | null } : {}),
       });
-    case "run.finished":
+    }
+    case "run.finished": {
       // 运行结束不改管理区：未决请求只由决定或过期事件移出。
-      if (!state.run || typeof payload.status !== "string") return state;
-      return reduceView(state, { type: "run.status", status: payload.status });
+      const status = asRunStatus(payload.status);
+      if (!state.run || status === null) return state;
+      return reduceView(state, { type: "run.status", status });
+    }
     case "run.started": {
       // 两种形状都认：真服务发扁平的 { runId, graphId, revision, status }，
       // 过渡桥接与既有夹具发嵌套的 { run: {...} }。只认一种会让另一种的
@@ -609,7 +639,10 @@ export function applyBackendEvent(
       const started = (
         typeof nested === "object" && nested !== null ? nested : payload
       ) as Record<string, unknown>;
-      if (!nonEmpty(started.runId) || typeof started.status !== "string") return state;
+      // 状态必须收窄到契约允许的值：认不出就不产生起始行，而不是把任意字符串
+      // 写进视图。
+      const status = asRunStatus(started.status);
+      if (!nonEmpty(started.runId) || status === null) return state;
       const pendingRequests = Array.isArray(started.pendingRequests)
         ? started.pendingRequests.filter(
             (entry): entry is { request: RequestRef; text: string; command: string | null } =>
@@ -622,7 +655,7 @@ export function applyBackendEvent(
       return reduceView(state, {
         type: "run.started",
         runId: started.runId,
-        status: started.status,
+        status,
         pendingRequests,
         ...(typeof started.graphId === "string" ? { graphId: started.graphId } : {}),
         ...(typeof started.revision === "number" ? { revision: started.revision } : {}),

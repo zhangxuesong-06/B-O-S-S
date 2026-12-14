@@ -11,10 +11,10 @@ import { requestKey } from "../core/validate.js";
 import { listApprovals } from "../ui/management.js";
 import { renderView, type ViewState } from "../ui/transcript.js";
 import type {
-  BackendCommand,
+  ClientCommand,
   BackendSnapshot,
-  CommandReceipt,
-  RunHeader,
+  ClientReceipt,
+  RunSnapshot,
 } from "./contracts.js";
 import type { FrontendClient } from "./client.js";
 
@@ -216,7 +216,7 @@ const headerLine = (view: ViewState): StartedRunLine | null => {
  */
 export async function startRun(
   client: FrontendClient,
-  command: BackendCommand & { type: "run.start" },
+  command: ClientCommand & { type: "run.start" },
   onStarted: (run: StartedRunLine) => void | Promise<void>,
   timeoutMs = 600_000,
 ): Promise<StartRunOutcome> {
@@ -309,7 +309,7 @@ export async function startRun(
 
 /** 把后端快照投影成 `run watch` 的旧形状。 */
 export function legacyWatch(snapshot: BackendSnapshot): LegacyWatch {
-  const run: RunHeader | null = snapshot.run;
+  const run: RunSnapshot | null = snapshot.run;
   if (!run) throw new Error("no run to watch");
   const frame = renderView(
     {
@@ -375,14 +375,14 @@ export function legacyWatch(snapshot: BackendSnapshot): LegacyWatch {
         text: request.text,
         command: request.command,
       })),
-    daemonCount: snapshot.project.daemonCount ?? 1,
+    // 契约不携带后台实例计数；本机单实例语义下恒为 1。
+    daemonCount: 1,
     // team 用 null 表达"没有团队证据"，不能靠真值判断省略：省略会让客户端
     // 分不清"没有证据"与"这个投影没带这一项"。
     team: run.team ?? null,
   };
   if (run.reason) watched.reason = run.reason;
   if (run.mode) watched.mode = run.mode;
-  if (run.daemonInstanceId) watched.daemonInstanceId = run.daemonInstanceId;
   if (run.verification) watched.verification = run.verification;
   if (snapshot.panes.length > 0) {
     watched.view = {
@@ -472,7 +472,7 @@ export async function decideDelivery(
   runId: string,
   prompt: Prompt,
   autoApprove = false,
-): Promise<CommandReceipt | null> {
+): Promise<ClientReceipt | null> {
   const delivery = client.snapshot.delivery;
   if (!delivery || delivery.status !== "pending") return null;
   const approved =

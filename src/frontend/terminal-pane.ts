@@ -8,7 +8,7 @@
 
 import type { Size } from "../ui/layout.js";
 import type {
-  BackendCommand,
+  ClientCommand,
   BackendEvent,
   FrontendCapability,
   PaneAttach,
@@ -144,7 +144,7 @@ export function reduceTerminalPane(
 export function terminalCommands(
   state: TerminalPaneState,
   action: TerminalAction,
-): BackendCommand[] {
+): ClientCommand[] {
   const base = { runId: state.runId, paneId: state.paneId };
   const canObserve = state.capabilities.includes("observe");
   const canTakeover = state.capabilities.includes("takeover");
