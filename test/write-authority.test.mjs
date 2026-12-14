@@ -122,3 +122,34 @@ test("a_verified_config_keeps_its_write_scopes", () => {
   );
   assert.deepEqual(assignment.writeScopes, ["src"]);
 });
+
+test("a_probe_that_never_ran_is_unverified_not_read_only", () => {
+  // `qualifyScope` 在"宿主不存在"与"探测跑了但边界不成立"两种情况下都返回
+  // `verified: false`。只看 `verified` 会把前者也降级——那会让没有原生宿主
+  // 支持的机器写不了任何文件。
+  //
+  // `parentChildTested` 区分两者：没有宿主时为 false，探测真跑过时为 true。
+  const noHost = proof({ verified: false, parentChildTested: false, unverifiedReasons: ["native scope host not found"] });
+  const authority = writeAuthorityFor(config(noHost));
+  assert.equal(authority.kind, "unverified");
+  assert.match(authority.reason, /did not run/);
+
+  // 这一档保持授予——与改动前的行为一致，不让任何机器因为这次改动失去写能力。
+  const assignment = makeAssignment("run_1", 1, node(), config(noHost), "att_1");
+  assert.deepEqual(assignment.writeScopes, ["src"]);
+});
+
+test("a_probe_that_ran_and_failed_downgrades_to_read_only", () => {
+  // 反向：探测确实跑过（parentChildTested true）但边界不成立，必须拦住。
+  const failedProbe = proof({
+    verified: false,
+    parentChildTested: true,
+    unverifiedReasons: ["child process escaped the writable root"],
+  });
+  const authority = writeAuthorityFor(config(failedProbe));
+  assert.equal(authority.kind, "read-only");
+  assert.match(authority.reason, /ran and did not verify/);
+
+  const assignment = makeAssignment("run_1", 1, node(), config(failedProbe), "att_1");
+  assert.deepEqual(assignment.writeScopes, []);
+});

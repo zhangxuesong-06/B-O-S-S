@@ -86,10 +86,12 @@ export function makeAssignment(
  *
  * 所以按能验证的部分执行：
  *
- * - **有证据且未通过**（`verified !== true` 或 `unverifiedReasons` 非空）→
- *   降级为只读。这一档是确定的，必须拦住。
- * - **没有证据** → 保持现状授予（否则产品不可用），但把 `unverified` 标出来，
- *   让调用方能在界面或日志里如实说明"这次写入没有边界证明"。
+ * - **没有证据**（从未探测）→ 保持现状授予，但标 `unverified`。
+ * - **探测没有跑成**（没有原生宿主，`parentChildTested === false`）→ 同样标
+ *   `unverified` 并保持授予：没跑成不等于失败，否则没有宿主支持的机器会写不了
+ *   任何文件。
+ * - **探测跑了且边界不成立**（`parentChildTested === true` 且
+ *   `verified !== true`）→ 降级只读。这一档是确定的，必须拦住。
  *
  * 等 `qualifyScope` 接进探测路径后，第二档应当改为降级或阻塞——那时只要把
  * 下面的 `unverified` 分支改成 `readOnly` 即可，测试里已经钉住了它的语义。
@@ -109,10 +111,22 @@ export const writeAuthorityFor = (config: AssignConfig): WriteAuthority => {
       reason: "no scope proof was produced for this config; the write boundary is not evidenced",
     };
   }
+  // 没有跑成探测 ≠ 探测失败。`qualifyScope` 在"宿主不存在"与"探测跑了但
+  // 边界不成立"两种情况下都返回 `verified: false`，只看 `verified` 会把前者
+  // 也降级——那会让没有原生宿主支持的机器写不了任何文件。
+  //
+  // `parentChildTested` 恰好区分两者：没有宿主时为 false，探测真的跑过时
+  // 为 true（失败也算跑过）。所以：
+  if (proof.parentChildTested !== true) {
+    return {
+      kind: "unverified",
+      reason: "the scope probe did not run (no native host); the write boundary is not evidenced",
+    };
+  }
   if (proof.verified !== true) {
     return {
       kind: "read-only",
-      reason: `scope proof is not verified: ${
+      reason: `scope probe ran and did not verify the boundary: ${
         proof.unverifiedReasons?.join("; ") || proof.enforcedBy || "unknown reason"
       }`,
     };
