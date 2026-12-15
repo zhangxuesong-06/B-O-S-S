@@ -23,6 +23,7 @@ import {
   selectAgent,
   summarize,
 } from "./agents.js";
+import { chooseFromList, createKeyReader, keyPickAvailable, type KeyReader } from "./key-pick.js";
 import { discoverModels, type ModelProvider } from "./model-catalog.js";
 import { loadProjectState, rememberWorkspace, type ProjectState } from "./settings.js";
 
@@ -48,14 +49,102 @@ const printAgents = (agents: Array<{ candidate: Candidate; launchable: boolean }
   });
 };
 
-/** 从模型目录中选模型；返回 null 表示用工具默认。 */
+/** 一级选择的结果：选中、取消（返回上一级/用默认）、或要求手输。 */
+type PickOutcome<T> =
+  | { kind: "value"; value: T }
+  | { kind: "cancel" }
+  | { kind: "manual" };
+
+/**
+ * 一级选择：有按键读取器就按键选，否则走原来的数字输入。
+ *
+ * 两条路径的语义必须一致——`"0"` 是取消、`"m"` 是手输完整模型 ID。按键路径没有
+ * `"m"`（它要的是一次按键、不是文本），所以 `m` 只在数字路径可用。
+ *
+ * `acceptsNames`：这一级的取值除了序号还可以直接写值本身（强度级的变体名）。
+ * 不开这个开关时，非数字输入会被当成序号夹到范围内——那是"悄悄给了一个用户
+ * 没选的值"。
+ */
+const pick = async <T>(
+  keys: KeyReader | undefined,
+  prompt: WizardPrompt,
+  options: {
+    title: string;
+    items: string[];
+    values: T[];
+    question: string;
+    fallback: string;
+    /** 取值可直接写值本身（强度级的变体名）。 */
+    acceptsNames?: boolean;
+  },
+): Promise<PickOutcome<T>> => {
+  if (keys) {
+    const picked = await chooseFromList(keys, {
+      title: options.title,
+      items: options.items,
+      values: options.values,
+      hint: "单键选择 / 方向键 + 回车 / Ctrl+C 取消",
+    });
+    return picked.index < 0
+      ? { kind: "cancel" }
+      : { kind: "value", value: picked.value as T };
+  }
+  options.items.forEach((text, index) => {
+    console.log(`  ${index + 1}. ${text}`);
+  });
+  const answer = await prompt(options.question, options.fallback);
+  if (answer === "0") return { kind: "cancel" };
+  if (answer.toLowerCase() === "m") return { kind: "manual" };
+  if (options.acceptsNames && options.values.includes(answer as T)) {
+    return { kind: "value", value: answer as T };
+  }
+  const index = Math.min(
+    Math.max(Number(answer) || 1, 1),
+    options.items.length,
+  ) - 1;
+  return { kind: "value", value: options.values[index] as T };
+};
+
+/** 手输完整模型 ID；回车即用工具默认。 */
+const manualModel = async (prompt: WizardPrompt): Promise<string | null> => {
+  const manual = await prompt("输入完整模型 ID（可带 #强度）：", "");
+  return manual || null;
+};
+
+/**
+ * 从模型目录中选模型；返回 null 表示用工具默认。
+ *
+ * `keys` 给出时，供应商 / 模型 / 强度三级都改成**按键直接选**（单键数字立即
+ * 选中，方向键 + 回车确认，Ctrl+C 取消）；没有 `keys`（非 TTY、`--yes`、测试
+ * 注入的 prompt）时仍走原来的"输入数字再回车"。
+ *
+ * 按键路径不做的事：手输模型 ID（`m`）只在数字路径里可用——它要的是一行文本，
+ * 不是一次按键。
+ */
 const chooseModel = async (
   product: string,
   executable: string,
   prompt: WizardPrompt,
+  /** 按键读取器工厂；目录确认非空后才调用——目录为空要走 `prompt` 读文本，raw mode 下那会坏。 */
+  makeKeys?: () => KeyReader,
 ): Promise<string | null> => {
   if (!executable) return null;
   const catalog = await discoverModels({ product, executable });
+  return chooseFromCatalog(product, catalog, prompt, makeKeys);
+};
+
+/**
+ * 在已知目录里选模型。
+ *
+ * 与 `chooseModel` 分开是为了可测：目录发现要跑真实进程（`opencode models`），
+ * 而三级选择的语义（`0` 取消、`m` 手输、强度可输变体名）不该依赖本机装了什么。
+ */
+export const chooseFromCatalog = async (
+  product: string,
+  catalog: ModelProvider[],
+  prompt: WizardPrompt,
+  makeKeys?: () => KeyReader,
+): Promise<string | null> => {
   if (catalog.length === 0) {
     console.log("");
     console.log("该 Agent 未提供可枚举的模型列表。");
@@ -67,62 +156,87 @@ const chooseModel = async (
   }
   console.log("");
   console.log(`${product} 可用模型（来自工具自身配置）：`);
-  for (;;) {
-    catalog.forEach((provider, index) => {
-      console.log(
-        `  ${index + 1}. ${provider.name} (${provider.id}) — ${provider.models.length} 个模型`,
+  // 目录确认非空才建读取器：raw mode 下 `prompt` 读不了一行文本。
+  const keys = makeKeys?.();
+  try {
+    for (;;) {
+      const provider = await pick(
+        keys,
+        prompt,
+        {
+          title: "选择供应商",
+          items: catalog.map(
+            (entry) => `${entry.name} (${entry.id}) — ${entry.models.length} 个模型`,
+          ),
+          values: catalog,
+          question: `选择供应商 [1-${catalog.length}]（0 使用工具默认，m 手动输入）：`,
+          fallback: "1",
+        },
       );
-    });
-    const providerPick = await prompt(
-      `选择供应商 [1-${catalog.length}]（0 使用工具默认，m 手动输入）：`,
-      "1",
-    );
-    if (providerPick === "0") return null;
-    if (providerPick.toLowerCase() === "m") {
-      const manual = await prompt("输入完整模型 ID（可带 #强度）：", "");
-      return manual || null;
+      // 供应商级取消 = 用工具默认。
+      if (provider.kind === "cancel") return null;
+      if (provider.kind === "manual") return manualModel(prompt);
+      const chosenProvider = provider.value;
+      console.log("");
+      console.log(`${chosenProvider.name} 的模型：`);
+      const model = await pick(
+        keys,
+        prompt,
+        {
+          title: `${chosenProvider.name} 的模型`,
+          items: chosenProvider.models.map((entry) => {
+            const strength =
+              entry.variants.length > 0
+                ? `  强度：${entry.variants.join("/")}`
+                : entry.reasoning.length > 0
+                  ? `  强度：${entry.reasoning.join("/")}`
+                  : "";
+            return `${entry.name}  [${entry.id}]${strength}`;
+          }),
+          values: chosenProvider.models,
+          question: `选择模型 [1-${chosenProvider.models.length}]（0 返回供应商，m 手动输入）：`,
+          fallback: "1",
+        },
+      );
+      // 模型级取消 = 回到供应商；手输 = 直接采用。
+      if (model.kind === "cancel") continue;
+      if (model.kind === "manual") return manualModel(prompt);
+      const chosenModel = model.value;
+      const variants =
+        chosenModel.variants.length > 0 ? chosenModel.variants : chosenModel.reasoning;
+      if (variants.length === 0) return chosenModel.id;
+      const defaultVariant = variants.includes("high") ? "high" : variants[0]!;
+      const chosen = await pick(
+        keys,
+        prompt,
+        {
+          title: "选择思考强度",
+          items: variants,
+          values: variants,
+          question: `选择思考强度 [1-${variants.length}]（默认 ${defaultVariant}）：`,
+          fallback: defaultVariant,
+          // 原来允许直接输入变体名（`variants.includes(variantPick)`），不能退化成
+          // "必须输序号"——非数字输入被当序号夹到范围内，等于悄悄给了用户没选的值。
+          acceptsNames: true,
+        },
+      );
+      // 强度级没有"返回上一级"：取消即用默认强度。
+      if (chosen.kind === "cancel") return `${chosenModel.id}#${defaultVariant}`;
+      if (chosen.kind === "manual") {
+        const answer = await prompt(
+          `选择思考强度 [1-${variants.length}]（默认 ${defaultVariant}）：`,
+          defaultVariant,
+        );
+        const variant = variants.includes(answer)
+          ? answer
+          : variants[Math.min(Math.max(Number(answer) || 1, 1), variants.length) - 1]!;
+        return `${chosenModel.id}#${variant}`;
+      }
+      return `${chosenModel.id}#${chosen.value}`;
     }
-    const providerIndex =
-      Math.min(Math.max(Number(providerPick) || 1, 1), catalog.length) - 1;
-    const provider = catalog[providerIndex] as ModelProvider;
-    console.log("");
-    console.log(`${provider.name} 的模型：`);
-    provider.models.forEach((model, index) => {
-      const strength =
-        model.variants.length > 0
-          ? `  强度：${model.variants.join("/")}`
-          : model.reasoning.length > 0
-            ? `  强度：${model.reasoning.join("/")}`
-            : "";
-      console.log(`  ${index + 1}. ${model.name}  [${model.id}]${strength}`);
-    });
-    const modelPick = await prompt(
-      `选择模型 [1-${provider.models.length}]（0 返回供应商，m 手动输入）：`,
-      "1",
-    );
-    if (modelPick === "0") continue;
-    if (modelPick.toLowerCase() === "m") {
-      const manual = await prompt("输入完整模型 ID（可带 #强度）：", "");
-      return manual || null;
-    }
-    const modelIndex =
-      Math.min(Math.max(Number(modelPick) || 1, 1), provider.models.length) - 1;
-    const model = provider.models[modelIndex]!;
-    const variants = model.variants.length > 0 ? model.variants : model.reasoning;
-    if (variants.length === 0) return model.id;
-    console.log("");
-    variants.forEach((variant, index) => {
-      console.log(`  ${index + 1}. ${variant}`);
-    });
-    const defaultVariant = variants.includes("high") ? "high" : variants[0]!;
-    const variantPick = await prompt(
-      `选择思考强度 [1-${variants.length}]（默认 ${defaultVariant}）：`,
-      defaultVariant,
-    );
-    const variant = variants.includes(variantPick)
-      ? variantPick
-      : variants[Math.min(Math.max(Number(variantPick) || 1, 1), variants.length) - 1]!;
-    return `${model.id}#${variant}`;
+  } finally {
+    // 必须归还 raw mode：残留会让后面的 `prompt` 读不到输入。
+    keys?.close();
   }
 };
 
@@ -254,6 +368,11 @@ export async function runSetup(options: SetupOptions = {}): Promise<void> {
         member.candidate.product,
         memberSummary.entry ?? "",
         prompt,
+        // 只有真实 TTY 且非 `--yes` 才按键选择；其余情况一律走数字输入，
+        // 否则会打穿无人值守与既有测试。工厂延迟到目录确认非空才调用。
+        keyPickAvailable({ input: process.stdin, yes: options.yes })
+          ? () => createKeyReader(process.stdin)
+          : undefined,
       ));
 
     const workspace = options.workspace
