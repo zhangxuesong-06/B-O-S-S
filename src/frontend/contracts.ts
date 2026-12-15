@@ -119,7 +119,14 @@ export type ClientCommand =
   | { type: "run.pause" | "run.resume" | "run.cancel"; runId: string; commandId?: string }
   | { type: "request.approve" | "request.deny"; runId: string; request: RequestRef; commandId?: string }
   | { type: "request.answer"; runId: string; request: RequestRef; text: string; commandId?: string }
-  | ({ type: "attempt.stop" | "attempt.retry" | "member.revoke" } & AttemptTarget & { commandId?: string })
+  // attempt.stop 不需要窗格：运行 + 节点 + 尝试已唯一定位它。给了 paneId 仍会被
+  // 后端核对（交叉验证）。attempt.retry / member.* 仍要窗格——重试按窗格的 retry
+  // 能力把关。
+  | ({ type: "attempt.stop" } & Omit<AttemptTarget, "paneId"> & {
+      paneId?: string;
+      commandId?: string;
+    })
+  | ({ type: "attempt.retry" | "member.revoke" } & AttemptTarget & { commandId?: string })
   | ({ type: "member.input.enable" } & AttemptTarget & { enabled: boolean; commandId?: string })
   | ({ type: "member.send" } & AttemptTarget & { text: string; commandId?: string })
   | { type: "terminal.attach" | "terminal.detach"; runId: string; paneId: string; commandId?: string }
@@ -257,7 +264,13 @@ export function assertCommandRoutable(command: ClientCommand): void {
     case "member.revoke":
     case "member.input.enable":
     case "member.send": {
-      for (const field of ["runId", "nodeId", "attemptId", "paneId"] as const) {
+      // attempt.stop 不需要窗格：运行 + 节点 + 尝试已唯一定位它（后端给了
+      // paneId 时才交叉核对）。其余几条仍要窗格——重试按窗格的 retry 能力把关。
+      const fields =
+        type === "attempt.stop"
+          ? (["runId", "nodeId", "attemptId"] as const)
+          : (["runId", "nodeId", "attemptId", "paneId"] as const);
+      for (const field of fields) {
         requireText(type, field, command[field]);
       }
       if (command.type === "member.send") requireText(type, "text", command.text);
