@@ -11,6 +11,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 
 import { ACCEPTANCE_SCENARIOS } from "../../dist/app/acceptance.js";
+import { ARCHITECTURE_SCENARIOS } from "../../dist/app/release-audit.js";
 
 const readJson = async (file) => {
   try {
@@ -70,4 +71,38 @@ export async function evidenceCoverage(evidenceRoot) {
       (id) => !present.includes(id),
     ),
   };
+}
+
+/**
+ * 架构验收行（Task 9）的装配：`<evidenceRoot>/ARCH/<id>/report.json`。
+ * 证据规则与 T26 行相同；行上没有 required 字段，由调用方（模板）决定。
+ */
+export async function collectArchitectureRows(evidenceRoot, options = {}) {
+  const root = path.resolve(evidenceRoot, "ARCH");
+  const rows = [];
+  for (const scenario of ARCHITECTURE_SCENARIOS) {
+    const reportPath = path.join(root, scenario.id, "report.json");
+    const report = existsSync(reportPath) ? await readJson(reportPath) : null;
+    const evidence = [];
+    if (report) {
+      const live = report.live === true && report.testOnly !== true;
+      evidence.push({
+        ref: path.relative(evidenceRoot, reportPath).replace(/\\/g, "/"),
+        mode: live ? "live" : report.testOnly === true ? "synthetic" : "replay",
+        buildHash: String(report.buildHash ?? options.buildHash ?? ""),
+        ...(report.testOnly === true ? { testOnly: true } : {}),
+        ...(report.recordedAt ? { recordedAt: report.recordedAt } : {}),
+      });
+    }
+    rows.push({
+      id: scenario.id,
+      status: report ? (report.status ?? "blocked") : "blocked",
+      evidence,
+      ...(options.required?.[scenario.id] !== undefined
+        ? { required: options.required[scenario.id] }
+        : {}),
+      ...(report ? {} : { note: "证据目录里没有该验收项" }),
+    });
+  }
+  return rows;
 }

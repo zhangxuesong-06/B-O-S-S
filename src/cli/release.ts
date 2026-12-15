@@ -36,6 +36,7 @@ export async function auditReleasePackage(
     build?: { zipSha256?: string; version?: string; signed?: boolean };
     environment?: ReleaseAuditInput["environment"];
     rows?: AcceptanceRow[];
+    architectureRows?: ReleaseAuditInput["architectureRows"];
   };
   if (!Array.isArray(parsed.rows)) {
     throw new Error("acceptance file has no rows array");
@@ -67,6 +68,9 @@ export async function auditReleasePackage(
       signed: parsed.build?.signed === true,
     },
     rows: parsed.rows,
+    ...(parsed.architectureRows
+      ? { architectureRows: parsed.architectureRows }
+      : {}),
     ...(hashMismatch ? { declaredBuildHash: declaredHash } : {}),
     environment: parsed.environment,
   });

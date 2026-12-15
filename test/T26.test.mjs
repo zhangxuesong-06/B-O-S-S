@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 import { ACCEPTANCE_SCENARIOS } from "../dist/app/acceptance.js";
 import {
   ACCEPTANCE_IDS,
+  ARCHITECTURE_ACCEPTANCE_IDS,
   auditRelease,
   buildHashOf,
 } from "../dist/app/release-audit.js";
@@ -263,15 +264,34 @@ test("acceptance_template_is_not_evidence", async () => {
   );
   assert.ok(template.rows.every((row) => row.evidence.length === 0));
 
+  // 架构验收行（Task 9）：4 行；结构化两项必需，终端两项依赖 Task 7 不阻塞。
+  assert.equal(template.architectureRows.length, 4);
+  assert.deepEqual(
+    template.architectureRows.map((row) => row.id),
+    [...ARCHITECTURE_ACCEPTANCE_IDS],
+  );
+  assert.ok(template.architectureRows.every((row) => row.evidence.length === 0));
+  assert.deepEqual(
+    template.architectureRows
+      .filter((row) => row.required !== false)
+      .map((row) => row.id),
+    ["snapshot-reload", "command-authorization"],
+  );
+
   const report = auditRelease({
     build: template.build,
     rows: template.rows,
+    architectureRows: template.architectureRows,
     environment: template.environment,
   });
   // 表齐了但没有任何真实证据：结论是“不能发布”，不是“待补表”。
+  // 16 项 T26 + 2 项必需架构行 = 18 条阻塞项。
   assert.equal(report.conclusion, "not-ready");
   assert.equal(report.allSixteenAccountedFor, true);
-  assert.equal(report.blockers.length, 16);
+  assert.equal(report.blockers.length, 18);
+  assert.equal(report.architecture.rows.length, 4);
+  assert.equal(report.architecture.ok, false);
+  assert.equal(report.architecture.blockers.length, 2);
   assert.equal(report.liveEvidenceOk, false);
   assert.equal(report.buildHash, "");
 
@@ -362,15 +382,47 @@ test("release_audit_uses_the_actual_zip_bytes", async () => {
     /cannot|ENOENT/i,
   );
 
+  // 带 architectureRows 的验收表（Task 9）：CLI 原样透传，必需架构行阻塞。
+  const architectureAcceptance = path.join(root, "acceptance-architecture.json");
+  await writeFile(
+    architectureAcceptance,
+    JSON.stringify({
+      build: { zipSha256: actualHash, version: "0.1.0", signed: false },
+      rows: fullRows().map((row) => ({
+        ...row,
+        evidence: row.evidence.map((e) => ({ ...e, buildHash: actualHash })),
+      })),
+      architectureRows: [
+        {
+          id: "snapshot-reload",
+          status: "blocked",
+          required: true,
+          evidence: [],
+          note: "待实跑",
+        },
+      ],
+    }),
+    "utf8",
+  );
+  const withArchitecture = await auditReleasePackage({
+    acceptance: architectureAcceptance,
+    zip: zipPath,
+  });
+  assert.notEqual(withArchitecture.report.architecture, null);
+  assert.equal(withArchitecture.report.architecture.ok, false);
+  assert.equal(withArchitecture.report.conclusion, "not-ready");
+
   const actual = {
     usesActualZipBytes: ok.report.buildHash === actualHash,
     reportsMismatch: mismatched.hashMismatch === true,
     mismatchBlocksRelease: mismatched.report.conclusion === "not-ready",
+    architectureRowsPassedThrough: withArchitecture.report.architecture !== null,
   };
   assert.deepEqual(actual, {
     usesActualZipBytes: true,
     reportsMismatch: true,
     mismatchBlocksRelease: true,
+    architectureRowsPassedThrough: true,
   });
   console.log(resultLine("release_audit_uses_the_actual_zip_bytes", actual, actual));
 });
@@ -470,4 +522,131 @@ test("evidence_tool_records_live_and_replay_truthfully", async () => {
     replayMode: "replay",
   });
   console.log(resultLine("evidence_tool_records_live_and_replay_truthfully", actual, actual));
+});
+
+test("architecture_acceptance_rows_use_the_same_evidence_rules", async () => {
+  const { mkdtemp, writeFile, readFile: read, rm } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const crypto = await import("node:crypto");
+  const { collectArchitectureRows } = await import("./scenarios/release-audit.mjs");
+
+  const architecture = (id, overrides = {}) => ({
+    id,
+    status: "pass",
+    required: true,
+    evidence: [{ ref: `ARCH/${id}/report.json`, mode: "live", buildHash: BUILD }],
+    ...overrides,
+  });
+  const FULL_ARCH = ARCHITECTURE_ACCEPTANCE_IDS.map((id) => architecture(id));
+
+  // 1. 16 项 T26 全 live + 4 项架构行 live：ready。
+  const ready = auditRelease({
+    build: { zipSha256: BUILD, version: "0.1.0", signed: false },
+    rows: fullRows(),
+    architectureRows: FULL_ARCH,
+  });
+  assert.equal(ready.conclusion, "ready");
+  assert.equal(ready.architecture.ok, true);
+  assert.deepEqual(ready.architecture.missingIds, []);
+  assert.equal(ready.architecture.rows.length, 4);
+  assert.equal(ready.architecture.rows[0].title.includes("快照重载"), true);
+
+  // 2. 验收表没带架构行时报告没有这一节，结论不受影响（旧 T26 表照常可用）。
+  const legacy = auditRelease({
+    build: { zipSha256: BUILD, version: "0.1.0", signed: false },
+    rows: fullRows(),
+  });
+  assert.equal(legacy.architecture, null);
+  assert.equal(legacy.conclusion, "ready");
+
+  // 3. 必需的架构行自报 pass 却没有可用证据：阻塞，且说明原因。
+  for (const bad of [
+    { evidence: [] },
+    { evidence: [{ ref: "ARCH/snapshot-reload/replay.json", mode: "replay", buildHash: BUILD }] },
+    { evidence: [{ ref: "ARCH/snapshot-reload/report.json", mode: "live", buildHash: OTHER_BUILD }] },
+    { evidence: [{ ref: "ARCH/snapshot-reload/report.json", mode: "live", buildHash: BUILD, testOnly: true }] },
+  ]) {
+    const report = auditRelease({
+      build: { zipSha256: BUILD, version: "0.1.0", signed: false },
+      rows: fullRows(),
+      architectureRows: FULL_ARCH.map((row) =>
+        row.id === "snapshot-reload" ? { ...row, ...bad } : row,
+      ),
+    });
+    assert.equal(report.conclusion, "not-ready");
+    assert.equal(report.architecture.ok, false);
+    assert.equal(
+      report.architecture.rows.find((row) => row.id === "snapshot-reload").effective,
+      "blocked",
+    );
+    assert.ok(report.blockers.some((line) => line.startsWith("架构验收 snapshot-reload")));
+  }
+
+  // 4. 可选架构行（依赖 Task 7 的终端两项）blocked 不阻塞；缺行仍阻塞。
+  const optionalBlocked = auditRelease({
+    build: { zipSha256: BUILD, version: "0.1.0", signed: false },
+    rows: fullRows(),
+    architectureRows: FULL_ARCH.map((row) =>
+      row.id === "manual-takeover"
+        ? { ...row, required: false, status: "blocked", evidence: [] }
+        : row,
+    ),
+  });
+  assert.equal(optionalBlocked.conclusion, "ready");
+  assert.equal(optionalBlocked.architecture.ok, true);
+  assert.equal(optionalBlocked.architecture.rows.find((row) => row.id === "manual-takeover").required, false);
+
+  const missing = auditRelease({
+    build: { zipSha256: BUILD, version: "0.1.0", signed: false },
+    rows: fullRows(),
+    architectureRows: FULL_ARCH.filter((row) => row.id !== "manual-takeover"),
+  });
+  assert.equal(missing.conclusion, "not-ready");
+  assert.deepEqual(missing.architecture.missingIds, ["manual-takeover"]);
+  assert.ok(missing.architecture.blockers.some((line) => line.includes("manual-takeover")));
+
+  // 5. 证据工具认架构 id，写到 ARCH/<id>/report.json；装配函数读回同一份格式。
+  const root = await mkdtemp(path.join(os.tmpdir(), "boss-arch-evidence-"));
+  try {
+    const zip = path.join(root, "pkg.zip");
+    await writeFile(zip, Buffer.from("fake-zip", "utf8"));
+    const hash = crypto.createHash("sha256").update(Buffer.from("fake-zip", "utf8")).digest("hex");
+    execFileSync(
+      process.execPath,
+      ["tools/t26-evidence.mjs", "--id", "snapshot-reload", "--status", "pass", "--zip", zip, "--root", root],
+      { encoding: "utf8" },
+    );
+    const report = JSON.parse(await read(path.join(root, "ARCH", "snapshot-reload", "report.json"), "utf8"));
+    assert.equal(report.live, true);
+    assert.equal(report.buildHash, hash);
+
+    const collected = await collectArchitectureRows(root);
+    const snapshotRow = collected.find((row) => row.id === "snapshot-reload");
+    assert.equal(snapshotRow.status, "pass");
+    assert.equal(snapshotRow.evidence[0].mode, "live");
+    assert.equal(snapshotRow.evidence[0].ref, "ARCH/snapshot-reload/report.json");
+    const assembled = auditRelease({
+      build: { zipSha256: hash, version: "0.1.0", signed: false },
+      rows: fullRows().map((row) => ({
+        ...row,
+        evidence: row.evidence.map((e) => ({ ...e, buildHash: hash })),
+      })),
+      architectureRows: collected.map((row) =>
+        row.id === "snapshot-reload" ? row : { ...row, required: false },
+      ),
+    });
+    assert.equal(assembled.conclusion, "ready");
+    assert.equal(
+      assembled.architecture.rows.find((row) => row.id === "snapshot-reload").effective,
+      "pass",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+
+  console.log(
+    resultLine("architecture_acceptance_rows_use_the_same_evidence_rules", { ok: true }, { ok: true }),
+  );
 });

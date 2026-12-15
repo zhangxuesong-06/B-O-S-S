@@ -16,6 +16,29 @@ export const ACCEPTANCE_IDS = [
 
 export type AcceptanceId = (typeof ACCEPTANCE_IDS)[number];
 
+/**
+ * 前后端架构验收行（Task 9）。
+ *
+ * 这四项不属于 T26 附录 A 的 16 项 Windows 场景，单独成组，但证据规则
+ * 完全相同：live、非 testOnly、且构建哈希与待发布 ZIP 一致。
+ *
+ * `structured-and-terminal-panes` 与 `manual-takeover` 依赖 Task 7 的终端
+ * 宿主（ConPTY）；v0.1 的正式入口是结构化模式，所以模板把它们标为
+ * `required: false`（记录、不阻塞）。终端宿主落地后在模板里改为必需。
+ */
+export const ARCHITECTURE_SCENARIOS = [
+  { id: "snapshot-reload", title: "快照重载：慢客户端被事件缓冲溢出推去重取快照" },
+  { id: "command-authorization", title: "后端命令授权：越权/过期命令由后端拒绝" },
+  { id: "structured-and-terminal-panes", title: "结构化与终端窗格同屏" },
+  { id: "manual-takeover", title: "无法解析的终端提示进入人工接管" },
+] as const;
+
+export type ArchitectureAcceptanceId =
+  (typeof ARCHITECTURE_SCENARIOS)[number]["id"];
+
+export const ARCHITECTURE_ACCEPTANCE_IDS: readonly ArchitectureAcceptanceId[] =
+  ARCHITECTURE_SCENARIOS.map((scenario) => scenario.id);
+
 /** 证据来源：只有 live 能作为发行依据。 */
 export type EvidenceMode = "live" | "replay" | "synthetic" | "missing";
 
@@ -63,10 +86,15 @@ export interface ReleaseAuditInput {
     userProfile?: string;
     note?: string;
   };
+  /**
+   * 架构验收行（Task 9）。给出时与 16 项 T26 行一起审；不给出时报告的
+   * `architecture` 为 null，结论与之前完全一致（旧验收表仍然可用）。
+   */
+  architectureRows?: ArchitectureRowInput[];
 }
 
-export interface AuditedRow {
-  id: AcceptanceId;
+export interface AuditedRowOf<Id extends string | number> {
+  id: Id;
   title: string;
   required: boolean;
   status: AcceptanceStatus;
@@ -77,6 +105,29 @@ export interface AuditedRow {
   rejectedEvidence: Array<{ ref: string; reason: string }>;
 }
 
+export type AuditedRow = AuditedRowOf<AcceptanceId>;
+export type AuditedArchitectureRow = AuditedRowOf<ArchitectureAcceptanceId>;
+
+/** 架构验收行输入：一行一项，证据规则与 T26 行相同。 */
+export interface ArchitectureRowInput {
+  id: ArchitectureAcceptanceId;
+  status: AcceptanceStatus;
+  evidence: AcceptanceEvidence[];
+  /** 缺省为 true；false 表示记录但不阻塞发布（如依赖尚未实现的终端宿主）。 */
+  required?: boolean;
+  note?: string;
+}
+
+/** 架构验收行这一组的审计结果。 */
+export interface ArchitectureAudit {
+  rows: AuditedArchitectureRow[];
+  missingIds: ArchitectureAcceptanceId[];
+  duplicateIds: ArchitectureAcceptanceId[];
+  /** 该组自己的阻塞项（也会并入报告顶层的 blockers）。 */
+  blockers: string[];
+  ok: boolean;
+}
+
 export interface ReleaseReport {
   buildHash: string;
   version: string;
@@ -84,6 +135,8 @@ export interface ReleaseReport {
   generatedAt: string;
   environment: Record<string, unknown>;
   rows: AuditedRow[];
+  /** 架构验收行（Task 9）；验收表没有带这一节时为 null。 */
+  architecture: ArchitectureAudit | null;
   allSixteenAccountedFor: boolean;
   missingIds: number[];
   duplicateIds: number[];
@@ -107,7 +160,19 @@ const isLive = (evidence: AcceptanceEvidence): boolean =>
  * 单项审计：一条证据只有在 live、非 testOnly、且构建哈希一致时才可用。
  * 任一项不满足就如实说明原因，绝不把回放或异构建当作通过。
  */
-export function auditRow(row: AcceptanceRow, build: ReleaseBuild): AuditedRow {
+interface EvidenceAudit {
+  effective: AcceptanceStatus;
+  reasons: string[];
+  usableEvidence: string[];
+  rejectedEvidence: Array<{ ref: string; reason: string }>;
+}
+
+/** 一组证据 + 自报状态 → 扣掉不可用证据后的结论。T26 行与架构行共用。 */
+const auditEvidence = (
+  row: { status: AcceptanceStatus; evidence: AcceptanceEvidence[]; note?: string },
+  required: boolean,
+  build: ReleaseBuild,
+): EvidenceAudit => {
   const expected = normalizeHash(build.zipSha256);
   const reasons: string[] = [];
   const usableEvidence: string[] = [];
@@ -144,21 +209,40 @@ export function auditRow(row: AcceptanceRow, build: ReleaseBuild): AuditedRow {
           : "自报通过，但未附任何证据",
       );
     }
-  } else if (row.status === "blocked" && row.required) {
+  } else if (row.status === "blocked" && required) {
     reasons.push(row.note ?? "必需项尚未完成");
   } else if (row.status === "fail") {
     reasons.push(row.note ?? "该项失败");
   }
 
+  return { effective, reasons, usableEvidence, rejectedEvidence };
+};
+
+export function auditRow(row: AcceptanceRow, build: ReleaseBuild): AuditedRow {
+  const audited = auditEvidence(row, row.required, build);
   return {
     id: row.id,
     title: row.title,
     required: row.required,
     status: row.status,
-    effective,
-    reasons,
-    usableEvidence,
-    rejectedEvidence,
+    ...audited,
+  };
+}
+
+/** 单项架构验收行的审计；规则与 T26 行相同。 */
+export function auditArchitectureRow(
+  row: ArchitectureRowInput,
+  build: ReleaseBuild,
+): AuditedArchitectureRow {
+  const scenario = ARCHITECTURE_SCENARIOS.find((item) => item.id === row.id);
+  const required = row.required ?? true;
+  const audited = auditEvidence(row, required, build);
+  return {
+    id: row.id,
+    title: scenario?.title ?? row.id,
+    required,
+    status: row.status,
+    ...audited,
   };
 }
 
@@ -188,6 +272,62 @@ export function auditRelease(input: ReleaseAuditInput): ReleaseReport {
     return auditRow(row, input.build);
   });
 
+  // 架构验收行（Task 9）：给了才审。缺项、重复、必需项不是 pass 都阻塞。
+  let architecture: ArchitectureAudit | null = null;
+  if (input.architectureRows) {
+    const seenArchitecture = new Map<ArchitectureAcceptanceId, ArchitectureRowInput>();
+    const duplicateArchitecture: ArchitectureAcceptanceId[] = [];
+    for (const row of input.architectureRows) {
+      if (seenArchitecture.has(row.id)) duplicateArchitecture.push(row.id);
+      else seenArchitecture.set(row.id, row);
+    }
+    const missingArchitecture = ARCHITECTURE_SCENARIOS.map(
+      (scenario) => scenario.id,
+    ).filter((id) => !seenArchitecture.has(id));
+    const architectureRows: AuditedArchitectureRow[] = ARCHITECTURE_SCENARIOS.map(
+      (scenario) => {
+        const row = seenArchitecture.get(scenario.id);
+        if (!row) {
+          return {
+            id: scenario.id,
+            title: scenario.title,
+            required: true,
+            status: "blocked" as const,
+            effective: "blocked" as const,
+            reasons: ["验收表缺少该项"],
+            usableEvidence: [],
+            rejectedEvidence: [],
+          };
+        }
+        return auditArchitectureRow(row, input.build);
+      },
+    );
+    const architectureBlockers: string[] = [];
+    for (const row of architectureRows) {
+      if (!row.required) continue;
+      if (row.effective !== "pass") {
+        architectureBlockers.push(
+          `架构验收 ${row.id} ${row.title}：${row.reasons[0] ?? row.effective}`,
+        );
+      }
+    }
+    if (missingArchitecture.length > 0) {
+      architectureBlockers.push(`架构验收表缺少 ${missingArchitecture.join("、")}`);
+    }
+    if (duplicateArchitecture.length > 0) {
+      architectureBlockers.push(
+        `架构验收表重复 ${[...new Set(duplicateArchitecture)].join("、")}`,
+      );
+    }
+    architecture = {
+      rows: architectureRows,
+      missingIds: missingArchitecture,
+      duplicateIds: [...new Set(duplicateArchitecture)],
+      blockers: architectureBlockers,
+      ok: architectureBlockers.length === 0,
+    };
+  }
+
   const blockers: string[] = [];
   const declaredHashMismatch =
     Boolean(input.declaredBuildHash) &&
@@ -211,12 +351,14 @@ export function auditRelease(input: ReleaseAuditInput): ReleaseReport {
   if (duplicateIds.length > 0) {
     blockers.push(`验收表重复第 ${[...new Set(duplicateIds)].join("、")} 项`);
   }
+  if (architecture) blockers.push(...architecture.blockers);
 
   const allSixteenAccountedFor =
     missingIds.length === 0 && duplicateIds.length === 0;
   const liveEvidenceOk =
     !declaredHashMismatch &&
-    rows.every((row) => !row.required || row.effective === "pass");
+    rows.every((row) => !row.required || row.effective === "pass") &&
+    (architecture === null || architecture.ok);
 
   return {
     buildHash: normalizeHash(input.build.zipSha256),
@@ -225,6 +367,7 @@ export function auditRelease(input: ReleaseAuditInput): ReleaseReport {
     generatedAt: new Date().toISOString(),
     environment: { ...(input.environment ?? {}) },
     rows,
+    architecture,
     allSixteenAccountedFor,
     missingIds,
     duplicateIds: [...new Set(duplicateIds)],
