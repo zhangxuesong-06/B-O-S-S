@@ -9,7 +9,7 @@
 > T01–T25 已完成；T26 待实机。写范围与越界拒绝、独立测试验收、运行中同屏、启动失败、未写回 CSV 上追加 TSV（前置门）均已实测；安装包含 VC 运行库、INSTALL.md、T26 手册/自检/证据工具。
 > 前后端架构 Task 6（前端部分）已落地：契约已切到 `src/core/contracts.ts`（`766603c`，前端不再有任何类型定义副本），客户端、视图、终端窗格、`cli-shell.ts`、`run watch` 视图来源、向导走命令均已落地；CLI 三处入口已改走真后端 `createService`（过渡桥接 `bridge.ts` 不再被入口使用）。全量 360 项 347 通过 / 0 失败 / 13 跳过。
 > 后端契约已冻结、Task 1–5 已完成，本分支已按父子顺序拣选其全部内容（按 patch-id 核实）。四个用户动作经真实服务验证通过（动作 3 覆盖到"能构造 → 过校验 → 该拒时如实拒"）。
-> 前端这条线无待办；等后端 Task 5 最后一项（写角色需已验证 ScopeProof）完成后做四个用户动作的真机复验。详见下方最新记录与 `.superpowers/sdd/2026-12-08-frontend-backend-architecture/progress.md`。
+> 前端这条线无待办；等后端 Task 5 最后一项（写角色需已验证 ScopeProof）完成后做四个用户动作的真机复验。详见下方最新记录；四个动作的验证脚本在 `.superpowers/sdd/2026-12-08-frontend-backend-architecture/four-actions.mjs`（台账目录，未提交）。
 
 | 任务 | 状态 | 说明 |
 | --- | --- | --- |
