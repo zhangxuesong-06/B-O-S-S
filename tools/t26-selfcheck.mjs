@@ -95,18 +95,36 @@ add(
 
 // 3. 模板与 Agent 发现（真实入口）。
 const boss = path.join(packageRoot, "boss.cmd");
+/**
+ * 调包内启动器。
+ *
+ * 手册要求解压到**带空格的路径**，而把 boss.cmd 当作独立参数交给
+ * `cmd /c` 时，cmd 会在第一个空格处截断（本机实测：
+ * `'E:\...\Boss' 不是内部或外部命令`，task_templates / agent_discovery 全红）。
+ * 用 `cmd /d /s /c "<整条命令>"` 并打开 windowsVerbatimArguments：/s 会
+ * 剥掉最外层引号，所以整条命令再套一层引号，boss.cmd 自己也加引号。
+ */
+const quoteForCmd = (value) =>
+  /^[A-Za-z0-9_.:\\/=\-]+$/.test(value)
+    ? value
+    : `"${value.replaceAll('"', '""')}"`;
 const runBoss = (args) =>
-  spawnSync("cmd", ["/d", "/s", "/c", boss, ...args], {
-    cwd: project,
-    encoding: "utf8",
-    timeout: 180_000,
-    windowsHide: true,
-    env: {
-      ...process.env,
-      BOSS_DATA_DIR: "",
-      LOCALAPPDATA: path.join(project, "..", `selfcheck-appdata-${process.pid}`),
+  spawnSync(
+    "cmd",
+    ["/d", "/s", "/c", `""${boss}" ${args.map(quoteForCmd).join(" ")}"`],
+    {
+      cwd: project,
+      encoding: "utf8",
+      timeout: 180_000,
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+      env: {
+        ...process.env,
+        BOSS_DATA_DIR: "",
+        LOCALAPPDATA: path.join(project, "..", `selfcheck-appdata-${process.pid}`),
+      },
     },
-  });
+  );
 const created = runBoss([
   "task",
   "create",
