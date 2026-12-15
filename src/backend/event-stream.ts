@@ -21,6 +21,8 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 
 import type {
   BackendEvent,
@@ -54,6 +56,60 @@ export interface EventBufferOptions {
   now?: () => string;
   /** 生成 eventId；默认随机 UUID。测试可注入固定值。 */
   eventId?: () => string;
+  /**
+   * 持久化日志。给出时：启动时从它恢复（序号续接），每条新事件追加进去。
+   *
+   * 没有它时事件流只在内存里——重启后序号从 0 重来、旧事件丢失，客户端带着
+   * 一个 `afterSeq` 重连会读到另一条时间线。
+   */
+  log?: EventLog;
+  /** 恢复时最多保留多少条（缺省用 capacity）。 */
+  restoreLimit?: number;
+}
+
+/**
+ * 事件持久化日志：JSONL 追加文件。
+ *
+ * 同步写：`EventStream.append` 本身是同步的，异步落盘会让"已分配序号"与
+ * "已落盘"之间出现窗口——崩溃时那条事件没了，但序号已经跳过，客户端从此
+ * 缺一块。写失败不抛（调用方是事件路径）：抛会让一次状态变化因为磁盘问题
+ * 整体失败。
+ */
+export class EventLog {
+  readonly path: string;
+
+  constructor(filePath: string) {
+    this.path = filePath;
+  }
+
+  /** 读回全部事件；坏行跳过（崩溃时最后一行可能只写了一半）。 */
+  load(): BackendEvent[] {
+    try {
+      const text = readFileSync(this.path, "utf8");
+      const events: BackendEvent[] = [];
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        try {
+          events.push(JSON.parse(line) as BackendEvent);
+        } catch {
+          // 半截行：崩溃时最后一行没写完。跳过它，前面的事件仍然有效。
+        }
+      }
+      return events.sort((left, right) => left.seq - right.seq);
+    } catch {
+      return [];
+    }
+  }
+
+  append(event: BackendEvent): void {
+    try {
+      mkdirSync(path.dirname(this.path), { recursive: true });
+      appendFileSync(this.path, `${JSON.stringify(event)}\n`, "utf8");
+    } catch {
+      // 写日志失败不改变事件流的结果：内存里的事件仍然有效，
+      // 调用方（状态变化路径）不该因为磁盘问题整条失败。
+    }
+  }
 }
 
 export class EventStream {
@@ -71,10 +127,21 @@ export class EventStream {
    */
   #waiters = new Set<() => void>();
 
+  readonly #log: EventLog | undefined;
+
   constructor(options: EventBufferOptions = {}) {
     this.#capacity = Math.max(1, options.capacity ?? 2000);
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#eventId = options.eventId ?? (() => `evt_${randomUUID()}`);
+    this.#log = options.log;
+    if (this.#log) {
+      const restored = this.#log.load();
+      const limit = Math.max(1, options.restoreLimit ?? this.#capacity);
+      if (restored.length > limit) this.#overflowed = true;
+      const keep = restored.slice(-limit);
+      this.#events.push(...keep);
+      this.#lastSeq = keep.length > 0 ? keep[keep.length - 1]!.seq : 0;
+    }
   }
 
   /** 已分配的最大序号；快照的 `lastSeq` 用它。 */
@@ -112,6 +179,9 @@ export class EventStream {
     });
     for (const event of stamped) this.#events.push(event);
     this.#trim();
+    // 先分配序号再落盘（同一处同步完成）：崩溃后重启时序号接着走，
+    // 客户端不会看到"序号跳了一块"。
+    if (this.#log) for (const event of stamped) this.#log.append(event);
     // 有新事件：叫醒订阅者。
     this.#wake();
     return stamped;

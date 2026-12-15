@@ -48,7 +48,7 @@ import {
   type CommandReceipt,
 } from "./contracts.js";
 import { TERMINAL_COMMANDS, unavailableWithoutTerminalHost } from "./commands.js";
-import { EventStream, requestEvent, runEvent } from "./event-stream.js";
+import { EventLog, EventStream, requestEvent, runEvent } from "./event-stream.js";
 import { buildSnapshot, readDeliveryItems, readRunView } from "./read-model.js";
 
 /** 一次派发的结果：给客户端的可见数据，写进回执的 `result`。 */
@@ -873,19 +873,33 @@ export const createService = (options: {
    * `lastSeq` 与它一致，客户端才能正确续订。
    */
   events?: EventStream;
+  /**
+   * 事件日志文件（JSONL）。与 `events` 二选一：
+   *
+   * 给出时新建一个挂在该文件上的事件流——启动从日志恢复（序号续接），
+   * 每条新事件同步追加。没有它时事件只在内存里，**重启后序号从 0 重来**，
+   * 客户端带着旧的 `afterSeq` 重连会读到另一条时间线。
+   */
+  eventLogPath?: string;
   configs?: () => Promise<import("../core/contracts.js").CapabilitySet[]>;
   now?: () => string;
-}): BackendService =>
-  new BackendService({
+}): BackendService => {
+  const events =
+    options.events ??
+    (options.eventLogPath
+      ? new EventStream({ log: new EventLog(options.eventLogPath), ...(options.now ? { now: options.now } : {}) })
+      : undefined);
+  return new BackendService({
     root: options.root,
     ...(options.dataDir ? { dataDir: options.dataDir } : {}),
     ...(options.now ? { now: options.now } : {}),
-    ...(options.events ? { events: options.events } : {}),
+    ...(events ? { events } : {}),
     snapshot: snapshotSource({
       root: options.root,
       ...(options.dataDir ? { dataDir: options.dataDir } : {}),
       ...(options.now ? { now: options.now } : {}),
-      ...(options.events ? { lastSeq: () => options.events!.lastSeq } : {}),
+      ...(events ? { lastSeq: () => events!.lastSeq } : {}),
       ...(options.configs ? { configs: options.configs } : {}),
     }),
   });
+};
