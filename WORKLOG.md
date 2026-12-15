@@ -38,6 +38,36 @@
 
 ## 工作记录
 
+### 2026-12-15 — 发现折叠；真实 OpenCode 运行暴露的读模型身份缺陷（后端）
+
+**发现折叠（`8103282`）。** 同一产品且入口文件大小、修改时间相同的副本折叠成一条（保留版本/来源多的那条，
+另一条的 sources/evidence 并入）。真实场景：OpenCode 桌面版自带 `resources\opencode-cli.exe` 与它复制到
+`%APPDATA%i.opencode.desktop\cli.5.1-x64\` 的副本字节完全相同，后者候选只来自运行中进程路径 →
+`agent list` 里 OpenCode 出现两次。`FsStat` 加可选 `size`/`mtimeMs`（realFs 提供）；T02 夹具加重复副本。
+本机改后：候选 45、agents 18，OpenCode 只剩一条（v2.5.1）。
+
+**真实 OpenCode 运行暴露的快照身份缺陷（`06ce9ae`，已修）。** 用打包 CLI 走 `boss setup --yes --approve`
+跑真实 OpenCode：快照被校验器拒——`panes[0].pendingApprovals[0].ref: attemptId/sessionId does not match
+owning pane pane_lead`。两处根因：
+- `solo-run.ts` 写死 `att_solo`/`sess_solo`，读模型给窗格合成 `att_<node>_<rev>`/`sess_<node>_<rev>`。
+  现在 `runSelectedAgent`（`src/cli/tasks.ts`）与 `graph-team` 传与读模型同规则的标识（graph-team 每节点一组，
+  不再共用）；`panesOf` 另外优先取待决请求引用 / 视图待批引用的真实编号。
+- `requestsOf` 按 `pane_${nodeId}` 找窗格，而单会话窗格 id 是 `pane_lead` → 请求的 paneId 为 null 却嵌在窗格
+  里。改为按 nodeId 找实际窗格。
+回归测试：`backend-read-model.test.mjs` 新增 solo-run 身份用例；全套 **316 项 303 通过 / 0 失败 / 13 跳过**。
+
+**本机 TUI。** 用解压包（临时把后端修的 4 个 dist 文件拷进去验证）`run watch run_... --tui` 开了可见窗口，
+`renderView` 能画出 run 头、窗格、消息/工具条目与「管理区：1 个待决定请求」。
+
+**发现但尚未修的两个阻断点（需要设计决定）**：
+1. 真实 CLI 的 `createService` 不传 `configs` → 快照 `configs` 只有空占位 → `capabilitiesFor` 拿不到
+   verified 证据 → 窗格没有 `approve`/`answer` 能力；前端 `managementCommands` 因此不生成命令、自动批准
+   超时。更根本的是：`src` 里**没有任何生产代码写 verified 能力证据**（只有测试/夹具），`profiles/probe.ts`
+   的 `assess` 没有接入真实运行。
+2. `single-edit` 模板节点 `approvalOperations: []` 且 `role: "lead"`；`capabilitiesFor` 授予 approve 还要求
+   `auth.approvalOperations.length > 0`（契约注释：能力是相对稳定事实，不随待决请求闪现）→ 即使有证据，
+   单节点模板的 `request.approve` 仍被拒。
+
 ### 2026-12-15 — Claude Code 装到 D:\claude；发现器补规则与安装根
 
 **Claude Code。** 原生发行包 `@anthropic-ai/claude-code-win32-x64@2.1.347` 解出的单个自包含
