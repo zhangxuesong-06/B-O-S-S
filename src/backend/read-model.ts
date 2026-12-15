@@ -119,7 +119,7 @@ export function buildSnapshot(input: SnapshotInput): BackendSnapshot {
       member: agentRef(state.agent),
       lead: agentRef(state.leadAgent),
     },
-    configs: configsWithEvidence(input),
+    configs: configsWithEvidence(input, selected),
     graph,
     run: selected ? runOf(state, selected) : null,
     runs: Object.values(state.runs).map(listItemOf),
@@ -441,7 +441,7 @@ const panesOf = (
       sessionId: identity.sessionId,
       // 配置标识按 `solo-run` 的同一条规则从选中的 Agent 推出；窗格标题栏
       // 显示的产品名是 `product`，两者不是一回事。
-      agentId: configIdFor(state, pane.nodeId),
+      agentId: configIdFor(state, run, pane.nodeId),
       role: pane.role,
       product: pane.product,
       source,
@@ -525,6 +525,7 @@ const unverifiedAuthorisation = (nodeId: string): NodeAuthorisation => ({
   readOnly: true,
   allowMemberInput: false,
   allowAnswer: false,
+  allowFileApproval: false,
   approvalOperations: [],
 });
 
@@ -658,24 +659,42 @@ const authorisationsOf = (
   run: ProjectRunState,
 ): NodeAuthorisation[] => {
   if (!graph) return [];
+  const rawGraph = state.graphs[run.graphId];
   return graph.nodes.flatMap((node) => {
-    const configId = configIdFor(state, node.nodeId);
-    const graphNode = run.graphId
-      ? state.graphs[run.graphId]?.nodes.find((item) => item.id === node.nodeId)
-      : undefined;
+    const rawNode = rawGraph?.nodes.find((item) => item.id === node.nodeId);
+    const binding = run.bindings?.[node.nodeId];
+    const configId = configIdFor(state, run, node.nodeId);
     if (!configId || configId === "cfg_unknown") return [];
+    // 有效只读看节点策略与实际绑定，不是看角色名：single-edit 的节点角色是
+    // lead，但配置是 workspace-write 且有写范围，把它投成只读会让合法的文件
+    // 审批永远拿不到能力。没有绑定的旧运行才回退到节点策略/角色。
+    const policyReadOnly = rawNode
+      ? /read-only|readonly|read-with/i.test(rawNode.workspacePolicy ?? "") ||
+        /read-only|readonly|read-with/i.test(rawNode.permissionProfile ?? "") ||
+        (rawNode.writeScopes ?? []).length === 0
+      : isReadOnlyRole(node.role);
+    const readOnly = binding?.readOnly ?? policyReadOnly;
     return [
       {
         nodeId: node.nodeId,
         configId,
-        permissionProfile: node.role === "lead" ? "read-only" : "standard",
-        readOnly: isReadOnlyRole(node.role),
-        allowMemberInput: !isReadOnlyRole(node.role),
-        allowAnswer: true,
+        permissionProfile:
+          binding?.permissionProfile ??
+          rawNode?.permissionProfile ??
+          (readOnly ? "read-only" : "standard"),
+        readOnly,
+        allowMemberInput: binding?.allowMemberInput ?? !readOnly,
+        allowAnswer: binding?.allowAnswer ?? true,
+        // 文件操作审批与命令审批清单分开：single-edit 的节点命令清单为空，
+        // 但允许在写范围内申请文件编辑审批。
+        allowFileApproval:
+          binding?.allowFileApproval ?? rawNode?.allowFileApproval === true,
         // 逐次审批的命令来自**任务图里的节点定义**，不能给空数组：空数组在
         // 契约里表示"这个节点没有需要逐次决定的许可"，`capabilitiesFor`
         // 据此不授予 approve。恒给空数组等于把这一档能力永久关掉。
-        approvalOperations: [...(graphNode?.approvalOperations ?? [])],
+        approvalOperations: binding?.approvalOperations ?? [
+          ...(rawNode?.approvalOperations ?? []),
+        ],
       },
     ];
   });
@@ -690,13 +709,16 @@ const authorisationsOf = (
  * 查不到任何 verified 证据，因此只给 observe / stop / revoke——不授予 send、
  * answer、approve、takeover、retry。宁可少给，不给按下去没反应的动作。
  */
-const configsWithEvidence = (input: SnapshotInput): CapabilitySet[] => {
+const configsWithEvidence = (
+  input: SnapshotInput,
+  selected: ProjectRunState | null,
+): CapabilitySet[] => {
   const known = new Map(input.configs.map((item) => [item.configId, item]));
   const view = input.view;
-  if (!view) return [...known.values()];
+  if (!view || !selected) return [...known.values()];
   const state = input.state;
   for (const pane of view.panes) {
-    const configId = configIdFor(state, pane.nodeId);
+    const configId = configIdFor(state, selected, pane.nodeId);
     if (known.has(configId)) continue;
     known.set(configId, { configId, capabilities: {} });
   }
@@ -737,8 +759,15 @@ const paneSourceFor = (
  * 与 `graph-team.ts` 选 agent 的判断一致。没有选中 Agent 时用一个明确说
  * "未知"的标识，而不是编一个看起来像配置的字符串。
  */
-const configIdFor = (state: ProjectState, nodeId: string): string => {
-  const graph = Object.values(state.graphs)[0];
+const configIdFor = (
+  state: ProjectState,
+  run: ProjectRunState,
+  nodeId: string,
+): string => {
+  const bound = run.bindings?.[nodeId]?.configId;
+  if (bound) return bound;
+  // 回退（旧运行没有 bindings）：按本次运行的图找节点角色，不能取第一张图。
+  const graph = state.graphs[run.graphId];
   const role = graph?.nodes.find((node) => node.id === nodeId)?.role;
   const agent =
     role && isReadOnlyRole(role) ? state.leadAgent ?? state.agent : state.agent;
@@ -790,7 +819,7 @@ const sessionsOf = (
   for (const item of run.pendingRequests) {
     const ref = item.request;
     if (byId.has(ref.sessionId)) continue;
-    const configId = configIdFor(state, ref.nodeId);
+    const configId = configIdFor(state, run, ref.nodeId);
     byId.set(ref.sessionId, {
       sessionId: ref.sessionId,
       route: {

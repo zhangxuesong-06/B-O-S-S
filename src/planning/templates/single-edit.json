@@ -50,7 +50,8 @@
         "."
       ],
       "approvalOperations": [],
-      "tempDir": "tmp/edit"
+      "tempDir": "tmp/edit",
+      "allowFileApproval": true
     }
   ],
   "edges": [],

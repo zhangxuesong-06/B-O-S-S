@@ -189,7 +189,7 @@ const nodeAuth = (overrides = {}) => ({
   permissionProfile: "workspace-write",
   readOnly: false,
   /** 范围内仍需逐次审批的命令；为空表示没有需要用户决定的许可。 */
-  approvalOperations: ["shell"],
+  approvalOperations: ["npm test"],
   /** 节点策略是否允许用户向它发送普通消息。 */
   allowMemberInput: true,
   /** 节点策略是否允许用户回答澄清。 */

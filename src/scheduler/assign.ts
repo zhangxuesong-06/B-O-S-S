@@ -71,6 +71,7 @@ export function makeAssignment(
     writeScopes:
       writeAuthorityFor(config).kind === "read-only" ? [] : [...(node.writeScopes ?? [])],
     approvalOperations: [...(node.approvalOperations ?? [])],
+    allowFileApproval: node.allowFileApproval === true,
     tempDir: node.tempDir,
   };
 }

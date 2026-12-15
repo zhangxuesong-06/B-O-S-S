@@ -581,6 +581,8 @@ test("selected_agent_runs_a_real_session", async () => {
     instruction: "只改 readme 里的错字",
     nodeId: "edit",
     role: "lead",
+    // 逐请求授权：文件操作许可需要节点策略允许（allowFileApproval）。
+    allowFileApproval: true,
     portFactory: () => fake,
     decide: async () => "approve",
     onPending: async (pending) => {

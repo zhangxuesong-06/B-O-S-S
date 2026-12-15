@@ -33,6 +33,11 @@ export interface GraphNode {
   writeScopes: string[];
   /** 范围内仍需逐次审批的命令。 */
   approvalOperations: string[];
+  /**
+   * 允许在写范围内申请逐次审批的文件操作（与命令审批清单分开）。
+   * 缺省按旧语义（false）：只有 approvalOperations 非空才提供批准。
+   */
+  allowFileApproval?: boolean;
   /** 宿主分配的私有临时目录（相对尝试临时根）。 */
   tempDir: string;
   owner?: string | null;
@@ -154,7 +159,7 @@ const scopePathIsSafe = (value: string): boolean => {
   return !normalized.split("/").some((part) => part === "..");
 };
 
-const isReadOnlyNode = (node: GraphNode): boolean =>
+export const isReadOnlyNode = (node: GraphNode): boolean =>
   /read-only|readonly|read-with/i.test(node.workspacePolicy) ||
   /read-only|readonly|read-with/i.test(node.permissionProfile);
 
@@ -261,6 +266,17 @@ export function validateGraph(graph: TaskGraph): Issue[] {
         code: "MISSING_APPROVAL_OPERATIONS",
         severity: "error",
         message: `node ${node.id} requires per-use approval but lists no operations`,
+        nodeId: node.id,
+      });
+    }
+    if (
+      node.allowFileApproval !== undefined &&
+      typeof node.allowFileApproval !== "boolean"
+    ) {
+      issues.push({
+        code: "MALFORMED_ALLOW_FILE_APPROVAL",
+        severity: "error",
+        message: `node ${node.id} allowFileApproval must be a boolean`,
         nodeId: node.id,
       });
     }
@@ -500,6 +516,7 @@ export function draftPlan(
       readScopes: ["."],
       writeScopes: [],
       approvalOperations: [],
+      allowFileApproval: false,
       tempDir: `tmp/draft-${index + 1}`,
       owner: null,
       needsConfirmation: ["acceptance", "permissionProfile"],

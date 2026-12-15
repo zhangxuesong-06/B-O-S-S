@@ -52,6 +52,7 @@ import { EventLog, EventStream, requestEvent, runEvent } from "./event-stream.js
 import { buildSnapshot, readDeliveryItems, readRunView } from "./read-model.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { processAlive, reconcileRuns } from "./recovery.js";
+import { loadCapabilityAssessments } from "./capability-evidence.js";
 
 /** 一次派发的结果：给客户端的可见数据，写进回执的 `result`。 */
 export interface DispatchResult {
@@ -138,13 +139,18 @@ export const snapshotSource =
         );
     const view = latest ? await readRunView(latest) : null;
     const deliveryItems = latest ? await readDeliveryItems(latest) : [];
+    // 能力证据默认从数据目录加载并重评估（P0-2）：调用方注入 `configs` 时
+    // 以注入为准（测试/探针）；否则用真实运行现场记录的能力证据。
+    const configs = options.configs
+      ? await options.configs()
+      : await loadCapabilityAssessments(state);
     revision += 1;
     return buildSnapshot({
       state,
       ...(latest ? { runId: latest.runId } : {}),
       ...(query?.graphId ? { graphId: query.graphId } : {}),
       view,
-      configs: options.configs ? await options.configs() : [],
+      configs,
       deliveryItems,
       lastSeq: options.lastSeq?.() ?? 0,
       revision,
@@ -602,7 +608,14 @@ export class BackendService {
             );
           },
           onPending: (pending) => {
+            // 窗格 id 从运行绑定取：单会话的窗格是 pane_lead，不是
+            // pane_<nodeId>；事件里的 paneId 必须指向真实窗格。
+            const currentRun = runIdRef.value
+              ? state.runs[runIdRef.value]
+              : undefined;
             for (const item of pending) {
+              const boundPane =
+                currentRun?.bindings?.[item.request.nodeId]?.paneId;
               events?.appendOne(
                 requestEvent(
                   "request.created",
@@ -612,7 +625,7 @@ export class BackendService {
                     text: item.text,
                     command: item.command,
                   },
-                  { paneId: `pane_${item.request.nodeId}` },
+                  { paneId: boundPane ?? `pane_${item.request.nodeId}` },
                 ),
               );
             }

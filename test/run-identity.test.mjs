@@ -160,6 +160,8 @@ test("solo_run_uses_the_run_identity_given_by_its_caller", async () => {
     role: "implementation",
     projectId: "proj_real",
     runId: "run_solo_real",
+    // 逐请求授权：文件操作许可需要节点策略允许（allowFileApproval）。
+    allowFileApproval: true,
     decide: async () => "approve",
     onPending: (pending) => pendingSeen.push(...pending),
     portFactory: () => identityPort(captured),
