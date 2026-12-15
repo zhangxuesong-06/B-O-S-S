@@ -41,6 +41,53 @@
 
 ## 工作记录
 
+### 2026-12-15 — 本机打包试跑（Windows 实跑前的本地干跑）
+
+用户提议先在开发机上验证运行、再试其他机器的安装。共享树（前端分支 `frontend/task6-cli-client`，含 Task 9 拣选）构建 → 打包 → 解压到带空格路径 `E:\boss-test-tmp\local-run\Boss Local Test 2\`（ZIP 643 文件、91,263,102 字节、sha256 `016d09aa…`）。全部状态写在 `E:\boss-test-tmp\local-run` 内的临时 LOCALAPPDATA；未动桌面/开始菜单/真实 `%LOCALAPPDATA%\B-O-S-S`（12-04 旧数据目录原样未碰），也没有安装到 `%LOCALAPPDATA%\Programs`。
+
+**发现的缺陷（已修，`a322492`，前端拣选为 `f080e4a`）**：`tools/t26-selfcheck.mjs` 的 `runBoss` 把 `boss.cmd` 当独立参数传给 `cmd /c`，路径含空格时被截断（`'E:\...\Boss' 不是内部或外部命令`）→ `task_templates` / `agent_discovery` 红。改为 `cmd /d /s /c ""<boss>" <args>"` + `windowsVerbatimArguments` + 参数逐个加引号。修复前 selfcheck 5/7，修复后 7/7（`passed: true`，`agent_discovery` 报 4 个可启动）。
+
+**通过项**：
+- 解压包 `boss.cmd --help`、`agent list --json`、`task create/show/validate/confirm`。
+- `BOSS_TEAM_FAKE=1 task run` 后台运行 → 另一进程 `run watch --json` 看到待决 `ask:spec` + `permit:implement` → `run decide approve` / `run answer --text` → 运行 `completed`；`run deliver approve` 无交付物时如实 `has no delivery`。
+- 静默安装 `tools/install-gui.ps1 -Silent -InstallDir "E:\...\Boss Installed App" -NoDesktop -NoStartMenu -NoLaunch` exit 0；装好后 `boss.cmd --help` 正常。
+- 架构验收行在打包 `dist` 上 live 通过并写出 `ARCH/<id>/report.json`：`snapshot-reload`（capacity=3 溢出 5 条 → `readAfter(0).complete=false`、`subscribe(0)` 首条 `snapshot.invalidated`、`readAfter(lastSeq).complete=true`）；`command-authorization`（错误 projectId → `ERR_PROJECT_MISMATCH`、过期 `expectedRevision` → `ERR_STALE_REVISION`、未知 run 的 `attempt.stop` → `ERR_UNKNOWN_RUN`、未知图 `task.confirm` → failed `unknown graph: tg_ghost`、合法对照 `task.create` completed）。`release audit` 用模板 + 这两条证据：`architecture.ok=true`、blockers 16（只剩 16 项 T26 行无 live 证据，`conclusion: not-ready`）；模板不带证据时 blockers 18（16 + 2 必需架构行），`architecture.rows` 4。
+- `t26-selfcheck` 增加 `contract_version` 检查后（`t26-selfcheck.mjs` 的清单与包内代码一致）随包能过。
+
+**边界**：这是开发机干跑，**不是 T26 独立 VM 的 live 证据**——16 项附录 A 仍未记证据，正式 `ready` 仍需干净环境实跑。临时产物留在 `E:\boss-test-tmp\local-run`（未提交）。
+
+### 2026-12-15 — Task 9 拣选与 T26 冲突解决（前端，`91abd82` / `f080e4a`）
+
+后端 Task 9 的四个提交按 `git log` 真实父子顺序拣选。`cc8d467`→`7f1c130`、
+`26b1be2`→`23f3fd3` 无冲突；`c8a2d96` 在 `test/T26.test.mjs` 冲突，按约定停下报告、
+与后端商定后解决。
+
+**冲突的性质。** 两边各自往文件末尾追加测试，没有一行被争夺：我方
+`release_audit_command_runs_without_a_bound_project`（41 行，`e7e8753`）与后端
+`architecture_acceptance_rows_use_the_same_evidence_rules`（127 行，`c8a2d96`）。
+**根因是文件末尾缺换行**：基线结尾无换行，我追加时带上了换行，后端追加时没有，
+三方合并因此对不齐——不是内容分歧。
+
+**解决方式（后端裁决）。** 后端把我方那个测试逐字加进它的分支（`e910e0f`），
+我这边 `T26` 取它的最终版、其余 6 文件取 `c8a2d96`。七个文件逐个与期望来源比对一致，
+T26 8/8。
+
+**独立核实。** 后端答复"缺省时 blockers 仍只算 16 项 T26"——核实成立：
+`architecture` 初值 `null`，只有传了 `architectureRows` 才进分支，
+`if (architecture) blockers.push(...)`（`release-audit.ts:276-277`、`:354`）。
+所以我方测试断言 `blockers: 16` 不用改。
+
+**`a322492` 的复验。** 打包会直接抛错（我一开始误判 `boss-host.exe` 不存在——
+它其实在 `native/win/host/build/` 下，打包工具找的正是那个位置；我只查了仓库根）。
+改用 12-09 的现成 ZIP 解到带空格路径做反证：旧脚本 **4/6**（`task_templates` /
+`agent_discovery` 红，报错 `'E:\boss-test-tmp\sc' 不是内部或外部命令`），
+新脚本这两项转绿。中途我曾把新脚本拷进包内替换，`manifest_hashes` 因此报不匹配——
+那是我的操作造成的噪音，已还原并改用两份独立副本、只同步副本清单里那一条哈希。
+`contract_version` 一项当时没验到（12-09 的包早于 `23f3fd3`），后端重打包后 7/7 补上。
+
+**验证。** 全量 **375 项 362 通过 / 0 失败 / 13 跳过**；T26 8/8。
+
+
 ### 2026-12-15 — 前后端架构 Task 4–5 与事件持久化（后端）
 
 分支 `backend/contracts-snapshot-events`。工作区已迁到 E 盘（`E:\DSH WorkSpace\B-O-S-S-backend`），
