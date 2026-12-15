@@ -38,6 +38,21 @@
 
 ## 工作记录
 
+### 2026-12-15 — 本机打包试跑（Windows 实跑前的本地干跑）
+
+用户提议先在开发机上验证运行、再试其他机器的安装。共享树（前端分支 `frontend/task6-cli-client`，含 Task 9 拣选）构建 → 打包 → 解压到带空格路径 `E:\boss-test-tmp\local-run\Boss Local Test 2\`（ZIP 643 文件、91,263,102 字节、sha256 `016d09aa…`）。全部状态写在 `E:\boss-test-tmp\local-run` 内的临时 LOCALAPPDATA；未动桌面/开始菜单/真实 `%LOCALAPPDATA%\B-O-S-S`（12-04 旧数据目录原样未碰），也没有安装到 `%LOCALAPPDATA%\Programs`。
+
+**发现的缺陷（已修，`a322492`，前端拣选为 `f080e4a`）**：`tools/t26-selfcheck.mjs` 的 `runBoss` 把 `boss.cmd` 当独立参数传给 `cmd /c`，路径含空格时被截断（`'E:\...\Boss' 不是内部或外部命令`）→ `task_templates` / `agent_discovery` 红。改为 `cmd /d /s /c ""<boss>" <args>"` + `windowsVerbatimArguments` + 参数逐个加引号。修复前 selfcheck 5/7，修复后 7/7（`passed: true`，`agent_discovery` 报 4 个可启动）。
+
+**通过项**：
+- 解压包 `boss.cmd --help`、`agent list --json`、`task create/show/validate/confirm`。
+- `BOSS_TEAM_FAKE=1 task run` 后台运行 → 另一进程 `run watch --json` 看到待决 `ask:spec` + `permit:implement` → `run decide approve` / `run answer --text` → 运行 `completed`；`run deliver approve` 无交付物时如实 `has no delivery`。
+- 静默安装 `tools/install-gui.ps1 -Silent -InstallDir "E:\...\Boss Installed App" -NoDesktop -NoStartMenu -NoLaunch` exit 0；装好后 `boss.cmd --help` 正常。
+- 架构验收行在打包 `dist` 上 live 通过并写出 `ARCH/<id>/report.json`：`snapshot-reload`（capacity=3 溢出 5 条 → `readAfter(0).complete=false`、`subscribe(0)` 首条 `snapshot.invalidated`、`readAfter(lastSeq).complete=true`）；`command-authorization`（错误 projectId → `ERR_PROJECT_MISMATCH`、过期 `expectedRevision` → `ERR_STALE_REVISION`、未知 run 的 `attempt.stop` → `ERR_UNKNOWN_RUN`、未知图 `task.confirm` → failed `unknown graph: tg_ghost`、合法对照 `task.create` completed）。`release audit` 用模板 + 这两条证据：`architecture.ok=true`、blockers 16（只剩 16 项 T26 行无 live 证据，`conclusion: not-ready`）；模板不带证据时 blockers 18（16 + 2 必需架构行），`architecture.rows` 4。
+- `t26-selfcheck` 增加 `contract_version` 检查后（`t26-selfcheck.mjs` 的清单与包内代码一致）随包能过。
+
+**边界**：这是开发机干跑，**不是 T26 独立 VM 的 live 证据**——16 项附录 A 仍未记证据，正式 `ready` 仍需干净环境实跑。临时产物留在 `E:\boss-test-tmp\local-run`（未提交）。
+
 ### 2026-12-15 — 前后端架构 Task 9（可做部分）：回执持久化、重启对账、包证据与架构验收行（后端）
 
 分支 `backend/contracts-snapshot-events`。Task 7 的终端宿主（ConPTY）、终端会话元数据与接管租约仍按此前裁定推迟，
