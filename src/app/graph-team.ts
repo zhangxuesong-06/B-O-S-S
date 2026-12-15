@@ -14,12 +14,15 @@ import type { TaskGraph } from "../planning/graph.js";
 import type { PaneStatus, UiPane, ViewState } from "../ui/transcript.js";
 import type { SelectedAgent } from "./solo-run.js";
 import {
+  configFor,
   runSoloAgent,
   saveSoloView,
   waitForSoloDecision,
   type SoloPending,
 } from "./solo-run.js";
 import { requestKey } from "../core/validate.js";
+import { qualifyScope } from "../host/scope.js";
+import { writeAuthorityForProof } from "../scheduler/assign.js";
 import {
   applySoloChanges,
   previewSoloChanges,
@@ -48,6 +51,8 @@ export interface GraphTeamOptions {
   onAbort?: (nodeId: string, controller: AbortController | null) => void;
   timeoutMs?: number;
   portFactory?: Parameters<typeof runSoloAgent>[0]["portFactory"];
+  /** 写边界探测；缺省用 `qualifyScope`。测试可以注入失败证明以验证门槛。 */
+  scopeProbe?: typeof qualifyScope;
   seedFiles?: Array<{ relativePath: string; sourcePath: string }>;
 }
 
@@ -173,6 +178,42 @@ export async function runGraphTeam(
     if (!node) return null;
     const readOnly = isReadOnlyRole(node.role);
     const agent = readOnly ? options.lead : options.member;
+
+    // 写边界门槛（Task 5）：有写范围的节点在启动前先跑一次边界探测。
+    //
+    // 三档（与 `writeAuthorityForProof` 一致）：没有探测/没跑成 → 不拦
+    // （否则没有原生宿主支持的机器写不了任何文件）；探测跑了且边界不成立
+    // → 这个节点不启动，如实报 blocked。
+    if ((node.writeScopes?.length ?? 0) > 0) {
+      const proof = await (options.scopeProbe ?? qualifyScope)(
+        configFor(agent),
+        {
+          mode: "workspace-write",
+          allowedRoots: node.writeScopes ?? [],
+          network: "deny",
+        },
+        { selectedRoot: options.root, authorizedRoots: [options.root], git: null },
+      );
+      const authority = writeAuthorityForProof(proof);
+      if (authority.kind === "read-only") {
+        await options.onNode?.(node.id, "blocked:scope-proof");
+        const blocked: GraphTeamNodeResult = {
+          nodeId: node.id,
+          role: node.role,
+          agent: agent.product,
+          status: "blocked",
+          reason: authority.reason,
+          finalText: "",
+          changed: [],
+          workspace: "",
+        };
+        // 计入节点结果：否则汇总里看不到"这个节点是被门槛挡下的"，只剩一句
+        // 笼统的失败原因。
+        results.push(blocked);
+        return blocked;
+      }
+    }
+
     const paneId = `pane_${node.id}`;
     const pane = panes.find((entry) => entry.id === paneId);
     if (pane) {

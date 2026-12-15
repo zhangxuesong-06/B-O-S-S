@@ -157,7 +157,7 @@ const toolPaths = (toolCall: unknown): string[] => {
   return [...new Set(out)];
 };
 
-const configFor = (agent: SelectedAgent): LaunchConfig => ({
+export const configFor = (agent: SelectedAgent): LaunchConfig => ({
   id: `cfg_${agent.candidateId}`,
   candidateId: agent.candidateId,
   executable: agent.executable,
