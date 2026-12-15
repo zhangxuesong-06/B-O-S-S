@@ -364,6 +364,8 @@ export async function runTask(
       status: "running",
       pendingRequests: [],
       createdAt: new Date().toISOString(),
+      // 重启对账靠它判活：这个进程不在了，这次运行就没人跑了。
+      ownerPid: process.pid,
     };
     state.runs[runId] = run;
     await saveProjectState(state);
@@ -647,6 +649,8 @@ async function runGraphTask(
     pendingRequests: [],
     createdAt: new Date().toISOString(),
     mode: "live",
+    // 重启对账靠它判活：这个进程不在了，这次运行就没人跑了。
+    ownerPid: process.pid,
     // 运行中也能 watch：graph-team 会把窗格实时写进这个文件。
     viewPath: path.join(runRoot, "view.json"),
     ...(options.baseFrom ? { baseFrom: options.baseFrom } : {}),
@@ -793,6 +797,8 @@ async function runSelectedAgent(
     pendingRequests: [],
     createdAt: new Date().toISOString(),
     mode: "live",
+    // 重启对账靠它判活：这个进程不在了，这次运行就没人跑了。
+    ownerPid: process.pid,
     // 运行中也能 watch：每次事件都重写这个文件。
     viewPath: path.join(runRoot, "view.json"),
     ...(options.baseFrom ? { baseFrom: options.baseFrom } : {}),

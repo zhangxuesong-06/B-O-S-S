@@ -2073,9 +2073,22 @@ const sortKeys = (value: unknown): unknown => {
 
 const canonical = (value: unknown): string => JSON.stringify(sortKeys(value));
 
+/**
+ * 账本的完整状态，供持久化（Task 9）。
+ *
+ * 回执本身不够：跨重启的 `ERR_COMMAND_ID_REUSED` 还要靠受理时的命令指纹。
+ */
+export interface LedgerState {
+  receipts: CommandReceipt[];
+  /** 已受理命令的指纹：commandId → 规范化 JSON。被拒绝的命令不占用 ID，没有指纹。 */
+  fingerprints: Record<string, string>;
+}
+
 export interface LedgerOptions {
   /** 回执时间来源；默认取系统时间。测试注入以得到确定的时间。 */
   now?: () => string;
+  /** 从持久化恢复的账本状态。 */
+  state?: LedgerState;
 }
 
 /** submit 的结果：replayed 为 true 表示这是重放，没有产生第二次副作用。 */
@@ -2099,6 +2112,14 @@ export class CommandReceiptLedger {
 
   constructor(options: LedgerOptions = {}) {
     this.#now = options.now ?? (() => new Date().toISOString());
+    if (options.state) {
+      for (const receipt of options.state.receipts) {
+        this.#receipts.set(receipt.commandId, receipt);
+      }
+      for (const [commandId, fingerprint] of Object.entries(options.state.fingerprints)) {
+        this.#fingerprints.set(commandId, fingerprint);
+      }
+    }
   }
 
   /** 读取回执；不存在时返回 undefined。 */
@@ -2109,6 +2130,24 @@ export class CommandReceiptLedger {
   /** 当前全部回执，按受理顺序。 */
   list(): CommandReceipt[] {
     return [...this.#receipts.values()];
+  }
+
+  /** 当前账本状态（深拷贝一层，免得调用方改到账本里的对象）。 */
+  state(): LedgerState {
+    return {
+      receipts: this.list().map((receipt) => ({ ...receipt })),
+      fingerprints: Object.fromEntries(this.#fingerprints),
+    };
+  }
+
+  /**
+   * 某条命令受理时的指纹；被拒绝或未受理的命令没有指纹。
+   *
+   * 持久化用它：只存回执、不存指纹的话，重启后同一个 commandId 换内容重发
+   * 就无法被认出来（`ERR_COMMAND_ID_REUSED` 失效）。
+   */
+  fingerprint(commandId: string): string | undefined {
+    return this.#fingerprints.get(commandId);
   }
 
   /**
