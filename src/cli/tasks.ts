@@ -825,9 +825,11 @@ async function runSelectedAgent(
     // 校验器会拒整份快照（真实 OpenCode 单会话运行实测）。
     attemptId: `att_${node.id}_${graph.revision}`,
     sessionId: `sess_${node.id}_${graph.revision}`,
-    // 单会话只有一条请求在等，队列按到达顺序发放不会错位；CLI 的
-    // `run decide` 写的就是队列，这里保持同一形式。
-    decide: () => waitForSoloDecision(decideFile, 180_000),
+    // 按请求寻址：正式路径把决定写在 permits[requestKey] 里（`decideRun` 带
+    // 引用时），这里必须拿同一条请求的键去取——不传键只会读旧的 permitQueue，
+    // 永远等不到服务写下的那条决定（真实 OpenCode 单节点运行实测 180s 超时）。
+    decide: (pending) =>
+      waitForSoloDecision(decideFile, 180_000, requestKey(pending.request)),
     onView: (view) => {
       saveSoloView(runRoot, view).catch(() => {});
     },
