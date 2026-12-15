@@ -3481,3 +3481,196 @@ test("a_client_that_can_start_runs_still_sees_the_new_run_start", async () => {
     },
   );
 });
+
+test("retry_rejoin_keeps_pane_identity_and_swaps_the_attempt", () => {
+  // 重试后的窗格用同一个 paneId、新的 attemptId 重新入列。
+  const first = viewFromSnapshot(
+    snapshotFixture({
+      panes: [
+        paneSnapshot({
+          pendingApprovals: [
+            {
+              ref: requestRef(),
+              title: "写入 src/export/a.ts",
+              command: "write",
+              scope: "src/export/",
+            },
+          ],
+          entries: [
+            { id: "e1", kind: "message", text: "第一次尝试", time: "10:00", source: "member", progress: true },
+          ],
+        }),
+        paneSnapshot({ paneId: "pane_spec", nodeId: "spec", role: "analysis", attemptId: "att_spec_1", sessionId: "sess_spec" }),
+      ],
+    }),
+  );
+  // 用户在重试前翻过窗格：本地状态必须跨重试保留。
+  // 浏览动作由 reduceView 改状态（handleUiAction 只返回命令）。
+  let browsed = reduceView(first, { type: "scroll", paneId: "pane_implement", delta: 2 });
+  browsed = reduceView(browsed, { type: "search", paneId: "pane_implement", query: "导出" });
+  browsed = reduceView(browsed, { type: "expand", paneId: "pane_implement" });
+
+  const rejoined = applyBackendEvent(
+    browsed,
+    backendEvent(
+      9,
+      "pane.joined",
+      {
+        pane: paneSnapshot({
+          attemptId: "att_impl_2",
+          sessionId: "sess_impl_2",
+          status: "waiting",
+          capabilities: ["observe"],
+          entries: [
+            { id: "e9", kind: "message", text: "第二次尝试", time: "10:30", source: "member", progress: true },
+          ],
+          lastProgressAt: "10:30",
+        }),
+      },
+      { origin: "scheduler", source: "backend" },
+    ),
+  );
+  const paneAfter = rejoined.panes.find((entry) => entry.id === "pane_implement");
+
+  assert.deepEqual(
+    {
+      paneCount: rejoined.panes.length,
+      position: rejoined.panes.map((entry) => entry.id),
+      active: rejoined.activePaneId,
+      // 新尝试的路由与能力取代旧尝试。
+      attemptId: paneAfter.attemptId,
+      sessionId: paneAfter.sessionId,
+      status: paneAfter.status,
+      capabilities: paneAfter.capabilities,
+      entries: paneAfter.entries.map((entry) => entry.text),
+      lastProgressAt: paneAfter.lastProgressAt,
+      // 旧尝试的待决请求不能挂在新尝试上。
+      pendingApprovals: paneAfter.pendingApprovals.length,
+      canSend: paneAfter.canSend,
+      // 本地浏览状态跨重试保留。
+      local: [paneAfter.scrollOffset, paneAfter.search, paneAfter.expanded],
+    },
+    {
+      paneCount: 2,
+      position: ["pane_implement", "pane_spec"],
+      active: "pane_implement",
+      attemptId: "att_impl_2",
+      sessionId: "sess_impl_2",
+      status: "waiting",
+      capabilities: ["observe"],
+      entries: ["第二次尝试"],
+      lastProgressAt: "10:30",
+      pendingApprovals: 0,
+      canSend: false,
+      local: [2, "导出", true],
+    },
+  );
+});
+
+test("rejoin_with_an_incomplete_pane_leaves_the_view_untouched", () => {
+  const view = viewFromSnapshot(snapshotFixture());
+  const broken = applyBackendEvent(
+    view,
+    backendEvent(9, "pane.joined", { pane: { paneId: "pane_implement" } }, { origin: "scheduler", source: "backend" }),
+  );
+  // 新窗格照常追加，且不能改动已有窗格。
+  const added = applyBackendEvent(
+    view,
+    backendEvent(
+      9,
+      "pane.joined",
+      { pane: paneSnapshot({ paneId: "pane_new", attemptId: "att_new", status: "done" }) },
+      { origin: "scheduler", source: "backend" },
+    ),
+  );
+  const original = view.panes[0];
+
+  assert.deepEqual(
+    {
+      untouched: broken === view,
+      addedIds: added.panes.map((entry) => entry.id),
+      originalUntouched: [
+        added.panes[0].attemptId,
+        added.panes[0].status,
+        added.panes[0].entries.length,
+        original.attemptId,
+        original.status,
+        original.entries.length,
+      ],
+    },
+    {
+      untouched: true,
+      addedIds: ["pane_implement", "pane_new"],
+      originalUntouched: ["att_impl_1", "running", 1, "att_impl_1", "running", 1],
+    },
+  );
+
+  // 守卫要挡住 paneFromSnapshot 会解引用的每一处：漏掉一处，畸形事件就会
+  // 抛错并打断订阅循环（客户端的 applyBackendEvent 外面没有 try/catch）。
+  const malformed = {
+    "screen 缺 lines": { screen: { columns: 40, rows: 3 } },
+    "screen 是字符串": { screen: "oops" },
+    "待决请求含 null": { pendingApprovals: [null] },
+    "条目不是数组": { entries: "x" },
+    "能力不是数组": { capabilities: "observe" },
+    "状态不认识": { status: "exploded" },
+  };
+  const thrown = {};
+  for (const [name, over] of Object.entries(malformed)) {
+    try {
+      const after = applyBackendEvent(
+        view,
+        backendEvent(
+          9,
+          "pane.joined",
+          { pane: paneSnapshot({ paneId: "pane_bad", ...over }) },
+          { origin: "scheduler", source: "backend" },
+        ),
+      );
+      thrown[name] = after === view ? "untouched" : "applied";
+    } catch (error) {
+      thrown[name] = `threw:${error.constructor.name}`;
+    }
+  }
+
+  assert.deepEqual(thrown, {
+    "screen 缺 lines": "untouched",
+    "screen 是字符串": "untouched",
+    "待决请求含 null": "untouched",
+    "条目不是数组": "untouched",
+    "能力不是数组": "untouched",
+    "状态不认识": "untouched",
+  });
+});
+
+test("a_failed_or_blocked_pane_never_shows_as_running", () => {
+  // 契约的 PaneStatus 有七档；failed / blocked 不能折叠成 done 或 running，
+  // 否则用户看到的会是"成员还在跑"，而它其实已经失败了。
+  const view = viewFromSnapshot(snapshotFixture());
+  const seen = {};
+  for (const status of ["failed", "blocked"]) {
+    const after = applyBackendEvent(
+      view,
+      backendEvent(9, "pane.status", { paneId: "pane_implement", status }, { origin: "member" }),
+    );
+    seen[status] = [after.panes[0].status, after !== view];
+  }
+  // 重试回来的窗格带着失败状态：守卫不能因为状态不认识就整条丢弃。
+  const rejoined = applyBackendEvent(
+    view,
+    backendEvent(
+      9,
+      "pane.joined",
+      { pane: paneSnapshot({ attemptId: "att_impl_2", status: "blocked" }) },
+      { origin: "scheduler", source: "backend" },
+    ),
+  );
+
+  assert.deepEqual(
+    { seen, rejoin: [rejoined.panes[0].attemptId, rejoined.panes[0].status] },
+    {
+      seen: { failed: ["failed", true], blocked: ["blocked", true] },
+      rejoin: ["att_impl_2", "blocked"],
+    },
+  );
+});

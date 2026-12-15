@@ -274,6 +274,57 @@ const totalPending = (state: ViewState): number =>
   state.panes.reduce((sum, pane) => sum + pane.pendingApprovals.length, 0) +
   unownedOf(state).length;
 
+/**
+ * 事件里的窗格载荷是否完整到可以入视图。
+ *
+ * `pane.joined` 的 `payload.pane` 来自网络，客户端的 `validateEvent` 只查事件
+ * 外壳，不查载荷内部；`applyBackendEvent` 外面也没有 try/catch。所以这里挡的
+ * 每一处都是 `paneFromSnapshot` 会解引用的地方——漏掉任何一处，畸形事件就会
+ * 抛错并打断订阅循环，此后整条事件流都不再前进。
+ */
+const isPaneSnapshotShaped = (value: unknown): value is PaneSnapshot => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const pane = value as Record<string, unknown>;
+  return (
+    nonEmpty(pane.paneId) &&
+    typeof pane.role === "string" &&
+    typeof pane.product === "string" &&
+    typeof pane.nodeId === "string" &&
+    PANE_STATUSES.has(pane.status as string) &&
+    Array.isArray(pane.entries) &&
+    Array.isArray(pane.pendingApprovals) &&
+    pane.pendingApprovals.every(
+      (approval) => typeof approval === "object" && approval !== null,
+    ) &&
+    Array.isArray(pane.capabilities) &&
+    typeof pane.inputEnabled === "boolean" &&
+    // 屏幕缓冲要么没有，要么是完整的；半截缓冲会在展开 lines 时抛错。
+    (pane.screen === null || pane.screen === undefined || isScreenBuffer(pane.screen))
+  );
+};
+
+/**
+ * 重试或重连后同一个 `paneId` 重新入列：后端掌管的字段整体换新，窗格在
+ * 数组里的位置与用户的本地浏览状态保留。
+ *
+ * 旧尝试的条目、待决请求与能力不能挂在新尝试上——`attemptId` 已经换了，
+ * 留着它们会让界面显示过期的能力和一条路由对不上的请求。
+ */
+const replacePane = (state: ViewState, pane: UiPane): ViewState => {
+  const index = state.panes.findIndex((entry) => entry.id === pane.id);
+  if (index < 0) return state;
+  const previous = state.panes[index] as UiPane;
+  const next = structuredClone(state);
+  next.panes[index] = {
+    ...pane,
+    // 用户翻到哪里、搜了什么、展没展开，是这个窗格的身份的一部分。
+    scrollOffset: previous.scrollOffset,
+    search: previous.search,
+    expanded: previous.expanded,
+  };
+  return next;
+};
+
 /** 还没有运行头部时的占位头部；启动事件会补上标识、状态与图信息。 */
 const emptyRunSnapshot = (): RunSnapshot => ({
   runId: "",
@@ -338,20 +389,31 @@ const isScreenBuffer = (value: unknown): value is ScreenBuffer => {
   );
 };
 
+/**
+ * 契约的 `PaneStatus` 七档，缺一不可。
+ *
+ * `failed` / `blocked` 是后端后来补进契约的两档：失败必须能与成功区分，不得
+ * 折叠成 `done`，也不得折叠成 `running`（那样用户会看到成员"还在跑"）。少
+ * 认这两档时 `pane.status` 事件会被整条丢弃，窗格永远停在上一个状态。
+ */
 const PANE_STATUSES: ReadonlySet<string> = new Set([
   "running",
   "waiting",
   "awaiting_user",
   "awaiting_permission",
   "done",
+  "failed",
+  "blocked",
 ]);
 
 export function reduceView(state: ViewState, event: ViewEvent): ViewState {
   const next = structuredClone(state);
   next.revision += 1;
   if (event.type === "session.joined") {
-    if (!findPane(next, event.pane.id)) next.panes.push(event.pane);
-    if (!next.activePaneId) next.activePaneId = event.pane.id;
+    if (!findPane(next, event.pane.id)) {
+      next.panes.push(event.pane);
+      if (!next.activePaneId) next.activePaneId = event.pane.id;
+    }
     return next;
   }
 
@@ -665,14 +727,14 @@ export function applyBackendEvent(
     }
     case "pane.joined": {
       const pane = payload.pane;
-      if (typeof pane !== "object" || pane === null) return state;
-      const candidate = pane as Partial<PaneSnapshot>;
-      if (typeof candidate.paneId !== "string" || !candidate.paneId) return state;
-      if (findPane(state, candidate.paneId)) return state;
-      return reduceView(state, {
-        type: "session.joined",
-        pane: paneFromSnapshot(candidate as PaneSnapshot),
-      });
+      // 载荷不完整时原样返回：不凭半截窗格编造身份，也不让 paneFromSnapshot 抛错。
+      if (!isPaneSnapshotShaped(pane)) return state;
+      const fresh = paneFromSnapshot(pane);
+      // 重试与重连用同一个 paneId 回来：原地换掉后端掌管的字段，位置与
+      // 本地浏览状态保留。丢弃它会让窗格永远停在上一个尝试上。
+      const existing = findPane(state, fresh.id);
+      if (existing) return replacePane(state, fresh);
+      return reduceView(state, { type: "session.joined", pane: fresh });
     }
     default:
       break;
