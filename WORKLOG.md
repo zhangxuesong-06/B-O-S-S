@@ -107,6 +107,43 @@ CLI 与服务同生同死，所以不带旧游标。
 **验证。** 全量 **360 项 / 347 通过 / 0 失败 / 13 跳过**（比契约切换时的 350 多 10 项，来自这两个拣选）。
 未做：测"重启后续接"要传 `eventLogPath`，后端说联调时再传即可。
 
+### 2026-12-15 — Task 8 第 5 步补齐 + 一处状态折叠（前端，`55d8d00`）
+
+后端说"两边都没有待办"后，照计划 Task 8 的五个步骤逐条对照代码自查：前四步已有，
+**第 5 步（"重连/重试时保留窗格身份、每次重试用新的 attemptId"）是缺的**。三条改动都在
+前端边界内，未改后端任何文件。
+
+1. **`pane.joined` 命中已有 `paneId` 时原先整条丢弃**（`transcript.ts` 的分支与 `reduceView`
+   的 `session.joined` 都是"不重复才 push"）。重试后新 attempt 的窗格快照进不了视图，窗格
+   永远停在上一个尝试上，显示过期的 `capabilities` 与一条路由对不上的待决请求——正是
+   Task 8 验收"UI 不得暗示所有窗格能力相同"要防的。现在原地换掉后端掌管的字段，保留窗格
+   位置与本地浏览状态（`scrollOffset`/`search`/`expanded`）；旧尝试的条目与待决请求不保留。
+2. **载荷形状守卫**：`paneFromSnapshot` 会解引用 `capabilities`/`entries`/`pendingApprovals`/
+   `screen`，而客户端 `applyBackendEvent` 外面没有 try/catch、`validateEvent` 只查事件外壳
+   ——一条畸形 `pane.joined` 能让订阅循环抛错停下，此后整条事件流不再前进。守卫挡住每一处
+   解引用。**这处是我审 diff 时自己发现的洞**：第一版只挡顶层字段，漏了 `screen` 半截与
+   `pendingApprovals` 含 `null`。
+3. **`PANE_STATUSES` 五档 → 七档**：契约的 `PaneStatus` 有 `failed`/`blocked`，这处集合漏了
+   两者，`pane.status` 事件会被整条丢弃、窗格永远停在 `running`。这是**第三处**独立折叠
+   （此前只修了 `bridge.ts` 白名单与 `contracts.ts` 的 `isPaneStatus`）。
+
+**反证。** 三处各做一次（去掉 → 测试变红 → 恢复 → sha256 与基准逐字节一致）。第 2 条的
+守卫去掉后，六种畸形载荷里三种立刻 `TypeError`。
+
+**定性更正。** 后端指出 `pane.*` 事件目前**没有任何产出者**（`service.ts` 只发
+`run.started`/`node.status`/`request.created`/`run.finished`，`paneEvent` 零调用点），我核实
+成立。所以三条都是**防御**，等后端开始发 `pane.*` 才生效；我最初写的"用户看到成员还在跑
+而它已经失败"今天不会发生——快照路径本来就正常（`viewFromSnapshot` 直读契约状态，实测
+`failed`/`blocked` 窗格渲染无碍）。后端确认 payload 形状与其它五档一致，前端按
+`payload.status` 读不用改。
+
+**顺带核到一处两侧规则不一致**（后端边界，只报告不改，不阻塞）：`request.created` 是唯一
+带 `paneId` 的真实事件，读模型 `read-model.ts:833-836` 是"窗格不在快照里就声明
+`paneId: null`"，事件侧 `service.ts:553` 是**无条件**合成 `pane_${nodeId}`。实测两种情形
+前端都处理得住。与 `projectId` 双真相同类——同一个事实两侧规则不同，任一侧改动就会分叉。
+
+**验证。** `tsc --noEmit` exit 0；T13 **61/61**；全量 **363 项 350 通过 / 0 失败 / 13 跳过**。
+
 
 ### 2026-12-09（续二）— 前端客户端落地并提交；抓到三处"测试通过但什么都没证明"
 
