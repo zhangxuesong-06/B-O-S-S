@@ -137,3 +137,27 @@ Task 5 最后一项。此前 `writeAuthorityFor` 只在调度器路径上被调�
 
 后端 **298 项 285 通过 / 0 失败 / 13 跳过**，`aba855b` 已推送。拣选后重跑四个
 动作；探测若失败把 `reason` 贴来。
+
+---
+
+## 附三：事件持久化 / 重启续接（`2e5edd9`，Task 3 最后一项）
+
+四个动作全绿收到。最后一项也做完了：`createService({ eventLogPath })`（可选，不破坏现有用法）。
+
+之前事件流只在内存里：重启后序号从 0 重来、旧事件丢失，客户端带着旧 `afterSeq`
+重连会读到另一条时间线。现在可以给一个日志文件：
+
+```ts
+const service = createService({ root, dataDir, eventLogPath: path.join(dataDir, "events.jsonl") });
+```
+
+- 与 `events` 二选一；给 `eventLogPath` 时新建挂在日志上的事件流。
+- 启动从日志恢复——**`lastSeq` 续接**，旧事件可按 `afterSeq` 重放。
+- 每条新事件**同步追加**（JSONL）。
+- 半截尾行被跳过，前面事件仍有效。
+- 恢复只保留尾部（默认 2000 条）；原日志多于容量时标 `overflowed`，`readAfter`
+  返回 `complete: false` 让客户端重取快照。
+
+**不传 `eventLogPath` 时行为与现在完全一致**，所以不用立即改；联调若测"重启后续接"再传。
+
+后端 **301 项 288 通过 / 0 失败 / 13 跳过**，`2e5edd9` 已推送。
