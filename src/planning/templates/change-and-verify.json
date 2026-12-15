@@ -98,7 +98,8 @@
         "src/export/"
       ],
       "approvalOperations": [],
-      "tempDir": "tmp/implement"
+      "tempDir": "tmp/implement",
+      "allowFileApproval": true
     },
     {
       "id": "cases",
@@ -136,7 +137,8 @@
       "approvalOperations": [
         "node --check test/csv.test.cjs"
       ],
-      "tempDir": "tmp/cases"
+      "tempDir": "tmp/cases",
+      "allowFileApproval": true
     },
     {
       "id": "verify",

@@ -739,6 +739,16 @@ test("a_decision_command_can_run_when_there_is_no_view_file", async () => {
   // `ERR_UNKNOWN_SESSION` 拒——看得见却批不了。
   const { BackendService } = await import("../dist/backend/service.js");
   const pendingRun = state({
+    graphs: {
+      tg_1: {
+        ...graph,
+        nodes: graph.nodes.map((node) =>
+          node.id === "impl"
+            ? { ...node, approvalOperations: ["npm test"] }
+            : node,
+        ),
+      },
+    },
     runs: {
       run_1: {
         ...state().runs.run_1,
@@ -1155,4 +1165,81 @@ test("a_solo_run_pane_takes_its_real_identity_and_owns_its_request", () => {
   assert.equal(onlyPane.sessionId, "sess_solo");
   assert.equal(snapshot.requests[0].paneId, "pane_lead");
   assert.equal(snapshot.sessions[0].sessionId, "sess_solo");
+});
+
+test("a_lead_node_with_workspace_write_policy_is_not_projected_read_only", () => {
+  // single-edit：节点角色是 lead，但确认图里策略是 workspace-write、写范围
+  // ["."]、allowFileApproval=true。读模型不能因为角色是 lead 就投成只读，否则
+  // 合法的文件操作审批永远拿不到 approve 能力。
+  const editNode = {
+    ...graph.nodes[0],
+    id: "edit",
+    role: "lead",
+    workspacePolicy: "files",
+    permissionProfile: "workspace-write",
+    readScopes: ["."],
+    writeScopes: ["."],
+    approvalOperations: [],
+    allowFileApproval: true,
+  };
+  const withPolicy = state({
+    graphs: { tg_edit: { ...graph, graphId: "tg_edit", nodes: [editNode], edges: [] } },
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        graphId: "tg_edit",
+        revision: 1,
+        status: "awaiting_user",
+        pendingRequests: [
+          {
+            request: {
+              projectId: "proj_1",
+              runId: "run_1",
+              revision: 1,
+              nodeId: "edit",
+              attemptId: "att_edit_1",
+              sessionId: "sess_edit_1",
+              kind: "permit",
+              connectionEpoch: 1,
+              nativeId: "0",
+            },
+            text: "C:/workspace/hello.txt",
+            command: null,
+          },
+        ],
+      },
+    },
+  });
+  const liveEvidence = {
+    configId: "cfg_cand_lead",
+    capabilities: {
+      "permission.native": {
+        state: "verified",
+        source: "live",
+        version: "1.2.3",
+        profile: "default",
+        checkedAt: now(),
+      },
+    },
+  };
+  const snapshot = assertBackendSnapshot(
+    build({
+      state: withPolicy,
+      runId: "run_1",
+      view: view([
+        pane({ id: "pane_lead", nodeId: "edit", role: "lead", status: "awaiting_permission" }),
+      ]),
+      configs: [liveEvidence],
+    }),
+  );
+  const auth = snapshot.authorisations.find((item) => item.nodeId === "edit");
+  assert.ok(auth);
+  assert.equal(auth.readOnly, false);
+  assert.equal(auth.permissionProfile, "workspace-write");
+  assert.equal(auth.allowFileApproval, true);
+  assert.equal(auth.approvalOperations.length, 0);
+  assert.ok(
+    snapshot.panes[0].capabilities.includes("approve"),
+    "verified permission.native plus allowFileApproval must grant approve",
+  );
 });

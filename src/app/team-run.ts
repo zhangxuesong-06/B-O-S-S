@@ -548,6 +548,7 @@ export async function runLiveTeam(
     readScopes: ["."],
     writeScopes,
     approvalOperations: [],
+    allowFileApproval: false,
     tempDir: `tmp/${nodeId}`,
   });
   // 每个 ACP 尝试拿到独立工作区副本；进程权限仍由供应商围栏负责。

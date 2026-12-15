@@ -5,6 +5,8 @@
  * 用户显式选择后写入项目状态，后续 `task run` 用它启动真实会话。
  */
 
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import path from "node:path";
 
 import { createWindowsSources, discover } from "../discovery/windows.js";
@@ -12,6 +14,32 @@ import type { Candidate } from "../core/contracts.js";
 import type { SelectedAgent } from "../app/solo-run.js";
 import type { ProjectState } from "./settings.js";
 import { saveProjectState } from "./settings.js";
+
+/**
+ * 入口身份指纹：按实际可执行文件内容算 SHA-256。
+ *
+ * 以前 `identityHash` 直接填候选编号（产品名 + 路径的哈希）：同一路径被换
+ * 成另一个可执行文件（升级/替换）时编号不变，旧的能力证据仍会被当成匹配。
+ * 改按文件内容取哈希：内容变了指纹就变，`assess` 会把旧证据降级成 unknown。
+ * 读不到文件时退回路径哈希，不编造内容指纹。
+ */
+export async function entryFingerprint(executable: string): Promise<string> {
+  try {
+    const digest = createHash("sha256");
+    await new Promise<void>((resolve, reject) => {
+      const stream = createReadStream(executable);
+      stream.on("data", (chunk) => digest.update(chunk));
+      stream.on("error", reject);
+      stream.on("end", () => resolve());
+    });
+    return `sha256:${digest.digest("hex")}`;
+  } catch {
+    return `path:${createHash("sha256")
+      .update(path.resolve(executable))
+      .digest("hex")
+      .slice(0, 32)}`;
+  }
+}
 
 export interface AgentSummary {
   candidateId: string;
@@ -142,7 +170,7 @@ export async function selectAgent(
     transport: launch.transport,
     version: candidate.version,
     profile: "default",
-    identityHash: candidate.id,
+    identityHash: await entryFingerprint(summary.entry as string),
     selectedAt: new Date().toISOString(),
     ...(options.model ? { requestedModel: options.model } : {}),
   };

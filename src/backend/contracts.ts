@@ -366,10 +366,13 @@ export function capabilitiesFor(inputs: CapabilityInputs): FrontendCapability[] 
     caps.push("answer");
   }
   // approve 的前提是这个节点确实还有需要逐次决定的许可；没有审批项时
-  // 给出“批准”只会把用户引向一个空动作。
+  // 给出“批准”只会把用户引向一个空动作。许可分两类：
+  // - `approvalOperations`：逐次审批的命令；
+  // - `allowFileApproval`：写范围内申请逐次审批的文件操作（例如原生编辑
+  //   许可）。single-edit 的命令清单为空，但允许文件操作审批。
   if (
     isVerified(config, "permission.native") &&
-    (auth.approvalOperations?.length ?? 0) > 0
+    ((auth.approvalOperations?.length ?? 0) > 0 || auth.allowFileApproval === true)
   ) {
     caps.push("approve");
   }
@@ -635,6 +638,11 @@ const assertAuthorisation = (value: unknown, path: string): NodeAuthorisation =>
     readOnly: requiredBoolean(record.readOnly, `${path}.readOnly`),
     allowMemberInput: requiredBoolean(record.allowMemberInput, `${path}.allowMemberInput`),
     allowAnswer: requiredBoolean(record.allowAnswer, `${path}.allowAnswer`),
+    // 旧快照可能没有这个字段：缺省按旧语义（false）而不是整份快照被拒。
+    allowFileApproval:
+      record.allowFileApproval === undefined
+        ? false
+        : requiredBoolean(record.allowFileApproval, `${path}.allowFileApproval`),
     approvalOperations: stringList(record.approvalOperations, `${path}.approvalOperations`),
   };
 };
@@ -1680,9 +1688,71 @@ const checkRequestDecision: (
     );
   }
 
-  // 执行时重新核对能力：快照可能已过期。没有窗格的请求没有能力可查。
+  // 执行时重新核对能力：快照可能已过期。没有窗格的请求没有窗格能力可查，
+  // 但真实成员（live 运行）的许可仍必须按尝试授权检查——视图还没写出来时
+  // 跳过能力校验，会让同一请求在缺视图时被放行。合成的/转发场景保留原语义。
   if (pane) {
     requireCapability(pane, scope.type === "request.answer" ? "answer" : "approve", scope);
+  } else if (pending.kind === "permit" && scope.snapshot.run?.mode === "live") {
+    const decisionAuth = scope.snapshot.authorisations.find(
+      (item) => item.nodeId === ref.nodeId,
+    );
+    const config = scope.snapshot.configs.find(
+      (item) => item.configId === decisionAuth?.configId,
+    );
+    const allowed =
+      decisionAuth && config
+        ? capabilitiesFor({
+            config,
+            auth: decisionAuth,
+            inputEnabled: false,
+          })
+        : [];
+    if (!allowed.includes("approve")) {
+      fail(
+        "ERR_CAPABILITY_REQUIRED",
+        "payload.request",
+        `approve is not available for node ${ref.nodeId} without a pane`,
+      );
+    }
+  }
+
+  // 逐请求授权（P0-3/5）：许可请求必须匹配节点的审批策略。这与窗格级的
+  // "有没有批准能力"分开——能力相对稳定，而请求类型与目标是每次决定时
+  // 核对的：文件操作需要 allowFileApproval 且非只读；命令必须列在
+  // approvalOperations 里。没有视图（paneId:null）的请求同样要检查。
+  if (pending.kind === "permit") {
+    const decisionAuth = scope.snapshot.authorisations.find(
+      (item) => item.nodeId === ref.nodeId,
+    );
+    if (!decisionAuth) {
+      fail("ERR_APPROVAL_NOT_ALLOWED", "payload.request", "no authorisation for the request's node");
+    }
+    const command = pending.command ?? null;
+    const isFileOperation = command === null || command.trim() === "";
+    if (isFileOperation) {
+      if (decisionAuth.allowFileApproval !== true || decisionAuth.readOnly) {
+        fail(
+          "ERR_APPROVAL_NOT_ALLOWED",
+          "payload.request",
+          "file approval is not allowed by this node's policy",
+        );
+      }
+    } else {
+      const wanted = command.trim();
+      const allowedOps = decisionAuth.approvalOperations ?? [];
+      const matches = allowedOps.some((entry) => {
+        const listed = entry.trim();
+        return listed.length > 0 && (wanted === listed || wanted.startsWith(`${listed} `));
+      });
+      if (!matches) {
+        fail(
+          "ERR_APPROVAL_NOT_ALLOWED",
+          "payload.request",
+          "command is not listed in this node's approvalOperations",
+        );
+      }
+    }
   }
 
   if (scope.type === "request.answer") {

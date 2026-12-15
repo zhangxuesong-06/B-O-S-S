@@ -353,13 +353,20 @@ export class AcpPort implements RuntimePort {
     ) {
       return nativeOptionId;
     }
-    const wanted =
-      decision === "approve"
-        ? (option: AcpPermissionOption) =>
-            option.kind?.startsWith("allow") ?? false
-        : (option: AcpPermissionOption) =>
-            option.kind?.startsWith("reject") ?? false;
-    return pending.options.find(wanted)?.optionId ?? null;
+    // 优先一次性选项（allow_once / reject_once），避免用"始终允许/始终拒绝"
+    // 这类长期选项替用户做持久决定。没有一次性选项才退回同前缀的任意项。
+    const kindOf = (option: AcpPermissionOption): string =>
+      (option.kind ?? "").toLowerCase();
+    const prefix = decision === "approve" ? "allow" : "reject";
+    const once = pending.options.find(
+      (option) =>
+        kindOf(option) === `${prefix}_once` ||
+        (kindOf(option).includes(prefix) && kindOf(option).includes("once")),
+    );
+    const any = pending.options.find((option) =>
+      kindOf(option).startsWith(prefix),
+    );
+    return (once ?? any)?.optionId ?? null;
   }
 
   async send(

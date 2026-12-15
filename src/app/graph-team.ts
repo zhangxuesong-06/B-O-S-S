@@ -240,6 +240,8 @@ export async function runGraphTeam(
       sessionId: `sess_${node.id}_${options.graph.revision}`,
       writeScopes: node.writeScopes ?? ["."],
       readScopes: node.readScopes ?? ["."],
+      approvalOperations: node.approvalOperations ?? [],
+      allowFileApproval: node.allowFileApproval === true,
       // 按请求寻址：多成员同时等许可时，用户批准的是哪一条就只能唤醒哪一条。
       // 用共享队列会按醒来顺序发放，用户批准乙、甲却拿到批准。
       decide: (pending) =>

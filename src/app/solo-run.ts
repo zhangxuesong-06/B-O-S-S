@@ -82,6 +82,19 @@ export interface SoloRunOptions {
    */
   attemptId?: string;
   sessionId?: string;
+  /** 范围内仍需逐次审批的命令（来自确认后的节点策略）。 */
+  approvalOperations?: string[];
+  /** 允许在写范围内申请逐次审批的文件操作（来自确认后的节点策略）。 */
+  allowFileApproval?: boolean;
+  /**
+   * 原生许可请求的批准能力是否已验证（P0-2）。
+   *
+   * 缺省 `true`（直接调用 runSoloAgent 的旧路径/测试）；真实运行由调用方先
+   * 做受控许可往返或读已存证据。`false` 时收到需要用户批准的许可请求直接
+   * 拒绝并以 blocked 收尾，不进入 180 秒等待。
+   */
+  permissionCapabilityVerified?: boolean;
+  permissionBlockReason?: string;
   /** 从上一轮尚未写回的交付里带入基线的文件。 */
   seedFiles?: Array<{ relativePath: string; sourcePath: string }>;
   /** 用户对该权限请求的决定；由 CLI 从决定文件读出。 */
@@ -125,6 +138,19 @@ export interface SoloRunResult {
 }
 
 const now = (): string => new Date().toISOString();
+
+const commandApprovalAllowed = (
+  approvalOperations: string[] | undefined,
+  command: string | null,
+): boolean => {
+  if (!command) return false;
+  const wanted = command.trim();
+  if (!wanted) return false;
+  return (approvalOperations ?? []).some((entry) => {
+    const listed = entry.trim();
+    return listed.length > 0 && (wanted === listed || wanted.startsWith(`${listed} `));
+  });
+};
 
 const normalizeRel = (value: string): string =>
   value
@@ -192,7 +218,7 @@ export const configFor = (agent: SelectedAgent): LaunchConfig => ({
     : {}),
 });
 
-const portFor = (config: LaunchConfig, factory?: (c: LaunchConfig) => RuntimePort) =>
+export const portFor = (config: LaunchConfig, factory?: (c: LaunchConfig) => RuntimePort) =>
   factory?.(config) ??
   (config.transport === "acp"
     ? acpPort(config)
@@ -289,7 +315,8 @@ export async function runSoloAgent(
       permissionProfile: readOnlyScope ? "readonly" : "workspace-write",
       readScopes: options.readScopes ?? ["."],
       writeScopes: options.writeScopes ?? ["."],
-      approvalOperations: [],
+      approvalOperations: [...(options.approvalOperations ?? [])],
+      allowFileApproval: options.allowFileApproval === true,
       tempDir: "tmp/solo",
     },
   });
@@ -357,6 +384,7 @@ export async function runSoloAgent(
   // 目标试。两个维度都要限，所以两个都记。
   const deniedTargets = new Set<string>();
   let quotaExceeded = false;
+  let permissionBlocked: string | null = null;
   const quota = options.scopeQuota ?? DEFAULT_SCOPE_QUOTA;
   let session: RuntimeSession;
   const startContext = {
@@ -483,6 +511,7 @@ export async function runSoloAgent(
         if (outside.length > 0) {
           denials += 1;
           for (const target of outside) deniedTargets.add(target);
+          // 越界请求：直接拒绝，不占用户的审批（见下方配额）。
           // 超限判定用严格大于：`maxDenials: 8` 意思是"允许 8 次"，第 9 次
           // 才是反复试探。
           const overQuota =
@@ -512,6 +541,52 @@ export async function runSoloAgent(
           }
           continue;
         }
+        // 逐请求授权：请求必须匹配节点的审批策略，否则直接拒绝，不交给
+        // 用户——用户没有能力批准一条策略外的请求。文件操作与命令清单分开：
+        // 文件操作要有 allowFileApproval 且非只读；命令要列在
+        // approvalOperations 里。
+        const isFileOperation = command === null || command.trim() === "";
+        const policyAllows = isFileOperation
+          ? options.allowFileApproval === true && !readOnlyScope
+          : commandApprovalAllowed(options.approvalOperations, command);
+        if (!policyAllows) {
+          view = reduceView(view, {
+            type: "scope.denied",
+            paneId: pane.id,
+            nativeId: request.nativeId,
+            operation: isFileOperation ? "edit" : "command",
+            target: isFileOperation ? text : command ?? text,
+            reason: isFileOperation
+              ? "file approval is not allowed by this node's policy (allowFileApproval=false or read-only)"
+              : "command is not listed in the node's approvalOperations",
+            time: now(),
+          });
+          await port.send(session, {
+            kind: "decision",
+            sessionId,
+            request,
+            decision: "deny",
+          });
+          continue;
+        }
+        if (options.permissionCapabilityVerified === false) {
+          // 没有已验证的许可能力：这条原生请求拿不到用户批准，不要进入
+          // 180 秒等待——直接拒绝并以 blocked 收尾，把原因说清楚。
+          permissionBlocked =
+            options.permissionBlockReason ??
+            "permission.native capability is not verified for this config; cannot obtain user approval";
+          entries(`无法等待用户批准：${permissionBlocked}`, "result", "host");
+          // 窗格只有五档，没有 blocked：用 awaiting_user 表示"等用户决定"；
+          // 真实的 blocked 由运行记录（nodeResults）带进快照。
+          setStatus("awaiting_user");
+          await port.send(session, {
+            kind: "decision",
+            sessionId,
+            request,
+            decision: "deny",
+          });
+          break;
+        }
         const pendingItem: SoloPending = { request, text, command };
         pending.push(pendingItem);
         view = reduceView(view, {
@@ -526,12 +601,20 @@ export async function runSoloAgent(
         setStatus("awaiting_permission");
         await options.onPending?.([...pending]);
         const decision = await options.decide(pendingItem);
-        await port.send(session, {
+        const delivery = await port.send(session, {
           kind: "decision",
           sessionId,
           request,
           decision,
         });
+        // 决定写盘只是"已记录"；还要确认它真的交回了原调用。
+        if (delivery.state !== "delivered") {
+          entries(
+            `决定已记录，但未确认交回原调用：${delivery.state}${delivery.detail ? `（${delivery.detail}）` : ""}`,
+            "result",
+            "host",
+          );
+        }
         // 已决定的不再算待答。
         const index = pending.indexOf(pendingItem);
         if (index >= 0) pending.splice(index, 1);
@@ -594,6 +677,20 @@ export async function runSoloAgent(
     return {
       status: "blocked",
       reason: `exceeded the scope-denial quota (${denials} denials / ${deniedTargets.size} targets); stop the node or revise its scopes`,
+      finalText: text,
+      entries: view.panes[0]!.entries.length,
+      pending,
+      denials,
+      workspace: prepared.workspace,
+      scopeViolations: [],
+      fenceEvidence,
+      view,
+    };
+  }
+  if (permissionBlocked !== null) {
+    return {
+      status: "blocked",
+      reason: permissionBlocked,
       finalText: text,
       entries: view.panes[0]!.entries.length,
       pending,

@@ -128,6 +128,14 @@ export interface Assignment {
   writeScopes: string[];
   /** 范围内仍需逐次审批的命令。 */
   approvalOperations: string[];
+  /**
+   * 允许在写范围内申请逐次审批的文件操作（例如原生 ACP 编辑许可）。
+   *
+   * 与 `approvalOperations` 分开：后者限定"哪些命令可以逐次申请"，这项
+   * 限定"范围内的文件修改可以逐次申请"。`single-edit` 的文件编辑许可是
+   * 这类，它的命令审批列表保持为空。
+   */
+  allowFileApproval: boolean;
   /** 宿主为该尝试分配的私有临时目录（相对尝试临时根）。 */
   tempDir: string;
 }
@@ -718,6 +726,8 @@ export interface NodeAuthorisation {
   allowMemberInput: boolean;
   /** 节点策略是否允许用户回答澄清。 */
   allowAnswer: boolean;
+  /** 允许在写范围内申请逐次审批的文件操作（与命令清单分开）。 */
+  allowFileApproval: boolean;
   /** 范围内仍需逐次审批的命令；为空表示这个节点没有需要决定的许可。 */
   approvalOperations: string[];
 }

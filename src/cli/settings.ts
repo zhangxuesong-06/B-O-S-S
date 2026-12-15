@@ -9,6 +9,30 @@ import type { ProjectSettings } from "../ui/settings.js";
 import type { RequestRef } from "../core/contracts.js";
 import type { SelectedAgent } from "../app/solo-run.js";
 
+/**
+ * 运行启动时绑定的节点策略与实际配置（读模型据此投影窗格授权）。
+ *
+ * 真实运行在开始前就确定"这个节点用哪个 configId、什么权限档、哪些范围、
+ * 能不能申请文件审批"。读模型不再按角色名猜（single-edit 的节点角色是
+ * lead，但它的策略是 workspace-write）。
+ */
+export interface RunNodeBinding {
+  nodeId: string;
+  /** 该节点在这次运行里的窗格 id（单会话是 pane_lead，图运行是 pane_<nodeId>）。 */
+  paneId: string;
+  configId: string;
+  attemptId: string;
+  sessionId: string;
+  permissionProfile: string;
+  readOnly: boolean;
+  allowMemberInput: boolean;
+  allowAnswer: boolean;
+  allowFileApproval: boolean;
+  approvalOperations: string[];
+  readScopes: string[];
+  writeScopes: string[];
+}
+
 export interface ProjectRunState {
   runId: string;
   graphId: string;
@@ -74,6 +98,8 @@ export interface ProjectRunState {
   baseFrom?: string;
   /** 依赖的前置交付路径。 */
   prerequisites?: string[];
+  /** 每个节点本次运行实际绑定的配置与策略；缺省时读模型按图节点回退。 */
+  bindings?: Record<string, RunNodeBinding>;
   /**
    * 跑这次运行的进程（Task 9）。
    *

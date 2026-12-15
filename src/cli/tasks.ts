@@ -9,12 +9,22 @@ import { requestKey } from "../core/validate.js";
 import { LiveBudget, loadLiveProfiles } from "../app/live-budget.js";
 import { runGraphTeam } from "../app/graph-team.js";
 import {
+  configFor,
   runSoloAgent,
   renderSoloView,
   saveSoloView,
   waitForSoloDecision,
   type SoloPending,
 } from "../app/solo-run.js";
+import {
+  probePermissionNative,
+  type PermissionProbeOptions,
+  type PermissionProbeResult,
+} from "../app/capability-probe.js";
+import {
+  hasVerifiedCapability,
+  recordCapabilityEvidence,
+} from "../backend/capability-evidence.js";
 import {
   runLiveTeam,
   runScriptedTeam,
@@ -33,11 +43,53 @@ import type { ViewState } from "../ui/transcript.js";
 import {
   confirm,
   draftPlan,
+  isReadOnlyNode,
   validateGraph,
+  type GraphNode,
   type Issue,
   type TaskGraph,
 } from "../planning/graph.js";
-import type { ProjectState, ProjectRunState } from "./settings.js";
+import type {
+  ProjectState,
+  ProjectRunState,
+  RunNodeBinding,
+} from "./settings.js";
+
+/**
+ * 运行启动时绑定的节点策略（读模型据此投影授权，不按角色名猜）。
+ *
+ * `single-edit` 的节点角色是 `lead`、策略却是 `workspace-write` 且有写范围；
+ * 只按角色把 Lead 当只读会让它的权限投影成只读（并要求不了文件审批）。
+ * 有效只读看节点策略：`permissionProfile`/`workspacePolicy` 是只读，或没有
+ * 可写范围。
+ */
+const bindNode = (
+  node: GraphNode,
+  paneId: string,
+  configId: string,
+  attemptId: string,
+  sessionId: string,
+): RunNodeBinding => {
+  const readScopes = [...(node.readScopes ?? ["."])];
+  const writeScopes = [...(node.writeScopes ?? ["."])];
+  const readOnly = isReadOnlyNode(node) || writeScopes.length === 0;
+  return {
+    nodeId: node.id,
+    paneId,
+    configId,
+    attemptId,
+    sessionId,
+    permissionProfile:
+      node.permissionProfile ?? (readOnly ? "readonly" : "workspace-write"),
+    readOnly,
+    allowMemberInput: !readOnly,
+    allowAnswer: true,
+    allowFileApproval: node.allowFileApproval === true,
+    approvalOperations: [...(node.approvalOperations ?? [])],
+    readScopes,
+    writeScopes,
+  };
+};
 import { saveProjectState } from "./settings.js";
 
 export interface TaskSummary {
@@ -158,6 +210,8 @@ export interface RunTaskOptions {
     seedFiles: Array<{ relativePath: string; sourcePath: string }>;
     prerequisites: string[];
   };
+  /** 测试注入的许可往返探测（缺省 `probePermissionNative`）。 */
+  permissionProbe?: (options: PermissionProbeOptions) => Promise<PermissionProbeResult>;
 }
 
 /**
@@ -641,6 +695,23 @@ async function runGraphTask(
   await rm(decideFile, { force: true });
   await mkdir(runRoot, { recursive: true });
 
+  // 每个节点启动前就固定它的配置与策略（graph-team 的选配规则：只读角色
+  // 用 Lead 的配置，其余用成员——与 runGraphTeam 一致）。
+  const bindings: Record<string, RunNodeBinding> = {};
+  for (const node of graph.nodes) {
+    const readOnlyRole =
+      node.role === "lead" ||
+      node.role === "analysis" ||
+      node.role === "verification";
+    const agentForNode = readOnlyRole ? lead : member;
+    bindings[node.id] = bindNode(
+      node,
+      `pane_${node.id}`,
+      `cfg_${agentForNode.candidateId}`,
+      `att_${node.id}_${graph.revision}`,
+      `sess_${node.id}_${graph.revision}`,
+    );
+  }
   const run: ProjectRunState = {
     runId,
     graphId: graph.graphId,
@@ -649,6 +720,7 @@ async function runGraphTask(
     pendingRequests: [],
     createdAt: new Date().toISOString(),
     mode: "live",
+    bindings,
     // 重启对账靠它判活：这个进程不在了，这次运行就没人跑了。
     ownerPid: process.pid,
     // 运行中也能 watch：graph-team 会把窗格实时写进这个文件。
@@ -789,6 +861,15 @@ async function runSelectedAgent(
   await rm(decideFile, { force: true });
   await mkdir(runRoot, { recursive: true });
 
+  const attemptId = `att_${node.id}_${graph.revision}`;
+  const sessionId = `sess_${node.id}_${graph.revision}`;
+  const binding = bindNode(
+    node,
+    "pane_lead",
+    `cfg_${agent.candidateId}`,
+    attemptId,
+    sessionId,
+  );
   const run: ProjectRunState = {
     runId,
     graphId: graph.graphId,
@@ -797,6 +878,8 @@ async function runSelectedAgent(
     pendingRequests: [],
     createdAt: new Date().toISOString(),
     mode: "live",
+    // 启动时固定的节点策略与配置：授权投影依据它，不按角色名猜。
+    bindings: { [node.id]: binding },
     // 重启对账靠它判活：这个进程不在了，这次运行就没人跑了。
     ownerPid: process.pid,
     // 运行中也能 watch：每次事件都重写这个文件。
@@ -807,6 +890,48 @@ async function runSelectedAgent(
   state.runs[runId] = run;
   await saveProjectState(state);
   await options.onStarted?.(run);
+
+  // 许可岗位的批准能力（P0-2）：先看已存证据（按配置/版本/指纹重评估），
+  // 没有就做一次受控许可往返（受管副本里一次性拒绝），成功才持久化证据。
+  // 没有已验证的许可能力时不进入 180 秒等待——由 runSoloAgent 直接拒绝并
+  // 以 blocked 收尾说明原因。
+  const permissionPolicy =
+    binding.allowFileApproval || binding.approvalOperations.length > 0;
+  let permissionCapabilityVerified = true;
+  let permissionBlockReason: string | undefined;
+  if (!binding.readOnly) {
+    if (!permissionPolicy) {
+      permissionCapabilityVerified = false;
+      permissionBlockReason =
+        "node policy does not allow permission approval (allowFileApproval=false and approvalOperations=[])";
+    } else {
+      const config = configFor(agent);
+      permissionCapabilityVerified = await hasVerifiedCapability(
+        state,
+        config,
+        "permission.native",
+      );
+      if (!permissionCapabilityVerified) {
+        const probe = await (options.permissionProbe ?? probePermissionNative)({
+          agent,
+          dataDir: state.dataDir,
+        });
+        if (probe.ok && probe.evidence) {
+          await recordCapabilityEvidence(
+            state.dataDir,
+            config,
+            probe.evidence,
+            agent.product,
+          );
+          permissionCapabilityVerified = true;
+        } else {
+          permissionBlockReason = `permission.native capability is not verified: ${
+            probe.reason ?? "no native permission round-trip"
+          }`;
+        }
+      }
+    }
+  }
 
   const result = await runSoloAgent({
     root: state.root,
@@ -820,11 +945,18 @@ async function runSelectedAgent(
     instruction: node.instruction,
     nodeId: node.id,
     role: node.role,
+    // 节点策略同步进这次尝试：范围、命令审批清单与文件操作审批开关。
+    readScopes: binding.readScopes,
+    writeScopes: binding.writeScopes,
+    approvalOperations: binding.approvalOperations,
+    allowFileApproval: binding.allowFileApproval,
+    permissionCapabilityVerified,
+    ...(permissionBlockReason ? { permissionBlockReason } : {}),
     // 窗格身份与读模型的合成规则一致（att_<node>_<rev> / sess_<node>_<rev>）：
     // 待决请求引用里的 attemptId/sessionId 才能和快照里的窗格对得上，否则
     // 校验器会拒整份快照（真实 OpenCode 单会话运行实测）。
-    attemptId: `att_${node.id}_${graph.revision}`,
-    sessionId: `sess_${node.id}_${graph.revision}`,
+    attemptId,
+    sessionId,
     // 按请求寻址：正式路径把决定写在 permits[requestKey] 里（`decideRun` 带
     // 引用时），这里必须拿同一条请求的键去取——不传键只会读旧的 permitQueue，
     // 永远等不到服务写下的那条决定（真实 OpenCode 单节点运行实测 180s 超时）。
