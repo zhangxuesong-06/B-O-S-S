@@ -38,6 +38,49 @@
 
 ## 工作记录
 
+### 2026-12-15 — 前后端架构 Task 4–5 与事件持久化（后端）
+
+分支 `backend/contracts-snapshot-events`。工作区已迁到 E 盘（`E:\DSH WorkSpace\B-O-S-S-backend`），
+`dist/` 已移出仓库、两端 `package.json` 加了 `pretest: npm run build`（新克隆先 `npm install && npm run build`）。
+
+**Task 4 运行模式分离。** `src/adapters/runtime-registry.ts` 从证据推出 `structured` / `observe` /
+`result` 三档模式；证据三条缺一不可（`state === "verified"`、来源非 fixture/metadata、带版本）。
+`cca9f54` 让调度器与注册表共用同一个 `isProven`——此前两处判定分叉，同一份夹具证据在调度器能通过、
+在注册表不能。
+
+**Task 5 权限与配额。** `71bdd98` 越界配额（`maxDenials: 8` / `maxTargets: 4`，两个维度都限，重复
+上报也计数；判定用严格大于）；`346a6b6` 配额接到真实运行（`solo-run` 的拒绝分支，超限掐断尝试）；
+`45f4399` 写权限按边界证据分档；`b6729cf` 修正为三档——`parentChildTested` 区分"探测没跑成（无宿主）"
+与"跑了未通过"，后者才降级只读；`aba855b` 把门槛接进真实运行路径（`graph-team` 的 `runNode` 对有写
+范围的节点跑 `qualifyScope`）——此前 `writeAuthorityFor` 只在调度器路径被调用，而 `claimReady` 没有
+生产调用方，那条规格在真机上从未生效。
+
+**前后端协作修掉的缺陷**（前端真机验证逐条报出）：
+- 六条命令的回执形状与客户端读取不符（`c308e9a`）——回执 `result` 是开放对象，形状错了测试不会红。
+- 无 view 时会话缺席导致待办"看得见却批不了"（`a91ebb7`）；交付回执丢明细（同）；`pane.status` 折叠
+  失败成 done（同，用一次性断言落地，七档 `PaneStatus` 只在别的分支）。
+- `snapshot(query)` 查另一张图被忽略（`ce23e7f`）；校验用快照不认命令的 `runId`（`406c271`）。
+- 团队决定读不到：按请求寻址后只改了写入方没改读取方（`0bfa447`，自己引入的回归）；
+  `request.answer` 回执缺 `ok`/`file`（同）。
+- `RunSnapshot.team` 进契约（`f5c4adc`，只三项摘要）；`attempt.stop` 不再要求 `paneId`（`0b8ecf3`）；
+  脚本化团队引用用任务图真实节点编号（`d89d2d0`）。
+- 读模型的**授权链整条断着**（`bde7c45`）：`authorisationsOf` 从空 `panes` 里找 `configId` → 永远
+  返回 `[]` → 每个窗格都是"未验证只读"，有已验证证据也不给 send/answer/approve。改为按 `configIdFor`
+  直接推；`approvalOperations` 同样从空数组改为读任务图节点定义。窗格来源按传输方式给（`command` →
+  `result-only`）。
+
+**Task 3 剩余：事件持久化（`2e5edd9`）。** `EventLog`（JSONL，同步追加）；`EventStream` 构造时从日志
+恢复（`lastSeq` 续接、半截尾行跳过、超出容量标 `overflowed`）；`createService({ eventLogPath })`。
+
+**验证。** 后端全套 **301 项 288 通过 / 0 失败 / 13 跳过**。前端真机验证四个用户动作全部跑通（动作 3
+"只停止一个成员"覆盖到"能构造 → 过校验 → 该拒时如实拒"，不是"真停下正在跑的"）。跨端验证 8/8
+（用前端切换后的真实校验器）。前端契约已切到 `src/core/contracts.ts`（`766603c`）。
+
+**未做（交接说明）：** Task 7 终端 ConPTY（已裁定推迟）；Task 8 剩余（结构化/终端窗格同屏——需 Task 7 的
+终端窗格）；Task 9 恢复与发行证据（未开始）；Task 10 Linux/macOS（范围外）。`run.pause/resume/cancel/retry`、
+`attempt.retry`、`member.send/input.enable/revoke` 仍返回 `failed` 并说明原因（需活会话句柄）。
+`graph-team` 是硬编码三段流水线，不是依赖驱动调度，所以"只停一个成员、独立成员继续"只能部分成立。
+
 ### 2026-12-09 — 前后端架构 Task 1–3（后端）
 
 分支 `backend/contracts-snapshot-events`，17 个提交，基线 `main@6bb15a0`。全部工作在独立工作树
