@@ -8,12 +8,17 @@
 
 import type { RequestRef } from "../core/contracts.js";
 import { requestKey } from "../core/validate.js";
-import { listApprovals } from "../ui/management.js";
-import { renderView, type ViewState } from "../ui/transcript.js";
+import {
+  listApprovals,
+  type ApprovalView,
+  type ManagementAction,
+} from "../ui/management.js";
+import { renderView, type UiPane, type ViewState } from "../ui/transcript.js";
 import type {
   ClientCommand,
   BackendSnapshot,
   ClientReceipt,
+  FrontendCapability,
   RunSnapshot,
 } from "./contracts.js";
 import type { FrontendClient } from "./client.js";
@@ -411,17 +416,68 @@ export interface DecisionPrompter {
   readonly awaitDecisions: boolean;
 }
 
+/** 一条请求当前的处理状态；键是完整 `requestKey`。 */
+export type DecisionState = "submitting" | "accepted" | "refused" | "unknown";
+
+/** 提示器把回执转成用户能看懂的一句话；返回 null 表示成功、不必打扰。 */
+export type DecisionReporter = (report: {
+  state: DecisionState;
+  title: string;
+  action: "approve" | "reject" | "answer";
+  request: RequestRef;
+  /** 明确拒绝时的错误码，如 `ERR_CAPABILITY_REQUIRED`。 */
+  code?: string | null;
+  detail?: string | null;
+  /** 零条命令时的原因（窗格缺能力等）。 */
+  noCommandReason?: string;
+}) => void;
+
+/** 默认报告：直接打印到标准输出。 */
+const defaultReporter: DecisionReporter = (report) => {
+  const action =
+    report.action === "answer"
+      ? "回答"
+      : report.action === "approve"
+        ? "批准"
+        : "拒绝";
+  const head = `「${report.title}」${action}`;
+  if (report.state === "refused") {
+    console.log(
+      `${head}未被接受${report.code ? `（${report.code}）` : ""}` +
+        `${report.detail ? `：${report.detail}` : ""}`,
+    );
+    return;
+  }
+  if (report.state === "unknown") {
+    console.log(
+      `${head}的结果未知：后端是否记录了这条决定无法确认` +
+        `${report.detail ? `（${report.detail}）` : ""}。请核对运行状态后再决定是否重试。`,
+    );
+    return;
+  }
+  if (report.noCommandReason) {
+    console.log(`${head}没有发出命令：${report.noCommandReason}`);
+  }
+};
+
 /**
  * 交互式决定提示：每个待决请求只问一次。
  *
  * 提问前先在本地确认这个请求确实能产生决定命令（种类、能力、完整路由）；
  * 问不出命令的请求不打扰用户。`autoApprove` 时批准与回答都自动给出。
+ *
+ * **回执必须告诉用户**：命令发出不等于后端接受了。区分四种状态——
+ * 提交中（已问未回）、已受理、明确被拒（带错误码与原因）、结果未知（传输失败
+ * 或回执对不上）。被拒与未知都**不循环重发**：同一次运行里这个请求不再自动问，
+ * 直到刷新后状态变化。
  */
 export function createDecisionPrompter(
   client: FrontendClient,
   prompt: Prompt,
   autoApprove = false,
+  report: DecisionReporter = defaultReporter,
 ): DecisionPrompter {
+  // 完整 requestKey；同一请求的并发提示靠它挡住。
   const asked = new Set<string>();
   return {
     awaitDecisions: true,
@@ -430,6 +486,8 @@ export function createDecisionPrompter(
       await client.sync();
       for (const approval of listApprovals(client.view)) {
         const key = requestKey(approval.request);
+        // **提问前**就登记：`onChange` 每次事件都会并发触发 `void prompter.drain()`，
+        // 登记晚一拍，同一请求会在前一次还在等用户回答时被再问一遍。
         if (asked.has(key)) continue;
         asked.add(key);
         if (approval.request.kind === "ask") {
@@ -437,13 +495,8 @@ export function createDecisionPrompter(
           const text = autoApprove
             ? "继续"
             : (await prompt(`${approval.title}\n回答：`, "")).trim();
-          if (text) {
-            await client.act({
-              type: "answer",
-              requestRef: approval.request,
-              text,
-            });
-          }
+          if (!text) continue;
+          await decide(approval, "answer", text);
           continue;
         }
         // 无人值守时一律批准，不提问。
@@ -457,13 +510,95 @@ export function createDecisionPrompter(
                 )
               ).trim(),
             );
-        await client.act({
-          type: approved ? "approve" : "reject",
-          requestRef: approval.request,
-        });
+        await decide(approval, approved ? "approve" : "reject");
       }
     },
   };
+
+  /**
+   * 未归属请求的授权核验：按请求的 `nodeId` 在当前视图里找窗格。
+   *
+   * 事件里的 paneId 可能与快照对不上（单会话实际窗格是 `pane_lead`，事件仍发
+   * `pane_edit`），请求会被登记成未归属；`managementCommands` 对未归属请求的
+   * `allowed()` 恒为 true，等于跳过能力核对——命令能发出去，后端按真实窗格拒绝。
+   *
+   * 这里只做**本地**核验，不刷新：`reload` 走 `viewFromSnapshot` 整份重建视图，
+   * 事件登记的请求会随快照消失，而"未归属请求必须仍能决定"是既有契约
+   * （`a_request_with_no_pane_can_still_be_picked_and_decided`）。
+   *
+   * 返回 null 表示找不到对应窗格——那就不替后端判断，仍按未归属发出，由回执报告。
+   */
+  function paneForUnowned(approval: ApprovalView): UiPane | null {
+    if (approval.paneId !== null) return null;
+    const nodeId = approval.request.nodeId;
+    if (!nodeId) return null;
+    return client.view.panes.find((pane) => pane.nodeId === nodeId) ?? null;
+  }
+
+  /**
+   * 问完之后提交，并按回执如实报告。
+   *
+   * 登记由调用方在**提问前**完成（并发保护），这里只负责提交与报告：命令零条时
+   * 说明原因；回执是 `rejected` / `failed` 时带错误码与原因；客户端合成的
+   * `unknown` 如实说"结果未知"，不声称成功。
+   */
+  async function decide(
+    approval: ApprovalView,
+    action: "approve" | "reject" | "answer",
+    answerText?: string,
+  ): Promise<void> {
+    const base = { title: approval.title, action, request: approval.request };
+
+    // 未归属的请求按 nodeId 找窗格核验能力：没有该能力就不发命令（发了后端也会拒）。
+    const needed: FrontendCapability = action === "answer" ? "answer" : "approve";
+    const owner = paneForUnowned(approval);
+    if (owner && owner.capabilities !== undefined && !owner.capabilities.includes(needed)) {
+      report({
+        ...base,
+        state: "accepted",
+        noCommandReason: `窗格 ${owner.id} 没有 ${needed} 能力`,
+      });
+      return;
+    }
+
+    const act: ManagementAction =
+      action === "answer"
+        ? { type: "answer", requestRef: approval.request, text: answerText ?? "" }
+        : { type: action, requestRef: approval.request };
+
+    const receipts = await client.act(act);
+    if (receipts.length === 0) {
+      // 零条命令不是"成功"：窗格缺能力或路由不全时 managementCommands 不产生命令。
+      report({
+        ...base,
+        state: "accepted",
+        noCommandReason:
+          approval.paneId === null
+            ? "该请求没有可归属的窗格，前端无法按当前授权确认这次操作"
+            : `窗格 ${approval.paneId} 没有 ${needed} 能力`,
+      });
+      return;
+    }
+    for (const receipt of receipts) {
+      if (receipt.status === "rejected" || receipt.status === "failed") {
+        report({
+          ...base,
+          state: "refused",
+          code: receipt.code ?? null,
+          detail: receipt.detail ?? null,
+        });
+        continue;
+      }
+      if (receipt.status === "unknown") {
+        report({
+          ...base,
+          state: "unknown",
+          code: receipt.code ?? null,
+          detail: receipt.detail ?? null,
+        });
+      }
+    }
+  }
 }
 
 /** 交付决定：只问一次，交给后端命令写回。`autoApprove` 时不提问。 */

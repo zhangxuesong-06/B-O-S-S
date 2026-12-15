@@ -3674,3 +3674,281 @@ test("a_failed_or_blocked_pane_never_shows_as_running", () => {
     },
   );
 });
+
+// ---- 提示器必须把回执状态告诉用户（指导文档 2026-12-15-opencode） ----
+
+/** 一条带真实 paneId 的 request.created 事件。 */
+const createdFor = (seq, ref, text, command, paneId) =>
+  backendEvent(seq, "request.created", {
+    paneId,
+    requestRef: ref,
+    text,
+    command,
+    scope: null,
+  });
+
+test("a_rejected_decision_is_reported_with_its_reason", async () => {
+  const { createDecisionPrompter } = await import("../dist/frontend/cli-shell.js");
+  const permit = requestRef();
+  const transport = fakeTransport(snapshotFixture(), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  transport.setReceipt(() => ({
+    status: "rejected",
+    code: "ERR_CAPABILITY_REQUIRED",
+    detail: "pane_lead has no approve capability",
+  }));
+  transport.push(createdFor(6, permit, "写入 hello.txt", "write hello.txt", "pane_implement"));
+
+  const asked = [];
+  const shown = [];
+  const prompter = createDecisionPrompter(
+    client,
+    async (question, fallback) => {
+      asked.push(question);
+      return "y";
+    },
+    false,
+  );
+  const originalLog = console.log;
+  console.log = (...parts) => shown.push(parts.join(" "));
+  try {
+    await prompter.drain();
+  } finally {
+    console.log = originalLog;
+  }
+  const text = shown.join("\n");
+
+  assert.deepEqual(
+    {
+      // 明确拒绝必须让用户看到：哪个节点、什么动作、为什么。
+      mentionsCode: text.includes("ERR_CAPABILITY_REQUIRED"),
+      mentionsReason: text.includes("pane_lead has no approve capability"),
+      mentionsRequest: text.includes("写入 hello.txt"),
+      commands: transport.calls.execute.length,
+    },
+    { mentionsCode: true, mentionsReason: true, mentionsRequest: true, commands: 1 },
+  );
+  await client.close();
+});
+
+test("a_decision_that_produces_no_command_is_reported_not_swallowed", async () => {
+  // 窗格缺 approve 能力时 managementCommands 生成零条命令：这不是"成功"，
+  // 也不是"用户没答"，必须如实说明。
+  const { createDecisionPrompter } = await import("../dist/frontend/cli-shell.js");
+  const permit = requestRef();
+  const noApprove = paneSnapshot({ capabilities: ["observe"] });
+  const transport = fakeTransport(snapshotFixture({ panes: [noApprove] }), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  transport.push(createdFor(6, permit, "写入 hello.txt", "write hello.txt", "pane_implement"));
+
+  const shown = [];
+  const prompter = createDecisionPrompter(client, async () => "y", false);
+  const originalLog = console.log;
+  console.log = (...parts) => shown.push(parts.join(" "));
+  try {
+    await prompter.drain();
+  } finally {
+    console.log = originalLog;
+  }
+  const text = shown.join("\n");
+
+  assert.deepEqual(
+    {
+      commands: transport.calls.execute.length,
+      // 零条命令要说出来，不能静默。
+      saysNothingSent: text.includes("没有发出") || text.includes("未发出") || text.includes("无法"),
+      mentionsRequest: text.includes("写入 hello.txt"),
+    },
+    { commands: 0, saysNothingSent: true, mentionsRequest: true },
+  );
+  await client.close();
+});
+
+test("a_rejected_decision_does_not_loop_and_is_asked_again_only_after_a_refresh", async () => {
+  const { createDecisionPrompter } = await import("../dist/frontend/cli-shell.js");
+  const permit = requestRef();
+  const transport = fakeTransport(snapshotFixture(), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  transport.setReceipt(() => ({
+    status: "rejected",
+    code: "ERR_CAPABILITY_REQUIRED",
+    detail: "no approve capability",
+  }));
+  transport.push(createdFor(6, permit, "写入 hello.txt", "write hello.txt", "pane_implement"));
+
+  let asks = 0;
+  const prompter = createDecisionPrompter(
+    client,
+    async () => {
+      asks += 1;
+      return "y";
+    },
+    false,
+  );
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    // 同一请求仍在待决列表里：反复 drain 不能自动重发。
+    await prompter.drain();
+    await prompter.drain();
+    await prompter.drain();
+  } finally {
+    console.log = originalLog;
+  }
+
+  assert.deepEqual(
+    {
+      asks,
+      commands: transport.calls.execute.length,
+    },
+    // 只问一次、只发一条：失败后不循环重发。
+    { asks: 1, commands: 1 },
+  );
+  await client.close();
+});
+
+test("an_unknown_outcome_is_reported_as_unknown_not_as_success", async () => {
+  const { createDecisionPrompter } = await import("../dist/frontend/cli-shell.js");
+  const permit = requestRef();
+  const transport = fakeTransport(snapshotFixture(), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  // 传输失败或回执 commandId 不符：客户端合成 status "unknown"。
+  transport.setReceipt(() => {
+    throw new Error("transport down");
+  });
+  transport.push(createdFor(6, permit, "写入 hello.txt", "write hello.txt", "pane_implement"));
+
+  const shown = [];
+  const prompter = createDecisionPrompter(client, async () => "y", false);
+  const originalLog = console.log;
+  console.log = (...parts) => shown.push(parts.join(" "));
+  try {
+    await prompter.drain();
+  } finally {
+    console.log = originalLog;
+  }
+  const text = shown.join("\n");
+
+  assert.deepEqual(
+    {
+      saysUnknown: text.includes("未知") || text.includes("unknown"),
+      // 不能声称成功。
+      claimsSuccess: text.includes("已批准") || text.includes("已记录"),
+    },
+    { saysUnknown: true, claimsSuccess: false },
+  );
+  await client.close();
+});
+
+test("a_concurrent_drain_does_not_ask_the_same_request_twice", async () => {
+  // onChange 每次事件都会并发触发 `void prompter.drain()`：登记必须发生在
+  // **提问前**，否则第一个 drain 还在等用户回答时，第二个会再问一遍。
+  const { createDecisionPrompter } = await import("../dist/frontend/cli-shell.js");
+  const permit = requestRef();
+  const transport = fakeTransport(snapshotFixture(), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  transport.push(createdFor(6, permit, "写入 hello.txt", "write hello.txt", "pane_implement"));
+
+  let asks = 0;
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const prompter = createDecisionPrompter(
+    client,
+    async () => {
+      asks += 1;
+      // 第一次提问卡住：模拟用户还没回答。
+      await gate;
+      return "y";
+    },
+    false,
+  );
+  const first = prompter.drain();
+  // 等第一个 drain 走到 prompt，再并发触发第二次。
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const second = prompter.drain();
+  release();
+  await Promise.all([first, second]);
+
+  assert.deepEqual(
+    { asks, commands: transport.calls.execute.length },
+    { asks: 1, commands: 1 },
+  );
+  await client.close();
+});
+
+test("an_unowned_request_still_decides_when_the_pane_cannot_be_found", async () => {
+  // 事件带的 paneId 与快照里的窗格对不上（单会话实际是 pane_lead，事件仍发
+  // pane_edit）：请求被登记为未归属。未归属请求必须仍能决定（既有契约），所以
+  // 本地找不到对应窗格时不能拦下——仍按未归属发出，由后端复核并由回执报告。
+  const { createDecisionPrompter } = await import("../dist/frontend/cli-shell.js");
+  const permit = requestRef();
+  const transport = fakeTransport(snapshotFixture({ panes: [] }), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  transport.push(createdFor(6, permit, "写入 hello.txt", "write hello.txt", "pane_edit"));
+
+  const prompter = createDecisionPrompter(client, async () => "y", false);
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await prompter.drain();
+  } finally {
+    console.log = originalLog;
+  }
+
+  assert.deepEqual(
+    { commands: transport.calls.execute.map((envelope) => envelope.type) },
+    { commands: ["request.approve"] },
+  );
+  await client.close();
+});
+
+test("a_request_whose_pane_lacks_approve_is_not_sent", async () => {
+  // 事件发的 paneId 在视图里找不到，但按 nodeId 能找到真实窗格（pane_lead），
+  // 而它没有 approve 能力：不能发命令——未归属请求的 allowed() 恒为 true，
+  // 不核验就会把注定被后端拒的命令发出去。
+  const { createDecisionPrompter } = await import("../dist/frontend/cli-shell.js");
+  const permit = requestRef();
+  const readOnly = snapshotFixture({
+    panes: [paneSnapshot({ paneId: "pane_lead", capabilities: ["observe"] })],
+  });
+  const transport = fakeTransport(readOnly, []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  transport.push(createdFor(6, permit, "写入 hello.txt", "write hello.txt", "pane_edit"));
+
+  const shown = [];
+  const prompter = createDecisionPrompter(client, async () => "y", false);
+  const originalLog = console.log;
+  console.log = (...parts) => shown.push(parts.join(" "));
+  try {
+    await prompter.drain();
+  } finally {
+    console.log = originalLog;
+  }
+  const text = shown.join(String.fromCharCode(10));
+
+  assert.deepEqual(
+    {
+      commands: transport.calls.execute.length,
+      namesThePane: text.includes("pane_lead"),
+      namesTheCapability: text.includes("approve"),
+    },
+    { commands: 0, namesThePane: true, namesTheCapability: true },
+  );
+  await client.close();
+});
