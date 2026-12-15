@@ -534,13 +534,36 @@ const nodesOf = (
       dependsOn: graph.edges
         .filter((edge) => edge.to === node.nodeId && edge.kind === "depends_on")
         .map((edge) => edge.from),
-      attemptIds: nodePanes.length ? [attemptIdOf(node.nodeId, run)] : [],
+      attemptIds: attemptIdsOf(run, node.nodeId, nodePanes),
       artifactIds: [],
       paneIds: nodePanes.map((pane) => pane.paneId),
       readScopes: node.readScopes,
       writeScopes: node.writeScopes,
     };
   });
+};
+
+/**
+ * 这个节点的尝试编号。
+ *
+ * 两个来源都要并：窗格自己的 `attemptId`，以及**待决请求引用里的真实
+ * `attemptId`**（例如脚本化运行的 `att_scripted_A`）。
+ *
+ * 只用窗格推出来的合成编号（`att_<node>_<rev>`）不够：没有 `view.json` 的
+ * 运行根本没有窗格，而 `attempt.stop` 要按"节点 + 尝试"定位——拿请求引用里
+ * 的 `attemptId` 来对，两者必须能对上。
+ */
+const attemptIdsOf = (
+  run: ProjectRunState,
+  nodeId: string,
+  nodePanes: PaneSnapshot[],
+): string[] => {
+  const ids = new Set<string>(nodePanes.map((pane) => pane.attemptId));
+  for (const item of run.pendingRequests) {
+    if (item.request.nodeId === nodeId) ids.add(item.request.attemptId);
+  }
+  if (ids.size === 0 && nodePanes.length > 0) ids.add(attemptIdOf(nodeId, run));
+  return [...ids];
 };
 
 /**
