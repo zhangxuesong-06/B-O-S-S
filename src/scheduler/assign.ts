@@ -4,7 +4,7 @@
  * 先按岗位必需能力、角色与剩余容量过滤；同一节点只产生一个尝试。
  */
 
-import type { Assignment, CapabilitySet } from "../core/contracts.js";
+import type { Assignment, CapabilitySet, ScopeProof } from "../core/contracts.js";
 import type { GraphNode } from "../planning/graph.js";
 
 export interface AssignConfig {
@@ -101,8 +101,18 @@ export type WriteAuthority =
   | { kind: "read-only"; reason: string }
   | { kind: "unverified"; reason: string };
 
-export const writeAuthorityFor = (config: AssignConfig): WriteAuthority => {
-  const proof = config.capabilities.scope;
+export const writeAuthorityFor = (config: AssignConfig): WriteAuthority =>
+  writeAuthorityForProof(config.capabilities.scope);
+
+/**
+ * 按一份边界证明裁决写权限。
+ *
+ * 与 `writeAuthorityFor` 同一套规则，只是直接收证明——真实运行路径
+ * （`graph-team`）在启动写节点前会自己跑一次探测，拿到的就是这份证明。
+ */
+export const writeAuthorityForProof = (
+  proof: ScopeProof | null | undefined,
+): WriteAuthority => {
   if (!proof) {
     // 没有证据不等于"通过"，也不等于"失败"。当前不能据此降级，但也不该
     // 假装已验证——把这一档单独命名，避免它被当成 granted 混过去。
