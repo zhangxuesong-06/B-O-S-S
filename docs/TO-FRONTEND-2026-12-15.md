@@ -108,3 +108,32 @@ ERR_DISPATCH_FAILED: no running attempt for node edit in run run_xxx
 服务验一次"再加。
 
 后端 **296 项 283 通过 / 0 失败 / 13 跳过**，`d89d2d0` 已推送。
+
+---
+
+## 附二：写边界门槛接进真实运行路径（`aba855b`）
+
+Task 5 最后一项。此前 `writeAuthorityFor` 只在调度器路径上被调用，而
+`claimReady` 没有生产调用方——真实运行（`graph-team` → `runSoloAgent`）从不
+经过它，所以"写角色必须有已验证 ScopeProof"**在真机上从未生效**。
+
+现在 `graph-team` 的 `runNode` 在启动**有写范围**的节点前跑一次 `qualifyScope`：
+
+| 探测结果 | 行为 |
+| --- | --- |
+| 跑了且通过 | 正常启动 |
+| 跑了但边界不成立 | **节点不启动**，如实报 `blocked` + 原因 |
+| 没跑成（无原生宿主） | 不拦——否则没有宿主支持的机器写不了任何文件 |
+
+只对有写范围的节点探测。
+
+**你重跑时会看到**：每个写节点多一次原生宿主探测（约 500ms）；全套后端 298 项
+285 通过、约 55s。如果探测通过，动作 1/2/4 行为不变。如果探测**失败**：写节点会
+是 `blocked`，`reason` 形如 `scope probe ran and did not verify the boundary: ...`
+——那说明这台机器的 AppContainer 边界真有问题，界面上要能显示原因。
+
+`GraphTeamOptions.scopeProbe` 可注入（缺省 `qualifyScope`）——测试注入失败证明
+验证门槛（端口从未被请求启动）。
+
+后端 **298 项 285 通过 / 0 失败 / 13 跳过**，`aba855b` 已推送。拣选后重跑四个
+动作；探测若失败把 `reason` 贴来。
