@@ -6,6 +6,8 @@
  * 产品，不声明任何会话能力。
  */
 
+import path from "node:path";
+
 import type {
   CandidateKind,
   EntryState,
@@ -231,9 +233,18 @@ export const parseWrapperTargets = (
   const quoted = /"([^"\r\n]+)"/g;
   for (const match of text.matchAll(quoted)) {
     const raw = match[1] ?? "";
-    if (/%[~]?dp0[%\\/]/i.test(raw)) {
+    // `%~dp0`（和 `%dp0%`）本身已带尾分隔符或可紧接相对路径：常见的
+    // `"%~dp0..\..\..\Cursor.exe"`（Cursor 的 cursor.cmd）与
+    // `"%~dp0\cli.js"` 都要认。要求在 dp0 后紧跟 % \ / 会漏掉前一种。
+    if (/%[~]?dp0[%]?/i.test(raw)) {
+      // 归并 `..`：否则 `bin\..\..\..\Cursor.exe` 与卸载记录给的
+      // `Cursor.exe` 是同一个入口却按两个字符串比较，合成两个候选。
       candidates.push(
-        joinWindows(base, raw.replace(/^"?%[~]?dp0[%]?[\\/]?/i, "")),
+        normalize(
+          path.win32.normalize(
+            joinWindows(base, raw.replace(/^"?%[~]?dp0[%]?[\\/]?/i, "")),
+          ),
+        ),
       );
     } else if (/^(?:[A-Za-z]:[\\/]|\\\\)/.test(raw)) {
       candidates.push(normalize(raw));

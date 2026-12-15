@@ -93,6 +93,19 @@ const fixture = () => {
     "C:/Users/Test/AppData/Local/github-copilot-sdk/cli/copilot.exe": {
       kind: "file",
     },
+    // 独立安装器的默认目录（Task 发现改进）：Cursor CLI 在
+    // %LOCALAPPDATA%\cursor-agent（含别名 agent.cmd），Antigravity CLI 在
+    // %LOCALAPPDATA%\agy\bin，Claude Code 原生安装在 ~/.local/bin。
+    "C:/Users/Test/AppData/Local/cursor-agent/cursor-agent.exe": { kind: "file" },
+    "C:/Users/Test/AppData/Local/cursor-agent/agent.cmd": {
+      kind: "file",
+      text: '@echo off\r\n"%~dp0\\cursor-agent.exe" %*\r\n',
+    },
+    "C:/Users/Test/AppData/Local/agy/bin/agy.cmd": { kind: "file" },
+    "C:/Users/Test/.local/bin/claude.exe": { kind: "file" },
+    "C:/Users/Test/AppData/Local/Programs/antigravity/Antigravity.exe": {
+      kind: "file",
+    },
     "C:/Locked/Antigravity.exe": { kind: "file", readable: false },
     "C:/Users/Test/.gemini": { kind: "dir" },
     "D:/应用/工具/Trae CN/trae-cn.cmd": { kind: "file" },
@@ -180,6 +193,15 @@ const fixture = () => {
         hive: "HKLM",
         view: "32",
       },
+      {
+        displayName: "Antigravity",
+        installLocation: "C:/Users/Test/AppData/Local/Programs/antigravity",
+        displayIcon:
+          "C:/Users/Test/AppData/Local/Programs/antigravity/Antigravity.exe",
+        version: "2.39.0",
+        hive: "HKCU",
+        view: "64",
+      },
     ],
     msixPackages: [
       {
@@ -233,6 +255,21 @@ const fixture = () => {
     ],
     packageRoots: [
       { kind: "npm-global", path: "C:/Users/Test/AppData/Roaming/npm" },
+      {
+        kind: "cursor-cli",
+        path: "C:/Users/Test/AppData/Local/cursor-agent",
+        productHint: "cursor-cli",
+      },
+      {
+        kind: "antigravity-cli",
+        path: "C:/Users/Test/AppData/Local/agy/bin",
+        productHint: "antigravity-cli",
+      },
+      {
+        kind: "local-bin",
+        path: "C:/Users/Test/.local/bin",
+        productHint: null,
+      },
     ],
     processPaths: [
       { pid: 1234, path: "D:/Apps/OpenCode/OpenCode.exe" },
@@ -308,12 +345,54 @@ test("resolve_real_entry", async () => {
     normalize(candidate.entrypoint).endsWith("应用/工具/Trae CN/trae-cn.cmd"),
   );
   assert.ok(trae);
-  const unknown = find(
+  // Antigravity 已登记为桌面产品（kind desktop）；锁定文件仍是 unreadable。
+  const lockedAntigravity = find(
     (candidate) =>
       candidate.product === "Antigravity" &&
       normalize(candidate.entrypoint).endsWith("Locked/Antigravity.exe"),
   );
-  assert.equal(unknown.kind, "unknown");
+  assert.equal(lockedAntigravity.kind, "desktop");
+
+  // 发现改进：独立安装器目录与产品根目录（Task 发现）。
+  // Claude Code 原生安装在 ~/.local/bin（不靠 PATH）。
+  const claude = find((candidate) => candidate.product === "Claude Code");
+  assert.ok(claude);
+  assert.ok(normalize(claude.entrypoint).endsWith(".local/bin/claude.exe"));
+  assert.equal(claude.entryState, "present");
+  assert.equal(claude.kind, "agent");
+
+  // Cursor CLI：cursor-agent.exe 与通用别名 agent.cmd 落在同一入口，合并为一个。
+  const cursorCli = candidates.filter(
+    (candidate) => candidate.product === "Cursor CLI",
+  );
+  assert.equal(cursorCli.length, 1);
+  assert.equal(cursorCli[0].entryState, "present");
+  assert.equal(cursorCli[0].kind, "agent");
+  assert.ok(
+    normalize(cursorCli[0].entrypoint).endsWith(
+      "cursor-agent/cursor-agent.exe",
+    ),
+  );
+
+  // Antigravity CLI：二进制名是 agy。
+  const agy = find((candidate) => candidate.product === "Antigravity CLI");
+  assert.ok(agy);
+  assert.ok(normalize(agy.entrypoint).endsWith("agy/bin/agy.cmd"));
+  assert.equal(agy.kind, "agent");
+
+  // Antigravity IDE 登记为桌面产品，入口是安装目录里的 Antigravity.exe。
+  const antigravityIde = find(
+    (candidate) =>
+      candidate.product === "Antigravity" &&
+      candidate.entryState === "present",
+  );
+  assert.ok(antigravityIde);
+  assert.equal(antigravityIde.kind, "desktop");
+  assert.ok(
+    normalize(antigravityIde.entrypoint).endsWith(
+      "Programs/antigravity/Antigravity.exe",
+    ),
+  );
 
   // 手动选择的文件必须带 manual 来源，不能被当成自动发现。
   const manual = find((candidate) =>
@@ -401,6 +480,24 @@ test("resolve_real_entry", async () => {
       },
     ),
   );
+});
+
+test("wrapper_targets_with_dp0_relative_tail_resolve", async () => {
+  // `%~dp0` 自带尾反斜杠：Cursor 的 cursor.cmd 写成
+  // `"%~dp0..\..\..\Cursor.exe"`（dp0 后直接跟 `..`，没有分隔符），
+  // 旧正则要求 dp0 后必须有 \ / %，这条入口因此解析不出来。
+  const { parseWrapperTargets } = await import(
+    "../dist/discovery/resolve.js"
+  );
+  const targets = parseWrapperTargets(
+    '@echo off\r\n"%~dp0..\\..\\..\\Cursor.exe" "%~dp0..\\out\\cli.js" %*\r\n',
+    "D:/cursor/resources/app/bin/cursor.cmd",
+  );
+  // `..` 在解析时归并，同一入口才能和卸载记录/进程路径的写法合并。
+  assert.deepEqual(targets.map(normalize), [
+    "D:/cursor/Cursor.exe",
+    "D:/cursor/resources/app/out/cli.js",
+  ]);
 });
 
 test("machine_discovery", async (t) => {

@@ -18,6 +18,7 @@ import {
   basename,
   isInterestingHint,
   joinWindows,
+  matchRuleByHint,
   matchRuleByName,
   matchRuleByPath,
   type ProductRule,
@@ -70,6 +71,14 @@ export interface ShortcutRecord {
 export interface PackageRootRecord {
   kind: string;
   path: string;
+  /**
+   * 该根目录属于某个已知产品时给出规则 id（如 `cursor-cli`）。
+   *
+   * 带产品提示的根目录按该规则的启动器名（含 `rootLaunchers` 里的别名）
+   * 认文件；这样通用别名 `agent.cmd` 只在 Cursor CLI 的安装目录里生效，
+   * 不会在任意 PATH 目录里被误认。
+   */
+  productHint?: string | null;
 }
 
 export interface ProcessRecord {
@@ -144,6 +153,7 @@ const scanDirectory = async (
   knownOnly: boolean,
   version: string | null,
   sink: EntryHint[],
+  productHint: string | null = null,
 ): Promise<void> => {
   let entries: FsEntry[];
   try {
@@ -151,12 +161,20 @@ const scanDirectory = async (
   } catch {
     return;
   }
+  const rootRule = productHint ? matchRuleByHint(productHint) : null;
   for (const entry of entries) {
     if (entry.isDirectory) continue;
     const lower = entry.name.toLowerCase();
-    const rule = matchRuleByName(lower);
-    if (!rule && knownOnly && !isInterestingHint(lower)) continue;
-    if (!rule && !/\.(exe|cmd|bat|com|mjs|cjs|js)$/i.test(lower)) continue;
+    const rule = rootRule ?? matchRuleByName(lower);
+    if (rootRule) {
+      // 产品自己的安装根：只认该规则的启动器名与根目录别名，不把目录里
+      // 别的文件（更新器、说明、脚本）都收进来。
+      const names = [...rootRule.matchNames, ...(rootRule.rootLaunchers ?? [])];
+      if (!names.includes(lower)) continue;
+    } else {
+      if (!rule && knownOnly && !isInterestingHint(lower)) continue;
+      if (!rule && !/\.(exe|cmd|bat|com|mjs|cjs|js)$/i.test(lower)) continue;
+    }
     addHint(sink, {
       path: joinWindows(dir, entry.name),
       source,
@@ -324,6 +342,7 @@ const collectHints = async (sources: DiscoverySources): Promise<EntryHint[]> => 
       true,
       null,
       hints,
+      root.productHint ?? null,
     );
   }
 
