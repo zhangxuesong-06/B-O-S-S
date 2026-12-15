@@ -1,7 +1,7 @@
 # 回执、事件与旁路文件的形状约定
 
 写给：前端会话与后端会话
-最后更新：2026-12-12
+最后更新：2026-12-15
 对应的机器可执行版本：`test/receipt-shapes.test.mjs`（后端）
 
 ## 为什么需要这份文档
@@ -155,3 +155,28 @@ BackendSnapshot.project.projectId  // 项目自身的身份
 
 **同类风险**：任何"同一事实出现在两处"的字段都会这样——契约层能查到就用校验器
 卡住，查不到的就靠这份清单记住。
+
+## 8. 一处被迫的"两个真相"：`request.created` 与快照的 `paneId` 规则不同
+
+同一个请求，"挂在哪个窗格上"在事件与快照里给出的答案可能不同：
+
+| 位置 | 规则 |
+| --- | --- |
+| 事件 `request.created.payload.paneId` | **无条件** `pane_${nodeId}`（`service.ts` 的 `onPending` → `requestEvent(..., { paneId })`） |
+| 快照 `requests[].paneId` | 该 `pane_${nodeId}` 真在 `panes[]` 里才写，否则 **`null`**（`read-model.ts` 的 `requestsOf`） |
+
+**这不是单侧疏漏，改不成一致——两侧各被自己的校验器逼着：**
+
+- `request.created` 不在 `RUN_SCOPED_KINDS` 里，`assertBackendEvent` 对非 run-scoped
+  事件要求 `payload.paneId` 是**非空字符串**（`contracts.ts:1332`）。事件侧既不能写
+  `null`，也不能省略（省略报 `ERR_REQUIRED_FIELD`）。
+- 快照校验器要求 `requests[].paneId` 若非 `null` 必须引用 `panes[]` 里**存在**的窗格。
+  运行刚启动、视图文件还没写出时那个窗格不存在，快照只能声明 `null`——否则整份快照
+  被拒，用户连任务图都打不开。
+
+**读法**：快照是权威（过校验、带完整请求形状）；事件的 `payload.paneId` 是路由提示，
+可能指向一个此刻尚未出现在 `panes[]` 的窗格。按"在 `panes[]` 找得到就挂到窗格，
+找不到就不挂"处理。前端已经是这么做的（`FROM-FRONTEND-2026-12-15d.md`）。
+
+要统一，必须改契约（允许 `request.created` 的 `paneId` 为 `null`，或快照允许引用
+尚未出现的窗格）——两边同步改，目前不做。
