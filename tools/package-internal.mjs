@@ -30,6 +30,7 @@ import {
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { contractEvidence } from "./package-evidence.mjs";
 
 const option = (name, fallback = undefined) => {
   const index = process.argv.indexOf(name);
@@ -167,6 +168,8 @@ await writeFile(
 );
 
 // 5. 哈希清单：逐个文件 sha256 + 字节数。
+// 契约版本与终端宿主版本一并写进清单：证据要锁定它属于哪一版协议（Task 9）。
+const evidence = await contractEvidence(path.resolve("dist"));
 const files = (await walk(stage)).sort();
 const manifest = {
   name: "b-o-s-s",
@@ -175,6 +178,7 @@ const manifest = {
   signed: false,
   createdAt: new Date().toISOString(),
   nodeVersion: process.version,
+  ...evidence,
   optional,
   warnings,
   files: [],
@@ -234,6 +238,8 @@ console.log(
       out,
       bytes: zipBytes,
       files: manifest.files.length,
+      contract: manifest.contract,
+      terminalHost: manifest.terminalHost,
       optional,
       signed: false,
     },

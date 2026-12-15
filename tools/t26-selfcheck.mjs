@@ -13,6 +13,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const argv = process.argv.slice(2);
 const option = (name, fallback) => {
@@ -54,6 +55,25 @@ if (existsSync(manifestPath)) {
   });
 } else {
   add("manifest_hashes", false, "manifest.json missing");
+}
+
+// 1b. 契约版本（Task 9）：清单里记的版本必须与包内代码一致——否则"这份
+//     证据属于哪一版协议"就是一句没核对过的话。
+try {
+  const manifest = existsSync(manifestPath)
+    ? JSON.parse(await readFile(manifestPath, "utf8"))
+    : null;
+  const contracts = await import(
+    pathToFileURL(path.join(packageRoot, "dist", "core", "contracts.js")).href
+  );
+  const declared = manifest?.contract?.backendVersion ?? null;
+  add("contract_version", declared === contracts.BACKEND_CONTRACT_VERSION, {
+    manifest: manifest?.contract ?? null,
+    code: contracts.BACKEND_CONTRACT_VERSION,
+    terminalHost: manifest?.terminalHost ?? null,
+  });
+} catch (error) {
+  add("contract_version", false, { error: String(error) });
 }
 
 // 2. 包内 Node 与 MinGit。

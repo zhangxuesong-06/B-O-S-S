@@ -86,6 +86,19 @@ test("internal_package_manifest_matches", async () => {
     encoding: "utf8",
   });
 
+  // 契约版本与终端宿主版本写进包证据（Task 9）：清单里的值取自包内代码，
+  // 不是手写常量。终端宿主（Task 7）尚未实现，如实是 unavailable/null。
+  const { BACKEND_CONTRACT_VERSION } = await import("../dist/core/contracts.js");
+  assert.equal(manifest.contract?.backendVersion, BACKEND_CONTRACT_VERSION);
+  const hasFrontendContracts = existsSync(
+    path.join(extract, "dist", "frontend", "contracts.js"),
+  );
+  assert.equal(
+    manifest.contract?.frontendVersion,
+    hasFrontendContracts ? BACKEND_CONTRACT_VERSION : null,
+  );
+  assert.deepEqual(manifest.terminalHost, { available: false, version: null });
+
   const actual = {
     signed: manifest.signed,
     fileCount: manifest.files.length,
