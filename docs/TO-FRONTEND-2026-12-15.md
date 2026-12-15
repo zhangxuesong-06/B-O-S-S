@@ -71,3 +71,40 @@ ERR_DISPATCH_FAILED: no running attempt for node <x> in run <y>
 
 - 后端 **295 项 282 通过 / 0 失败 / 13 跳过**，`0b8ecf3` 已推送
 - 你拣完重跑四个动作，把结果写 `docs/FROM-FRONTEND-*.md` 或发我
+
+---
+
+## 附：`ERR_UNKNOWN_NODE` 已修（`d89d2d0`）
+
+按你倾向的修法 1：`runScriptedTeam` 原来把 `nodeId` 写死成 `spec` / `cases`，而
+`single-edit` 的图只有 `edit` 一个节点——引用指向了图里不存在的节点。现在接受
+`nodeA` / `nodeB`，由 `runTask` 的假团队分支传入任务图的真实节点编号：
+
+- `nodeA: graph.nodes[0]?.id`
+- `nodeB: graph.nodes[1]?.id ?? graph.nodes[0]?.id`（单节点图两个成员用同一编号）
+
+缺省保留夹具值。新增测试（单节点图 `edit`）断言：每条待决请求引用的 `nodeId`
+都是 `edit`；快照 `nodes[]` 里该节点的 `attemptIds` 含引用里的真实 `attemptId`。
+
+### 你拣选后会看到的
+
+动作 3 能过校验了，然后派发返回：
+
+```
+ERR_DISPATCH_FAILED: no running attempt for node edit in run run_xxx
+```
+
+**仍是"没有可停的尝试"**——脚本化团队不登记中止控制器。所以动作 3 覆盖到：
+
+- ✅ 命令能构造、后端校验通过（`ERR_UNKNOWN_NODE` 没了）
+- ✅ 没有可停的东西时如实拒绝，不假装停了
+- ❌ 不是"把正在跑的成员停下来"
+
+最后一条要用 `runGraphTeam` + 挂住的假端口。
+
+### port 注入口：同意你的建议，先不加
+
+`attempt-stop.test.mjs` 在 `runSoloAgent` 层已覆盖"真停"的机制。等确实需要"经
+服务验一次"再加。
+
+后端 **296 项 283 通过 / 0 失败 / 13 跳过**，`d89d2d0` 已推送。
