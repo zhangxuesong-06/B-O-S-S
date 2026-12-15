@@ -52,6 +52,10 @@ export interface SoloPending {
   command: string | null;
 }
 
+/** 独立会话运行默认的尝试 / 会话标识（真实运行由调用方传入）。 */
+export const SOLO_ATTEMPT_ID = "att_solo";
+export const SOLO_SESSION_ID = "sess_solo";
+
 export interface SoloRunOptions {
   root: string;
   runRoot: string;
@@ -68,6 +72,16 @@ export interface SoloRunOptions {
   projectId?: string;
   /** 真实运行标识；缺省取运行目录名（单会话运行时它就是真实 runId）。 */
   runId?: string;
+  /**
+   * 本次尝试 / 会话的标识。
+   *
+   * 缺省沿用独立场景的固定值（`att_solo` / `sess_solo`）；真实运行必须传入，
+   * 且与读模型给出的窗格身份一致（`att_<node>_<rev>` / `sess_<node>_<rev>`）——
+   * 否则快照里窗格的 attemptId/sessionId 与待决请求引用对不上，校验器会拒
+   * 整份快照（本机真实 OpenCode 运行实测）。
+   */
+  attemptId?: string;
+  sessionId?: string;
   /** 从上一轮尚未写回的交付里带入基线的文件。 */
   seedFiles?: Array<{ relativePath: string; sourcePath: string }>;
   /** 用户对该权限请求的决定；由 CLI 从决定文件读出。 */
@@ -255,7 +269,7 @@ export async function runSoloAgent(
     await cp(seed.sourcePath, target, { force: true });
   }
 
-  const attemptId = "att_solo";
+  const attemptId = options.attemptId ?? SOLO_ATTEMPT_ID;
   // 请求引用与 Assignment 用同一组标识；图运行里运行目录名是节点名，
   // 不能拿它当 runId，否则持久化的引用指向一个不存在的运行。
   const runId = options.runId ?? path.basename(options.runRoot);
@@ -295,7 +309,7 @@ export async function runSoloAgent(
 
   const config = configFor(options.agent);
   const port = portFor(config, options.portFactory);
-  const sessionId = "sess_solo";
+  const sessionId = options.sessionId ?? SOLO_SESSION_ID;
   const route = {
     projectId,
     runId,

@@ -235,6 +235,9 @@ export async function runGraphTeam(
       instruction: prompt,
       nodeId: node.id,
       role: node.role,
+      // 与读模型的窗格身份一致：每个节点一组独立标识，不能都叫 att_solo。
+      attemptId: `att_${node.id}_${options.graph.revision}`,
+      sessionId: `sess_${node.id}_${options.graph.revision}`,
       writeScopes: node.writeScopes ?? ["."],
       readScopes: node.readScopes ?? ["."],
       // 按请求寻址：多成员同时等许可时，用户批准的是哪一条就只能唤醒哪一条。

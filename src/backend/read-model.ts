@@ -378,6 +378,31 @@ const paneStatusOf = (
   return pane.status;
 };
 
+/**
+ * 窗格的真实 attemptId / sessionId。
+ *
+ * 优先取待决请求引用里的值（那是成员会话真正使用的标识）；其次取视图里
+ * 待批项的引用；都没有时才退回合成标识。合成标识只是占位——与真实会话
+ * 不一致时，窗格 `pendingApprovals[].ref` 校验（必须重复窗格身份）会把整份
+ * 快照拒掉：本机真实 OpenCode 单会话运行就是这样失败的。
+ */
+const paneIdentity = (
+  pane: UiPane,
+  run: ProjectRunState,
+): { attemptId: string; sessionId: string } => {
+  const fromRun = run.pendingRequests.find(
+    (item) => item.request.nodeId === pane.nodeId,
+  )?.request;
+  const fromView = pane.pendingApprovals.find(
+    (approval) => approval.ref.nodeId === pane.nodeId,
+  )?.ref;
+  const ref = fromRun ?? fromView;
+  return {
+    attemptId: ref?.attemptId ?? attemptIdOf(pane.nodeId, run),
+    sessionId: ref?.sessionId ?? sessionIdOf(pane.nodeId, run),
+  };
+};
+
 const panesOf = (
   state: ProjectState,
   run: ProjectRunState,
@@ -393,6 +418,7 @@ const panesOf = (
       authorisations.find((item) => item.nodeId === pane.nodeId) ??
       unverifiedAuthorisation(pane.nodeId);
     const status = paneStatusOf(pane, run, pending.length > 0);
+    const identity = paneIdentity(pane, run);
     // 窗格来源由入口的传输方式决定，**不能恒写 structured**：`command`
     // 传输只产出最终结果与服务端拒绝文本，标成结构化会让界面显示一个发不出
     // 消息的输入框。
@@ -411,8 +437,8 @@ const panesOf = (
       paneId: pane.id,
       runId: run.runId,
       nodeId: pane.nodeId,
-      attemptId: attemptIdOf(pane.nodeId, run),
-      sessionId: sessionIdOf(pane.nodeId, run),
+      attemptId: identity.attemptId,
+      sessionId: identity.sessionId,
       // 配置标识按 `solo-run` 的同一条规则从选中的 Agent 推出；窗格标题栏
       // 显示的产品名是 `product`，两者不是一回事。
       agentId: configIdFor(state, pane.nodeId),
@@ -828,19 +854,20 @@ const requestsOf = (
   run: ProjectRunState,
   panes: PaneSnapshot[],
 ): RequestSnapshot[] => {
-  const present = new Set(panes.map((pane) => pane.paneId));
-  return run.pendingRequests.map((item) => {
-    const candidate = item.request.nodeId ? `pane_${item.request.nodeId}` : null;
-    return {
-      request: item.request,
-      paneId: candidate !== null && present.has(candidate) ? candidate : null,
-      kind: item.request.kind,
-      text: item.text,
-      command: item.command ?? null,
-      scope: null,
-      status: "pending",
-    };
-  });
+  // 按 nodeId 找实际窗格。窗格 id 不总是 `pane_${nodeId}`——单会话运行的
+  // 窗格叫 `pane_lead`，而它的 nodeId 是图节点 id（如 `edit`）。按
+  // `pane_${nodeId}` 硬算会得出 null，与窗格上已嵌入的待批项矛盾，整份快照
+  // 被校验器拒绝（"request is embedded in a pane but listed with paneId null"）。
+  const byNode = new Map(panes.map((pane) => [pane.nodeId, pane.paneId]));
+  return run.pendingRequests.map((item) => ({
+    request: item.request,
+    paneId: item.request.nodeId ? byNode.get(item.request.nodeId) ?? null : null,
+    kind: item.request.kind,
+    text: item.text,
+    command: item.command ?? null,
+    scope: null,
+    status: "pending",
+  }));
 };
 
 /**

@@ -1092,3 +1092,67 @@ test("attempt_stop_can_be_issued_before_a_view_exists", async () => {
   assert.equal(receipt.code, "ERR_DISPATCH_FAILED", `${receipt.code}: ${receipt.detail}`);
   assert.match(receipt.detail, /no running attempt for node impl in run run_1/);
 });
+
+test("a_solo_run_pane_takes_its_real_identity_and_owns_its_request", () => {
+  // 真实 OpenCode 单会话运行：窗格 id 是 `pane_lead`（不是 `pane_<nodeId>`），
+  // 请求引用用真实编号（att_solo / sess_solo）。读模型原先两处都按图运行的
+  // 形状来：窗格身份合成 att_<node>_<rev>、请求按 `pane_${nodeId}` 找窗格 →
+  // 快照被校验器拒（pendingApprovals ref 与窗格身份不符 / 请求声明 paneId
+  // null 却嵌在窗格里）。
+  const soloState = state({
+    graphs: {
+      tg_solo: {
+        ...graph,
+        graphId: "tg_solo",
+        nodes: [graph.nodes[0]],
+        edges: [],
+      },
+    },
+    runs: {
+      run_solo: {
+        ...state().runs.run_1,
+        runId: "run_solo",
+        graphId: "tg_solo",
+        revision: 1,
+        status: "awaiting_user",
+        pendingRequests: [
+          {
+            request: {
+              projectId: "proj_1",
+              runId: "run_solo",
+              revision: 1,
+              nodeId: "impl",
+              attemptId: "att_solo",
+              sessionId: "sess_solo",
+              kind: "permit",
+              connectionEpoch: 1,
+              nativeId: "0",
+            },
+            text: "写 hello.txt",
+            command: null,
+          },
+        ],
+      },
+    },
+  });
+  const snapshot = assertBackendSnapshot(
+    build({
+      state: soloState,
+      runId: "run_solo",
+      view: view([
+        pane({
+          id: "pane_lead",
+          nodeId: "impl",
+          role: "lead",
+          status: "awaiting_permission",
+        }),
+      ]),
+    }),
+  );
+  const onlyPane = snapshot.panes[0];
+  assert.equal(onlyPane.paneId, "pane_lead");
+  assert.equal(onlyPane.attemptId, "att_solo");
+  assert.equal(onlyPane.sessionId, "sess_solo");
+  assert.equal(snapshot.requests[0].paneId, "pane_lead");
+  assert.equal(snapshot.sessions[0].sessionId, "sess_solo");
+});
