@@ -49,17 +49,37 @@ certutil -hashfile boss-0.1.0-internal.zip SHA256
 2. `boss task run` 能建工作副本并完成一次回合；`run watch` 正常。
 3. 用 `mingit\cmd\git.exe --version` 确认包内 Git 可独立运行。
 
-## 3. 出结论
+## 3. 架构验收行（Task 9）
+
+验收表除 16 项附录 A 外还带 `architectureRows` 一节（模板里已有，4 行）：
+
+| id | 内容 | v0.1 是否必需 |
+| --- | --- | --- |
+| `snapshot-reload` | 快照重载：慢客户端被事件缓冲溢出推去重取快照 | 是 |
+| `command-authorization` | 后端命令授权：越权/过期命令由后端拒绝 | 是 |
+| `structured-and-terminal-panes` | 结构化与终端窗格同屏 | 否——依赖 Task 7 终端宿主（ConPTY） |
+| `manual-takeover` | 无法解析的终端提示进入人工接管 | 否——依赖 Task 7 终端宿主（ConPTY） |
+
+证据用同一条 `t26-evidence.mjs` 记录，id 换成字符串，写到 `<测试根>\ARCH\<id>\report.json`：
+
+```bat
+node t26-evidence.mjs --id snapshot-reload --status pass --zip ..\boss-0.1.0-internal.zip --note "慢客户端重取快照"
+```
+
+证据规则与 16 项完全相同：`live: true`、非 `testOnly`、`buildHash` 等于分发的 ZIP。在验收表的 `architectureRows[]` 里把 `status` 与 `evidence` 填成实测值（形如 `{ "ref": "ARCH/snapshot-reload/report.json", "mode": "live", "buildHash": "<ZIP sha256>" }`）。缺必需行、必需行不是 pass、或来源是回放/异构建，都会阻塞 `ready`；两条可选行照实记录，不阻塞 v0.1。旧验收表不带 `architectureRows` 时报告里 `architecture` 为 `null`，结论不变。
+
+## 4. 出结论
 
 ```bat
 boss release audit --acceptance acceptance.json --zip boss-0.1.0-internal.zip --out release-report.json
 ```
 
 - `conclusion: ready` 才能发布；`not-ready` 看 `blockers` 定位缺项。
-- 验收表用 `test\fixtures\windows-acceptance.json` 作模板，把每项 `status` 与 `evidence` 填成实测值。
+- 验收表用 `test\fixtures\windows-acceptance.json` 作模板，把每项 `status` 与 `evidence` 填成实测值（含第 3 节的 `architectureRows`）。
 - 修复任何问题后，必须**重打同一构建**并重跑关联用例与关键路径；不同构建的证据只能作佐证。
+- 包内 `manifest.json` 的 `contract`（前后端契约版本）与 `terminalHost`（终端宿主版本 / 是否提供）是包证据的一部分；`t26-selfcheck` 的 `contract_version` 检查核对清单与包内代码一致。
 
-## 4. 自检（可选）
+## 5. 自检（可选）
 
 包内附带 `t26-selfcheck.mjs`：
 
@@ -67,4 +87,4 @@ boss release audit --acceptance acceptance.json --zip boss-0.1.0-internal.zip --
 node t26-selfcheck.mjs --zip boss-0.1.0-internal.zip --project C:\Users\Public\probe
 ```
 
-它只检查机械项（清单哈希、包内 Node/MinGit、模板、Agent 发现、数据目录位置），输出 `selfcheck-report.json`；这些结果**不能**替代附录 A 的真实场景证据。
+它只检查机械项（清单哈希、包内 Node/MinGit、模板、Agent 发现、数据目录位置、契约版本），输出 `selfcheck-report.json`；这些结果**不能**替代附录 A 的真实场景证据。

@@ -28,5 +28,11 @@
     { "id": 14, "title": "两套 Git 共存", "required": true, "status": "blocked", "evidence": [], "note": "有系统 Git 快照实跑" },
     { "id": 15, "title": "普通文件夹按任务选择", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" },
     { "id": 16, "title": "成员提交与用户分支", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑" }
+  ],
+  "architectureRows": [
+    { "id": "snapshot-reload", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑：慢客户端被事件缓冲溢出推去重取快照" },
+    { "id": "command-authorization", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑：越权/过期命令由后端拒绝" },
+    { "id": "structured-and-terminal-panes", "required": false, "status": "blocked", "evidence": [], "note": "依赖 Task 7 终端宿主（ConPTY）；v0.1 结构化模式不阻塞" },
+    { "id": "manual-takeover", "required": false, "status": "blocked", "evidence": [], "note": "依赖 Task 7 终端宿主（ConPTY）；v0.1 结构化模式不阻塞" }
   ]
 }
