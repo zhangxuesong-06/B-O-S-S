@@ -7,9 +7,9 @@
 ## 当前进度
 
 > T01–T25 已完成；T26 待实机。写范围与越界拒绝、独立测试验收、运行中同屏、启动失败、未写回 CSV 上追加 TSV（前置门）均已实测；安装包含 VC 运行库、INSTALL.md、T26 手册/自检/证据工具。
-> 前后端架构 Task 6（前端部分）已提交：`e7e8753`（客户端源码）、`dfe6df3`（`dist/` 重建）、`ece3e03`（交接文档）。契约、客户端、视图、终端窗格、`cli-shell.ts`、进程内桥接 `bridge.ts`、`run watch` 视图来源、向导走命令均已落地，7 项 RED 全部转绿；`main.ts` 接线已完成（曾被"团队运行请求引用不带真实 run id"挡住，后端 `a3ea95e` 已修）。全量 279 项 265 通过、13 跳过。
-> 后端契约已冻结、Task 1–3 已完成，本分支已按父子顺序拣选其全部内容（按 patch-id 核实）。四个用户动作的后端支撑齐备，端到端产出经前端校验器全部接受。
-> 未完成：`src/frontend/contracts.ts` 尚未切到 `src/core/contracts.ts`（阻塞于 `projectId` 必填与冻结语义的矛盾，已给后端两个方案）；CLI 仍在用过渡桥接 `bridge.ts`。详见下方最新记录与 `.superpowers/sdd/2026-12-08-frontend-backend-architecture/progress.md`。
+> 前后端架构 Task 6（前端部分）已落地：契约已切到 `src/core/contracts.ts`（`766603c`，前端不再有任何类型定义副本），客户端、视图、终端窗格、`cli-shell.ts`、`run watch` 视图来源、向导走命令均已落地；CLI 三处入口已改走真后端 `createService`（过渡桥接 `bridge.ts` 不再被入口使用）。全量 360 项 347 通过 / 0 失败 / 13 跳过。
+> 后端契约已冻结、Task 1–5 已完成，本分支已按父子顺序拣选其全部内容（按 patch-id 核实）。四个用户动作经真实服务验证通过（动作 3 覆盖到"能构造 → 过校验 → 该拒时如实拒"）。
+> 前端这条线无待办；等后端 Task 5 最后一项（写角色需已验证 ScopeProof）完成后做四个用户动作的真机复验。详见下方最新记录与 `.superpowers/sdd/2026-12-08-frontend-backend-architecture/progress.md`。
 
 | 任务 | 状态 | 说明 |
 | --- | --- | --- |
@@ -40,6 +40,73 @@
 | T25–T26 | ⚠️ T25 通过；T26 工具就位、待 VM | T25：未签名 ZIP（576 文件、哈希全对、私有 Node + MinGit 2.56.1、随包手册/自检/证据工具）。T26：16 项出口门 + `release audit`，回放/testOnly/异构建拒收；两个快照的实跑待独立 VM。 |
 
 ## 工作记录
+
+### 2026-12-15 — 前后端架构 Task 4–5 与事件持久化（后端）
+
+分支 `backend/contracts-snapshot-events`。工作区已迁到 E 盘（`E:\DSH WorkSpace\B-O-S-S-backend`），
+`dist/` 已移出仓库、两端 `package.json` 加了 `pretest: npm run build`（新克隆先 `npm install && npm run build`）。
+
+**Task 4 运行模式分离。** `src/adapters/runtime-registry.ts` 从证据推出 `structured` / `observe` /
+`result` 三档模式；证据三条缺一不可（`state === "verified"`、来源非 fixture/metadata、带版本）。
+`cca9f54` 让调度器与注册表共用同一个 `isProven`——此前两处判定分叉，同一份夹具证据在调度器能通过、
+在注册表不能。
+
+**Task 5 权限与配额。** `71bdd98` 越界配额（`maxDenials: 8` / `maxTargets: 4`，两个维度都限，重复
+上报也计数；判定用严格大于）；`346a6b6` 配额接到真实运行（`solo-run` 的拒绝分支，超限掐断尝试）；
+`45f4399` 写权限按边界证据分档；`b6729cf` 修正为三档——`parentChildTested` 区分"探测没跑成（无宿主）"
+与"跑了未通过"，后者才降级只读；`aba855b` 把门槛接进真实运行路径（`graph-team` 的 `runNode` 对有写
+范围的节点跑 `qualifyScope`）——此前 `writeAuthorityFor` 只在调度器路径被调用，而 `claimReady` 没有
+生产调用方，那条规格在真机上从未生效。
+
+**前后端协作修掉的缺陷**（前端真机验证逐条报出）：
+- 六条命令的回执形状与客户端读取不符（`c308e9a`）——回执 `result` 是开放对象，形状错了测试不会红。
+- 无 view 时会话缺席导致待办"看得见却批不了"（`a91ebb7`）；交付回执丢明细（同）；`pane.status` 折叠
+  失败成 done（同，用一次性断言落地，七档 `PaneStatus` 只在别的分支）。
+- `snapshot(query)` 查另一张图被忽略（`ce23e7f`）；校验用快照不认命令的 `runId`（`406c271`）。
+- 团队决定读不到：按请求寻址后只改了写入方没改读取方（`0bfa447`，自己引入的回归）；
+  `request.answer` 回执缺 `ok`/`file`（同）。
+- `RunSnapshot.team` 进契约（`f5c4adc`，只三项摘要）；`attempt.stop` 不再要求 `paneId`（`0b8ecf3`）；
+  脚本化团队引用用任务图真实节点编号（`d89d2d0`）。
+- 读模型的**授权链整条断着**（`bde7c45`）：`authorisationsOf` 从空 `panes` 里找 `configId` → 永远
+  返回 `[]` → 每个窗格都是"未验证只读"，有已验证证据也不给 send/answer/approve。改为按 `configIdFor`
+  直接推；`approvalOperations` 同样从空数组改为读任务图节点定义。窗格来源按传输方式给（`command` →
+  `result-only`）。
+
+**Task 3 剩余：事件持久化（`2e5edd9`）。** `EventLog`（JSONL，同步追加）；`EventStream` 构造时从日志
+恢复（`lastSeq` 续接、半截尾行跳过、超出容量标 `overflowed`）；`createService({ eventLogPath })`。
+
+**验证。** 后端全套 **301 项 288 通过 / 0 失败 / 13 跳过**。前端真机验证四个用户动作全部跑通（动作 3
+"只停止一个成员"覆盖到"能构造 → 过校验 → 该拒时如实拒"，不是"真停下正在跑的"）。跨端验证 8/8
+（用前端切换后的真实校验器）。前端契约已切到 `src/core/contracts.ts`（`766603c`）。
+
+**未做（交接说明）：** Task 7 终端 ConPTY（已裁定推迟）；Task 8 剩余（结构化/终端窗格同屏——需 Task 7 的
+终端窗格）；Task 9 恢复与发行证据（未开始）；Task 10 Linux/macOS（范围外）。`run.pause/resume/cancel/retry`、
+`attempt.retry`、`member.send/input.enable/revoke` 仍返回 `failed` 并说明原因（需活会话句柄）。
+`graph-team` 是硬编码三段流水线，不是依赖驱动调度，所以"只停一个成员、独立成员继续"只能部分成立。
+
+### 2026-12-15 — 事件持久化拣选与非破坏性自证（前端）
+
+分支 `frontend/task6-cli-client`，已推送至 `c03b17f`。
+
+**拣选。** 后端 `2e5edd9`（事件持久化）→ `3833189`、`0e1d661` → `c03b17f`，无冲突。
+
+**后端说"不传 `eventLogPath` 时行为完全一致"，我核实成立**——因为 CLI 三处入口（`main.ts` /
+`home.ts` / `setup.ts`）都调 `createService`，这条保证直接决定它们会不会被打穿：
+
+- `events` 与 `eventLogPath` 是**二选一**（`service.ts:887-891`：`options.events ?? (eventLogPath ? … : undefined)`）。
+  三处入口都传了 `events`，所以事件流仍纯内存；
+- 两者都不传时 `streams()` 返回 `false`、`subscribe()` 返回立即结束的流，客户端退回轮询——与之前一致；
+- `EventLog.append` 用同步 `appendFileSync` 且吞掉写失败（内存事件仍然有效）；坏行跳过；
+  恢复只留尾部 `restoreLimit` 条，超出则标 `overflowed`；`#lastSeq` 取恢复尾部那条的 `seq`，不是从 0 起。
+
+**前端对"重启后序号从 0 重来"没有暴露面。** 后端提示的风险是"客户端带着旧的 `afterSeq` 重连会读到
+另一条时间线"。核实：客户端从不落盘游标——`#lastSeq` 初值 `-1`，每次 `open()` 都从**新快照**的 `lastSeq`
+重新订阅（`client.ts:387`、`:397`）；进程内缺口（`seq > lastSeq + 1`）走 `#autoReload()` 自愈（`:469-473`）。
+CLI 与服务同生同死，所以不带旧游标。
+
+**验证。** 全量 **360 项 / 347 通过 / 0 失败 / 13 跳过**（比契约切换时的 350 多 10 项，来自这两个拣选）。
+未做：测"重启后续接"要传 `eventLogPath`，后端说联调时再传即可。
+
 
 ### 2026-12-09（续二）— 前端客户端落地并提交；抓到三处"测试通过但什么都没证明"
 
