@@ -143,3 +143,80 @@ test("a_team_run_receives_decisions_written_by_request_key", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("the_scripted_team_points_its_refs_at_real_graph_nodes", async () => {
+  // 夹具里写死了 `spec` / `cases` 两个节点编号，而 `single-edit` 模板的图只有
+  // `edit` 一个节点。于是 `attempt.stop` 按 `requestRef.nodeId` 定位时被
+  // `ERR_UNKNOWN_NODE` 拒——前端实测到的"动作 3 发不出去"。
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-team-node-"));
+  const previous = process.env.BOSS_TEAM_FAKE;
+  process.env.BOSS_TEAM_FAKE = "1";
+  try {
+    const root = path.join(dir, "proj");
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, "readme.md"), "# demo\n", "utf8");
+    const single = confirmedGraph();
+    single.graphId = "tg_single";
+    single.nodes = [{ ...single.nodes[0], id: "edit", title: "改一处" }];
+    single.workspace = { root, mode: "files" };
+    const state = {
+      version: 1,
+      projectId: "proj_single",
+      root,
+      dataDir: path.join(dir, "data"),
+      settings,
+      daemon: { instanceId: "d", createdAt: new Date().toISOString() },
+      graphs: { tg_single: single },
+      runs: {},
+    };
+
+    const { runTask, decideRun, answerRun } = await import("../dist/cli/tasks.js");
+    const running = runTask(state, "tg_single", {});
+
+    let run = null;
+    for (let index = 0; index < 200; index += 1) {
+      await sleep(50);
+      run = Object.values(state.runs)[0] ?? null;
+      if (run && run.pendingRequests.length > 0) break;
+    }
+    assert.ok(run && run.pendingRequests.length > 0, "the run should be waiting for decisions");
+
+    // 引用的 nodeId 必须指向图里真实存在的节点。
+    for (const item of run.pendingRequests) {
+      assert.equal(
+        item.request.nodeId,
+        "edit",
+        `request ref must point at the graph node, got ${item.request.nodeId}`,
+      );
+    }
+
+    // 快照的 nodes[] 里那个节点的 attemptIds 要能对得上引用里的 attemptId。
+    const { buildSnapshot } = await import("../dist/backend/read-model.js");
+    const snapshot = buildSnapshot({
+      state,
+      runId: run.runId,
+      view: null,
+      configs: [],
+      now: () => new Date().toISOString(),
+    });
+    const node = snapshot.nodes.find((item) => item.nodeId === "edit");
+    assert.ok(node, "the snapshot must contain the graph node");
+    for (const item of run.pendingRequests) {
+      assert.ok(
+        node.attemptIds.includes(item.request.attemptId),
+        `node.attemptIds should include ${item.request.attemptId}`,
+      );
+    }
+
+    // 收尾：写决定让运行结束。
+    const permit = run.pendingRequests.find((item) => item.request.kind === "permit");
+    const ask = run.pendingRequests.find((item) => item.request.kind === "ask");
+    await decideRun(state, run.runId, "approve", permit.request);
+    await answerRun(state, run.runId, "保留末尾换行", ask.request);
+    await running;
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_TEAM_FAKE;
+    else process.env.BOSS_TEAM_FAKE = previous;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

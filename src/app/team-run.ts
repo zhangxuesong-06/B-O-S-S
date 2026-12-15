@@ -180,6 +180,16 @@ export async function runScriptedTeam(options: {
   /** 真实项目与运行标识；缺省保留夹具使用的固定值。 */
   projectId?: string;
   runId?: string;
+  /**
+   * 两个成员对应的**任务图节点编号**（A = 提问的，B = 要许可的）。
+   *
+   * 引用里的 `nodeId` 必须指向快照 `nodes[]` 里真实存在的节点——否则
+   * `attempt.stop` 之类按节点定位的命令会被 `ERR_UNKNOWN_NODE` 拒（实测：
+   * `single-edit` 的图只有 `edit`，而夹具里写死的是 `spec`/`cases`）。
+   * 缺省保留夹具值，供不传图的既有测试使用。
+   */
+  nodeA?: string;
+  nodeB?: string;
   decide: (pending: TeamRunPending) => Promise<TeamRunDecisions>;
   onPending?: (pending: TeamRunPending) => void;
   timeoutMs?: number;
@@ -192,7 +202,7 @@ export async function runScriptedTeam(options: {
     projectId,
     runId,
     revision: 1,
-    nodeId: "spec",
+    nodeId: options.nodeA ?? "spec",
     attemptId: "att_scripted_A",
     sessionId: "sess_scripted_A",
     kind: "ask",
@@ -203,7 +213,7 @@ export async function runScriptedTeam(options: {
     projectId,
     runId,
     revision: 1,
-    nodeId: "cases",
+    nodeId: options.nodeB ?? "cases",
     attemptId: "att_scripted_B",
     sessionId: "sess_scripted_B",
     kind: "permit",

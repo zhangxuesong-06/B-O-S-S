@@ -381,6 +381,11 @@ export async function runTask(
         ? await runScriptedTeam({
             projectId: state.projectId,
             runId,
+            // 引用的 nodeId 必须指向快照 nodes[] 里真实存在的节点，否则
+            // `attempt.stop` 这类按节点定位的命令会被 ERR_UNKNOWN_NODE 拒。
+            // 单节点图两个成员用同一个节点编号。
+            nodeA: graph.nodes[0]?.id,
+            nodeB: graph.nodes[1]?.id ?? graph.nodes[0]?.id,
             onPending,
             decide,
           })
