@@ -38,6 +38,40 @@
 
 ## 工作记录
 
+### 2026-12-15 — 前后端架构 Task 9（可做部分）：回执持久化、重启对账、包证据与架构验收行（后端）
+
+分支 `backend/contracts-snapshot-events`。Task 7 的终端宿主（ConPTY）、终端会话元数据与接管租约仍按此前裁定推迟，
+所以先做不依赖它的部分。
+
+**9a 命令回执持久化（`cc8d467`）。** `CommandReceiptLedger` 能导出/恢复 `LedgerState`（回执 + 已受理命令指纹）。
+新增 `src/backend/receipt-store.ts`：一条命令一个文件 `<dataDir>/receipts/<sha256(commandId)>.json`（原子写），
+`createService` / `BackendService` 构造时恢复账本——重启后同一个 commandId 同内容重放返回原回执、不执行第二次；
+同 ID 换内容仍按 `ERR_COMMAND_ID_REUSED` 拒绝（指纹也恢复了）。受理即落盘；崩溃遗留的 `accepted` 回执按属主进程
+判活：属主死了标 `failed` + `ERR_RECEIPT_INTERRUPTED`（重放不重新执行），属主活着原样保留。
+
+**9b 重启对账（`cc8d467`）。** 新 `src/backend/recovery.ts`：登记运行记 `ownerPid`；`snapshotSource` 每次读状态对账——
+`running` / `awaiting_user` 且属主进程已不在的运行标 `failed`，`reason` 写明 interrupted + pid，`pendingRequests`
+清空（等待方已死，留着会被误认为可批准），条数记进 `run.recovery`，并写回 project.json。属主还活着（同进程后台
+运行、另一个客户端进程在跑）不动；合成运行（未选 Agent 的 awaiting_user 终态）永不改。已知限制：PID 被复用时会
+保守地保持"运行中"。
+
+**9c 包证据（`26b1be2`）。** `tools/package-evidence.mjs` 从将要打包的 `dist/` 读 `BACKEND_CONTRACT_VERSION` /
+`FRONTEND_CONTRACT_VERSION`（本树无前端构建时如实 null）/ 终端宿主版本（尚未实现 → `{ available: false, version: null }`）；
+`manifest.json` 与打包摘要带 `contract` 与 `terminalHost`；`t26-selfcheck` 增加 `contract_version` 检查（清单与包内代码一致）。
+
+**9d 架构验收行（`c8a2d96`）。** `release-audit.ts` 新增 4 条架构验收行（`snapshot-reload`、`command-authorization`、
+`structured-and-terminal-panes`、`manual-takeover`），证据规则与 16 项 T26 相同（live / 非 testOnly / 同构建哈希）；
+`architectureRows` 可选，缺省时报告 `architecture: null`、结论不变。`windows-acceptance.json` 模板带 4 行（两条结构化
+必需；两条终端行 `required: false`——依赖 Task 7，不阻塞 v0.1）。`t26-evidence.mjs` 接受架构 id（写
+`ARCH/<id>/report.json`）；`collectArchitectureRows` 装配；`docs/t26-runbook.md` 加第 3 节。
+
+**验证。** 新 `test/recovery.test.mjs` 8 项、`test/package-evidence.test.mjs` 3 项、T26 扩展（模板 4 行 + 架构审计 +
+CLI 透传 + 证据工具）。三处反证（关回执恢复 / 不写 status / 架构门槛失效）各自变红后恢复。后端全套 **313 项 300 通过 /
+0 失败 / 13 跳过**（约 50s）。
+
+**仍待：** Task 9 的终端会话元数据 / 接管租约（等 Task 7）；Windows VM 实跑 T26 证据（需用户环境）；Task 7/8/10 未做。
+`run.pause/resume/cancel/retry` 等仍如实返回 failed。
+
 ### 2026-12-15 — 前后端架构 Task 4–5 与事件持久化（后端）
 
 分支 `backend/contracts-snapshot-events`。工作区已迁到 E 盘（`E:\DSH WorkSpace\B-O-S-S-backend`），
