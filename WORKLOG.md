@@ -38,6 +38,42 @@
 
 ## 工作记录
 
+### 2026-12-15 — Claude Code 装到 D:\claude；发现器补规则与安装根
+
+**Claude Code。** 原生发行包 `@anthropic-ai/claude-code-win32-x64@2.1.347` 解出的单个自包含
+`claude.exe`（315,126,432 字节）放到 `D:\claude\claude.exe`，实测 `2.1.347 (Claude Code)`；
+`D:\claude` 追加进用户 PATH（原 23 项保留，注册表值仍为 REG_EXPAND_SZ）。C 盘 npm 全局里
+原先半完成/本次试装的 `@anthropic-ai/claude-code` 已 `npm uninstall -g` 清理干净
+（`%APPDATA%\npm\node_modules` 只剩 `@deepseek-ai`）。
+
+**发现器改进。** 调研了 cc-switch v3.20 的检测（合并并展开注册表 PATH、独立安装器目录、
+自定义 npm prefix、显式 where）、magpie 的按产品根目录检测，以及 Cursor CLI / Antigravity CLI
+的官方安装布局（Cursor CLI：`%LOCALAPPDATA%\cursor-agent`，命令 `cursor-agent`，别名
+`agent.*`，安装器把它插到用户 PATH 最前；Antigravity CLI 二进制名是 `agy`，默认
+`%LOCALAPPDATA%\agy\bin`）：
+
+- `products.ts`：新增 `cursor-cli`（Cursor CLI，agent）、`cursor`（Cursor IDE，desktop）、
+  `antigravity-cli`（Antigravity CLI，agent）、`antigravity`（Antigravity IDE，desktop）规则；
+  `matchPathFragments` 归一化（旧代码拿 `\foo\` 片段比已归一成 `/` 的路径，永远匹配不上）；
+  新增 `rootLaunchers`：通用别名 `agent.exe`/`agent.cmd` 只在带产品提示的安装根里认，
+  不进 `matchNames`（否则手选的 `Custom Agent` 会被认成 Cursor CLI）。
+- `windows.ts`：`PackageRootRecord.productHint` 让产品根按该规则的启动器名扫描。
+- `resolve.ts`：修复 `%~dp0` 包装器解析——`"%~dp0..\..\..\Cursor.exe"`（dp0 自带尾反斜杠、
+  后接 `..`）原先不认；结果用 `path.win32.normalize` 归并 `..`，同一入口才能与卸载记录合并。
+- `providers.ps1`：安装根补 `~/.local/bin`、`~/.claude/local`、`%LOCALAPPDATA%\pnpm`、
+  `%LOCALAPPDATA%\Yarn\bin`、WinGet Links、Chocolatey、`%LOCALAPPDATA%\cursor-agent`
+  （hint `cursor-cli`）、`%LOCALAPPDATA%\agy\bin`（hint `antigravity-cli`）；读 `~/.npmrc` 的
+  自定义 `prefix` 作 npm-global 根；`HINT_PATTERNS` 加 `\bagy\b`。
+
+**本机实测（改后 `listAgents()`）**：候选 48、agents 19。`Claude Code` → `D:\claude\claude.exe`
+（agent，present）；`Cursor` → `D:\cursor\Cursor.exe`（desktop，3.34.14；`cursor.cmd` 包装已合并）；
+`Antigravity` → `...\Programs\antigravity\Antigravity.exe`（desktop，2.39.0）。本机**没装**
+Cursor CLI 与 Antigravity CLI（只装了 IDE，对应目录/命令不存在），装上后规则即可命中
+（T02 夹具覆盖）。
+
+**测试**：T02 夹具新增 cursor-agent/别名、agy、`.local/bin/claude.exe`、Antigravity 卸载记录
+与 productHint 根，并加 `%~dp0` 相对路径回归。后端全套 **315 项 302 通过 / 0 失败 / 13 跳过**。
+
 ### 2026-12-15 — 本机打包试跑（Windows 实跑前的本地干跑）
 
 用户提议先在开发机上验证运行、再试其他机器的安装。共享树（前端分支 `frontend/task6-cli-client`，含 Task 9 拣选）构建 → 打包 → 解压到带空格路径 `E:\boss-test-tmp\local-run\Boss Local Test 2\`（ZIP 643 文件、91,263,102 字节、sha256 `016d09aa…`）。全部状态写在 `E:\boss-test-tmp\local-run` 内的临时 LOCALAPPDATA；未动桌面/开始菜单/真实 `%LOCALAPPDATA%\B-O-S-S`（12-04 旧数据目录原样未碰），也没有安装到 `%LOCALAPPDATA%\Programs`。

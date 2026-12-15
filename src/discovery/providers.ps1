@@ -126,20 +126,55 @@ foreach ($dir in $shortcutDirs) {
   }
 }
 
-# 包管理器安装根。
+# 包管理器与独立安装器安装根。
+#
+# PATH 只覆盖"已经接进 PATH 的"工具；没接进 PATH、PATH 被裁剪或换了
+# shell 时就找不到。这些根目录补上这一层（参考 cc-switch 的合并 PATH /
+# 独立安装器目录 / 自定义 npm prefix 与 magpie 的按产品根目录探测）：
+# - 各包管理器全局 bin：npm / pnpm / yarn / scoop / volta / bun / WinGet Links / Chocolatey
+# - 独立安装器默认目录：~/.local/bin（Claude Code 原生安装）、
+#   %LOCALAPPDATA%\cursor-agent（Cursor CLI）、%LOCALAPPDATA%\agy\bin（Antigravity CLI）
+# - 带产品提示的根目录（hint）：通用别名（如 Cursor CLI 的 agent.cmd）只在
+#   它自己的目录里认。
 $packageRootCandidates = @(
   @{ kind = 'npm-global'; path = (Join-Path $env:APPDATA 'npm') },
   @{ kind = 'npm-global'; path = (Join-Path $env:LOCALAPPDATA 'npm') },
   @{ kind = 'node'; path = (Join-Path $env:ProgramFiles 'nodejs') },
   @{ kind = 'scoop'; path = (Join-Path $env:USERPROFILE 'scoop\shims') },
   @{ kind = 'volta'; path = (Join-Path $env:USERPROFILE '.volta\bin') },
-  @{ kind = 'bun'; path = (Join-Path $env:USERPROFILE '.bun\bin') }
+  @{ kind = 'bun'; path = (Join-Path $env:USERPROFILE '.bun\bin') },
+  @{ kind = 'local-bin'; path = (Join-Path $env:USERPROFILE '.local\bin') },
+  @{ kind = 'claude-local'; path = (Join-Path $env:USERPROFILE '.claude\local') },
+  @{ kind = 'pnpm-global'; path = (Join-Path $env:LOCALAPPDATA 'pnpm') },
+  @{ kind = 'yarn-global'; path = (Join-Path $env:LOCALAPPDATA 'Yarn\bin') },
+  @{ kind = 'winget-links'; path = (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links') },
+  @{ kind = 'chocolatey'; path = $(if ($env:ProgramData) { Join-Path $env:ProgramData 'chocolatey\bin' } else { $null }) },
+  @{ kind = 'cursor-cli'; path = (Join-Path $env:LOCALAPPDATA 'cursor-agent'); hint = 'cursor-cli' },
+  @{ kind = 'antigravity-cli'; path = (Join-Path $env:LOCALAPPDATA 'agy\bin'); hint = 'antigravity-cli' }
 )
 foreach ($candidate in $packageRootCandidates) {
   if ($candidate.path -and (Test-Path -LiteralPath $candidate.path)) {
     $script:result.packageRoots += [ordered]@{
-      kind = $candidate.kind
-      path = $candidate.path
+      kind        = $candidate.kind
+      path        = $candidate.path
+      productHint = if ($candidate.hint) { $candidate.hint } else { $null }
+    }
+  }
+}
+
+# 自定义 npm 全局 prefix（`npm config set prefix ...`）：写在各用户的 .npmrc。
+$npmrc = Join-Path $env:USERPROFILE '.npmrc'
+if (Test-Path -LiteralPath $npmrc) {
+  foreach ($line in (Get-Content -LiteralPath $npmrc -ErrorAction SilentlyContinue)) {
+    if ($line -match '^\s*prefix\s*=\s*(.+?)\s*$') {
+      $prefix = $Matches[1].Trim().Trim('"')
+      if ($prefix -and (Test-Path -LiteralPath $prefix)) {
+        $script:result.packageRoots += [ordered]@{
+          kind        = 'npm-global'
+          path        = $prefix
+          productHint = $null
+        }
+      }
     }
   }
 }

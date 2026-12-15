@@ -28,6 +28,15 @@ export interface ProductRule {
   knownRoots: KnownRoot[];
   /** 只留下配置目录时的产品线索。 */
   configDirHints: string[];
+  /**
+   * 只在**该产品自己的安装目录**里认的额外启动器文件名。
+   *
+   * 例：Cursor CLI 在 `%LOCALAPPDATA%\cursor-agent` 里同时放
+   * `cursor-agent.cmd` 与别名 `agent.cmd`。后者太通用，放进 matchNames
+   * 会把任意目录里的 `agent.exe` 都认成 Cursor CLI（手选 `Custom Agent`
+   * 就会变成 Cursor CLI），所以只在带产品提示的包管理器根目录里认。
+   */
+  rootLaunchers?: string[];
 }
 
 export const PRODUCT_RULES: ProductRule[] = [
@@ -86,6 +95,58 @@ export const PRODUCT_RULES: ProductRule[] = [
     innerCandidates: [],
     knownRoots: [],
     configDirHints: [".claude"],
+  },
+  {
+    id: "cursor-cli",
+    product: "Cursor CLI",
+    kind: "agent",
+    // 原生安装器（https://cursor.com/install?win32=true）把包解到
+    // %LOCALAPPDATA%\cursor-agent，再把 cursor-agent.* 与别名 agent.*
+    // 复制到该目录根，并把这个目录插到用户 PATH 最前。
+    // agent.cmd / agent.exe 太通用，只能在产品根目录里认（rootLaunchers）。
+    matchNames: ["cursor-agent.exe", "cursor-agent.cmd", "cursor-agent"],
+    matchPathFragments: ["/cursor-agent/"],
+    innerCandidates: [],
+    knownRoots: [],
+    rootLaunchers: ["agent.exe", "agent.cmd", "cursor-agent.exe", "cursor-agent.cmd"],
+    configDirHints: [".cursor"],
+  },
+  {
+    id: "cursor",
+    product: "Cursor",
+    kind: "desktop",
+    // IDE 自带的编辑器 CLI（resources\app\bin\cursor.cmd）与 Cursor.exe；
+    // 它不是 agent 会话入口，但与 Cursor CLI 分开登记，便于界面区分。
+    matchNames: ["cursor.exe", "cursor.cmd"],
+    matchPathFragments: ["/cursor/", "cursor (user)"],
+    innerCandidates: [],
+    knownRoots: [],
+    configDirHints: [],
+  },
+  {
+    id: "antigravity-cli",
+    product: "Antigravity CLI",
+    kind: "agent",
+    // Antigravity CLI 的二进制名是 agy（不是 antigravity）：Windows 默认
+    // 装在 %LOCALAPPDATA%\agy\bin；macOS/Linux 在 ~/.local/bin。
+    matchNames: ["agy.exe", "agy.cmd", "agy"],
+    matchPathFragments: ["/agy/bin/"],
+    innerCandidates: [],
+    knownRoots: [
+      { env: "LOCALAPPDATA", parts: ["agy", "bin", "agy.exe"] },
+      { env: "LOCALAPPDATA", parts: ["agy", "bin", "agy.cmd"] },
+    ],
+    configDirHints: [".gemini/antigravity-cli"],
+  },
+  {
+    id: "antigravity",
+    product: "Antigravity",
+    kind: "desktop",
+    matchNames: ["antigravity.exe"],
+    matchPathFragments: ["antigravity"],
+    innerCandidates: [],
+    knownRoots: [],
+    configDirHints: [],
   },
   {
     id: "zcode",
@@ -197,6 +258,7 @@ const HINT_PATTERNS: RegExp[] = [
   /codex/,
   /copilot/,
   /cursor/,
+  /\bagy\b/,
   /windsurf/,
   /aider/,
   /\bcline\b/,
@@ -267,7 +329,10 @@ export const matchRuleByPath = (path: string): ProductRule | null => {
   if (byName) return byName;
   const pathLower = lower(path);
   const byFragment = PRODUCT_RULES.find((rule) =>
-    rule.matchPathFragments.some((fragment) => pathLower.includes(fragment)),
+    // 路径已归一成 `/`；规则里的片段有的写成 `\foo\`，不归一就永远匹配不上。
+    rule.matchPathFragments.some((fragment) =>
+      pathLower.includes(fragment.replace(/\\/g, "/").toLowerCase()),
+    ),
   );
   return byFragment ?? null;
 };
