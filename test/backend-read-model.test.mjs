@@ -1027,3 +1027,68 @@ test("verified_evidence_actually_reaches_the_pane_capabilities", () => {
   assert.equal(capabilities.includes("answer"), true, "verified reply evidence must reach the pane");
   assert.equal(capabilities.includes("approve"), true, "verified permission evidence must reach the pane");
 });
+
+test("attempt_stop_can_be_issued_before_a_view_exists", async () => {
+  // 脚本化团队挂起在 awaiting_user 时**不写 view.json**，快照里没有窗格、
+  // 节点的 attemptIds 也只是合成编号。而 `attempt.stop` 的路由曾经要求必填
+  // `paneId`——客户端无处可取（快照没窗格、RequestRef 不带 paneId），于是
+  // "只停止一个成员"这个动作根本发不出去。前端实测卡在这里。
+  //
+  // 现在 `attempt.stop` 不要求窗格，靠 运行 + 节点 + 尝试 定位；节点的
+  // attemptIds 也并入了待决请求引用里的真实编号。
+  const pendingRun = state({
+    runs: {
+      run_1: {
+        ...state().runs.run_1,
+        status: "awaiting_user",
+        pendingRequests: [
+          {
+            request: {
+              projectId: "proj_1",
+              runId: "run_1",
+              revision: 1,
+              nodeId: "impl",
+              attemptId: "att_impl_real",
+              sessionId: "sess_impl_1",
+              kind: "permit",
+              connectionEpoch: 1,
+              nativeId: "7",
+            },
+            text: "写文件",
+            command: "edit",
+          },
+        ],
+      },
+    },
+  });
+  const snapshotNoView = assertBackendSnapshot(
+    build({ state: pendingRun, view: null }),
+  );
+  // 前提：没有窗格；节点的 attemptIds 里必须有请求引用带来的真实编号。
+  assert.deepEqual(snapshotNoView.panes, []);
+  const node = snapshotNoView.nodes.find((item) => item.nodeId === "impl");
+  assert.ok(
+    node.attemptIds.includes("att_impl_real"),
+    `node.attemptIds should include the ref's attemptId: ${node.attemptIds.join(",")}`,
+  );
+
+  const { BackendService } = await import("../dist/backend/service.js");
+  const service = new BackendService({
+    root: "D:\w",
+    now,
+    snapshot: async () => snapshotNoView,
+    loadState: async () => pendingRun,
+    saveState: async () => {},
+  });
+  const receipt = await service.submit({
+    commandId: "c_stop",
+    type: "attempt.stop",
+    projectId: "proj_1",
+    payload: { runId: "run_1", nodeId: "impl", attemptId: "att_impl_real" },
+  });
+  // 过校验了（没有 ERR_UNKNOWN_NODE / ERR_PANE_OWNERSHIP）。派发时因为本进程
+  // 没有正在跑的控制器而失败，那是预期：这条命令证明的是"能发出去"。
+  assert.notEqual(receipt.status, "completed");
+  assert.equal(receipt.code, "ERR_DISPATCH_FAILED", `${receipt.code}: ${receipt.detail}`);
+  assert.match(receipt.detail, /no running attempt for node impl in run run_1/);
+});

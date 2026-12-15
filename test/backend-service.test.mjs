@@ -1275,16 +1275,50 @@ test("a_command_is_the_transport_envelope_the_frontend_sends", () => {
     { code: "ERR_REQUIRED_FIELD", path: "payload" },
   );
 
-  // payload 里缺字段时，报的是 payload 内部的路径。
+  // payload 里缺字段时，报的是 payload 内部的路径。用 `attempt.retry`：
+  // 它仍需要窗格（要按窗格的 retry 能力把关）。
   assert.deepEqual(
     rejection(() =>
       assertBackendCommand(
-        { ...sent, payload: { runId: "run_1", nodeId: "impl", attemptId: "att_impl_1" } },
+        {
+          ...sent,
+          commandId: "cmd_retry_missing_pane",
+          type: "attempt.retry",
+          payload: { runId: "run_1", nodeId: "impl", attemptId: "att_impl_1" },
+        },
         { snapshot: snapshot() },
       ),
     ),
     { code: "ERR_REQUIRED_FIELD", path: "payload.paneId" },
   );
+});
+
+test("attempt_stop_does_not_need_a_pane", () => {
+  // 运行 + 节点 + 尝试已经唯一定位一次尝试；窗格只是显示载体。
+  //
+  // 要求窗格会让客户端在"运行中但视图还没写"时无处可取：快照里没有窗格，
+  // 而待决请求的引用也不带窗格编号。编一个进来与真实窗格不符（脚本化运行
+  // 的窗格是 pane_A / pane_B，节点编号是 spec / cases）。
+  const withoutPane = {
+    commandId: "cmd_stop_no_pane",
+    type: "attempt.stop",
+    projectId,
+    payload: { runId: "run_1", nodeId: "impl", attemptId: "att_impl_1" },
+  };
+  const checked = assertBackendCommand(withoutPane, { snapshot: snapshot() });
+  assert.equal(checked.type, "attempt.stop");
+  assert.deepEqual(fields(checked), { runId: "run_1", nodeId: "impl", attemptId: "att_impl_1" });
+  // 给了窗格仍然核对：它必须真是这个尝试的窗格。
+  const withPane = assertBackendCommand(
+    {
+      commandId: "cmd_stop_with_pane",
+      type: "attempt.stop",
+      projectId,
+      payload: { runId: "run_1", nodeId: "impl", attemptId: "att_impl_1", paneId: "pane_impl" },
+    },
+    { snapshot: snapshot() },
+  );
+  assert.equal(withPane.payload.paneId, "pane_impl");
 });
 
 test("the_transport_boundary_adds_projectId_to_the_envelope", () => {

@@ -1485,21 +1485,42 @@ const runOf = (runId: string, snapshot: BackendSnapshot, path: string): RunSnaps
 };
 
 /** 面向一次尝试的四段定位：运行、节点、尝试、窗格必须指向同一个窗格。 */
-const attemptTarget = (payload: Record<string, unknown>, scope: CheckScope): AttemptTarget => {
-  const target: AttemptTarget = {
-    runId: requiredString(payload.runId, "payload.runId"),
-    nodeId: requiredString(payload.nodeId, "payload.nodeId"),
-    attemptId: requiredString(payload.attemptId, "payload.attemptId"),
-    paneId: requiredString(payload.paneId, "payload.paneId"),
-  };
-  runOf(target.runId, scope.snapshot, "payload.runId");
+/**
+ * 尝试级命令的定位。
+ *
+ * `requirePane` 决定窗格是不是必需：
+ * - `attempt.stop` 不需要——运行编号 + 节点 + 尝试已经唯一定位它；
+ * - `attempt.retry` / `member.*` 需要——重试要按窗格能力把关，成员动作要落在
+ *   某个窗格上。
+ *
+ * 给了 `paneId` 的一律核对（含 `attempt.stop`）：它是交叉验证，不是摆设。
+ */
+const attemptTarget = (
+  payload: Record<string, unknown>,
+  scope: CheckScope,
+  requirePane = true,
+): AttemptTarget => {
+  const runId = requiredString(payload.runId, "payload.runId");
+  const nodeId = requiredString(payload.nodeId, "payload.nodeId");
+  const attemptId = requiredString(payload.attemptId, "payload.attemptId");
+  runOf(runId, scope.snapshot, "payload.runId");
   // 先确认节点与尝试真实存在，再核对它们与窗格是否指向同一个窗格：
   // 这样给出的拒绝原因是最具体的那一个。
-  const node = scope.snapshot.nodes.find((item) => item.nodeId === target.nodeId);
-  if (!node) fail("ERR_UNKNOWN_NODE", "payload.nodeId", `no node ${target.nodeId} in this run`);
-  if (!node.attemptIds.includes(target.attemptId)) {
-    fail("ERR_PANE_OWNERSHIP", "payload.attemptId", `node ${target.nodeId} has no attempt ${target.attemptId}`);
+  const node = scope.snapshot.nodes.find((item) => item.nodeId === nodeId);
+  if (!node) fail("ERR_UNKNOWN_NODE", "payload.nodeId", `no node ${nodeId} in this run`);
+  if (!node.attemptIds.includes(attemptId)) {
+    fail("ERR_PANE_OWNERSHIP", "payload.attemptId", `node ${nodeId} has no attempt ${attemptId}`);
   }
+  if (!requirePane && (payload.paneId === undefined || payload.paneId === null)) {
+    // 没有窗格可核：这次定位只靠运行 + 节点 + 尝试。
+    return { runId, nodeId, attemptId, paneId: "" };
+  }
+  const target: AttemptTarget = {
+    runId,
+    nodeId,
+    attemptId,
+    paneId: requiredString(payload.paneId, "payload.paneId"),
+  };
   const pane = scope.snapshot.panes.find((item) => item.paneId === target.paneId);
   if (!pane) fail("ERR_PANE_OWNERSHIP", "payload.paneId", "no pane with this id in the snapshot");
   // 四段必须自洽：不能拿成员 B 的尝试去操作成员 A 的窗格。
@@ -1723,7 +1744,16 @@ const checkMemberInput: PayloadCheck<"member.input.enable"> = (payload, scope) =
  * 窗格都允许，不受证据约束。这里按**当前**授权与证据重算，不采信窗格
  * 上一次性算出的能力列表——否则旧画面就能绕过证据。
  */
-const checkAttemptControl: SharedPayloadCheck<"attempt.stop" | "attempt.retry" | "member.revoke"> = (
+/** `attempt.stop` 不需要窗格：运行 + 节点 + 尝试已唯一定位。 */
+const checkAttemptStop: PayloadCheck<"attempt.stop"> = (payload, scope) =>
+  (({ runId, nodeId, attemptId, paneId }) => ({
+    runId,
+    nodeId,
+    attemptId,
+    ...(paneId ? { paneId } : {}),
+  }))(attemptTarget(payload, scope, false));
+
+const checkAttemptControl: SharedPayloadCheck<"attempt.retry" | "member.revoke"> = (
   payload,
   scope,
 ) => {
@@ -1942,7 +1972,7 @@ const PAYLOAD_CHECKS: { [K in BackendCommandName]: PayloadCheck<K> } = {
   "run.resume": checkRunTarget,
   "run.cancel": checkRunTarget,
   "run.retry": checkRunTarget,
-  "attempt.stop": checkAttemptControl,
+  "attempt.stop": checkAttemptStop,
   "attempt.retry": checkAttemptControl,
   "request.answer": checkAnswer,
   "request.approve": checkApprove,

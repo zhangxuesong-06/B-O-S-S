@@ -1018,7 +1018,19 @@ export interface BackendPayloads {
   "run.resume": { runId: string };
   "run.cancel": { runId: string };
   "run.retry": { runId: string };
-  "attempt.stop": AttemptTarget;
+  /**
+   * 停止一个正在跑的尝试。**不需要窗格**：`runId` + `nodeId` + `attemptId`
+   * 已经唯一定位它，窗格只是显示载体。
+   *
+   * 要求 `paneId` 会让客户端在"运行中但视图还没写"的时刻无处可取——那时
+   * 快照里没有窗格，而待决请求的引用也不带窗格编号。客户端只能编一个，
+   * 而编出来的编号与真实窗格不符（脚本化运行的窗格是 `pane_A`/`pane_B`，
+   * 节点编号是 `spec`/`cases`）。
+   *
+   * 给了 `paneId` 时仍然核对它与尝试是否一致——用它做交叉验证，不是必须。
+   */
+  "attempt.stop": { runId: string; nodeId: string; attemptId: string; paneId?: string };
+  /** 重试要按窗格的 `retry` 能力把关，所以仍需要窗格。 */
   "attempt.retry": AttemptTarget;
   /**
    * 决定必须携带完整 RequestRef，原样、不改动：答案要回到原调用，靠的就
