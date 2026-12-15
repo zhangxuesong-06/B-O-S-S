@@ -74,6 +74,21 @@ export interface ProjectRunState {
   baseFrom?: string;
   /** 依赖的前置交付路径。 */
   prerequisites?: string[];
+  /**
+   * 跑这次运行的进程（Task 9）。
+   *
+   * 重启对账靠它判断"运行中"是真是假：属主进程还活着就还在跑，不在了就
+   * 是陈旧记录。合成运行（未选 Agent 时停在 awaiting_user）没有属主。
+   */
+  ownerPid?: number;
+  /** 重启对账判为中断时留下的记录；正常结束的运行没有这项。 */
+  recovery?: {
+    at: string;
+    previousStatus: "running" | "awaiting_user";
+    ownerPid: number | null;
+    /** 随运行一起失效的待决请求条数。 */
+    expiredRequests: number;
+  };
 }
 
 export interface ProjectState {

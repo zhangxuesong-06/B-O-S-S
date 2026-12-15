@@ -27,7 +27,7 @@ import type {
   SnapshotQuery,
 } from "../core/contracts.js";
 import type { ProjectState } from "../cli/settings.js";
-import { loadProjectState, saveProjectState } from "../cli/settings.js";
+import { dataDirFor, loadProjectState, saveProjectState } from "../cli/settings.js";
 import {
   answerRun,
   confirmTask,
@@ -50,6 +50,8 @@ import {
 import { TERMINAL_COMMANDS, unavailableWithoutTerminalHost } from "./commands.js";
 import { EventLog, EventStream, requestEvent, runEvent } from "./event-stream.js";
 import { buildSnapshot, readDeliveryItems, readRunView } from "./read-model.js";
+import { ReceiptStore } from "./receipt-store.js";
+import { processAlive, reconcileRuns } from "./recovery.js";
 
 /** 一次派发的结果：给客户端的可见数据，写进回执的 `result`。 */
 export interface DispatchResult {
@@ -103,6 +105,8 @@ export const snapshotSource =
     root: string;
     dataDir?: string;
     loadState?: ServiceDeps["loadState"];
+    /** 重启对账写回时用；缺省用 saveProjectState。 */
+    saveState?: ServiceDeps["saveState"];
     now?: () => string;
     /** 已包含的最后事件序号；由事件流提供。 */
     lastSeq?: () => number;
@@ -116,8 +120,14 @@ export const snapshotSource =
     query?: SnapshotQuery,
   ): Promise<import("../core/contracts.js").BackendSnapshot> => {
     const load = options.loadState ?? loadProjectState;
+    const save = options.saveState ?? saveProjectState;
     const now = options.now ?? (() => new Date().toISOString());
     const state = await load(options.root, options.dataDir);
+    // 重启对账：属主进程已经不在的未收尾运行标为中断（Task 9）。改了就
+    // 写回——否则下一次读到的还是"运行中"。属主活着的运行不动，所以
+    // 另一个客户端进程在运行中取快照不会把运行标死。
+    const reconciled = reconcileRuns(state, { now: now() });
+    if (reconciled.changed) await save(state);
     // 查询指定了运行就用它；否则取最近的一次。没有运行就没有窗格。
     const runs = Object.values(state.runs);
     const latest = query?.runId
@@ -169,6 +179,8 @@ export class BackendService {
   readonly #root: string;
   readonly #dataDir: string | undefined;
   readonly #ledger: CommandReceiptLedger;
+  /** 回执落盘；没有保存目录时为 null（注入式测试只在内存里记账）。 */
+  readonly #receipts: ReceiptStore | null;
   readonly #events: EventStream | undefined;
   /** 派发是串行的：同一时刻只执行一条命令，避免两个决定交错写状态文件。 */
   #queue: Promise<unknown> = Promise.resolve();
@@ -194,8 +206,42 @@ export class BackendService {
     this.#deps = { ...defaultDeps(), ...stripUndefined(options) };
     this.#root = options.root;
     this.#dataDir = options.dataDir;
-    this.#ledger = new CommandReceiptLedger({ now: this.#deps.now });
+    // 有保存目录时回执落盘：重启后同一个 commandId 的重放仍返回原回执，
+    // 不会再执行第二次（Task 9）。没有 dataDir 的注入式服务只在内存里记账。
+    this.#receipts = this.#dataDir ? new ReceiptStore(this.#dataDir) : null;
+    const restored = this.#receipts ? this.#receipts.load() : [];
+    const fingerprints: Record<string, string> = {};
+    for (const entry of restored) {
+      if (entry.fingerprint !== null) {
+        fingerprints[entry.receipt.commandId] = entry.fingerprint;
+      }
+    }
+    this.#ledger = new CommandReceiptLedger({
+      now: this.#deps.now,
+      state: { receipts: restored.map((entry) => entry.receipt), fingerprints },
+    });
+    // 上一个进程留下的 accepted 回执：命令被受理了，但没等到结束。
+    // 属主进程还活着 → 是另一个进程正在执行它，原样保留；否则结果未知，
+    // 标成 failed + ERR_RECEIPT_INTERRUPTED——重放它不会重新执行，客户端
+    // 要重试必须换一个新的 commandId。
+    for (const entry of restored) {
+      if (entry.receipt.status !== "accepted" || entry.receipt.completedAt !== null) continue;
+      const owner = entry.ownerPid;
+      if (owner !== null && owner !== process.pid && processAlive(owner)) continue;
+      const settled = this.#ledger.settle(
+        entry.receipt.commandId,
+        "failed",
+        "the backend process exited before this command finished; its outcome is unknown",
+        "ERR_RECEIPT_INTERRUPTED",
+      );
+      this.#receipts?.save(settled, this.#ledger.fingerprint(entry.receipt.commandId));
+    }
     this.#events = options.events;
+  }
+
+  /** 把一条已登记的回执写盘（没有保存目录时什么也不做）。 */
+  #persist(receipt: CommandReceipt): void {
+    this.#receipts?.save(receipt, this.#ledger.fingerprint(receipt.commandId));
   }
 
   /** 事件流；没有配置时为 undefined。 */
@@ -301,8 +347,18 @@ export class BackendService {
       leases: [],
     };
     const outcome = executeCommand(raw, context, this.#ledger);
-    // 重放：原回执原样返回，不执行任何副作用。
-    if (outcome.command === null) return outcome.receipt;
+    // 重放：原回执原样返回，不执行任何副作用。被拒绝的命令不占 commandId，
+    // 修正后会被重新受理；`ERR_COMMAND_ID_REUSED` 的拒绝回执（refuse）不在
+    // 账本里，也不能覆盖账本里那条原回执——只写账本登记着的这张。
+    if (outcome.command === null) {
+      if (this.#ledger.get(outcome.receipt.commandId) === outcome.receipt) {
+        this.#persist(outcome.receipt);
+      }
+      return outcome.receipt;
+    }
+    // 受理即落盘：命令若在派发中途随进程一起结束，磁盘上留着这张 accepted
+    // 回执，下一个进程能认出它"结果未知"，而不是当成从未发生再执行一次。
+    this.#persist(outcome.receipt);
 
     const command = outcome.command;
     if (TERMINAL_COMMANDS.has(command.type)) {
@@ -312,31 +368,37 @@ export class BackendService {
       // 修正后可以重发"，而且被拒绝的命令不占用 commandId——但这条已经
       // 受理过了，再标成 rejected 会让账本自相矛盾。用 failed 表达"成立
       // 但执行不了"，同时保留 commandId 的去重语义。
-      return this.#ledger.settle(
+      const settled = this.#ledger.settle(
         command.commandId,
         "failed",
         unavailable.kind === "unavailable" ? unavailable.reason : null,
         "ERR_TERMINAL_UNAVAILABLE",
       );
+      this.#persist(settled);
+      return settled;
     }
 
     try {
       const dispatched = await this.#dispatch(command);
-      return this.#ledger.settle(
+      const settled = this.#ledger.settle(
         command.commandId,
         "completed",
         dispatched.detail,
         null,
         dispatched.result,
       );
+      this.#persist(settled);
+      return settled;
     } catch (error) {
       // 命令成立但执行失败：如实说失败与原因，不伪装成完成。
-      return this.#ledger.settle(
+      const settled = this.#ledger.settle(
         command.commandId,
         "failed",
         error instanceof Error ? error.message : String(error),
         "ERR_DISPATCH_FAILED",
       );
+      this.#persist(settled);
+      return settled;
     }
   }
 
@@ -889,14 +951,17 @@ export const createService = (options: {
     (options.eventLogPath
       ? new EventStream({ log: new EventLog(options.eventLogPath), ...(options.now ? { now: options.now } : {}) })
       : undefined);
+  // 保存目录缺省时与 loadProjectState 的缺省保持一致：回执持久化与状态
+  // 必须落在同一个目录，否则重启后既读不回执、也不知道该对账哪个项目。
+  const dataDir = options.dataDir ?? dataDirFor(options.root);
   return new BackendService({
     root: options.root,
-    ...(options.dataDir ? { dataDir: options.dataDir } : {}),
+    dataDir,
     ...(options.now ? { now: options.now } : {}),
     ...(events ? { events } : {}),
     snapshot: snapshotSource({
       root: options.root,
-      ...(options.dataDir ? { dataDir: options.dataDir } : {}),
+      dataDir,
       ...(options.now ? { now: options.now } : {}),
       ...(events ? { lastSeq: () => events!.lastSeq } : {}),
       ...(options.configs ? { configs: options.configs } : {}),
