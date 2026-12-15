@@ -87,18 +87,25 @@ test("deciding_the_same_request_twice_keeps_the_later_decision", async () => {
   });
 });
 
-test("the_plain_queue_still_serves_the_one_shot_cli_decide", async () => {
+test("the_legacy_queue_serves_only_the_keyless_wait", async () => {
   await withDir(async (dir) => {
     const file = path.join(dir, "decisions.json");
     const { appendSoloDecision } = await import("../dist/app/solo-run.js");
     const alpha = ref();
 
-    // `run decide <runId> approve` 没法指明请求，只能写队列；按键等待必须
-    // 仍能取到它，否则命令行批准会超时。
+    // 旧调用方式（不指明请求）写的是队列。按键等待**不读**队列：队列决定
+    // 没有"给谁"的信息，有键路径拿走它会让另一条请求的决定错位，也会掩盖
+    // "这条请求的决定根本没写进来"（真实 OpenCode 单节点运行就是这么超时的）。
     await appendSoloDecision(file, "approve");
-    assert.equal(await waitForSoloDecision(file, 1_000, requestKey(alpha)), "approve");
+    await assert.rejects(
+      () => waitForSoloDecision(file, 300, requestKey(alpha)),
+      /timed out/,
+    );
+    const stillQueued = JSON.parse(await readFile(file, "utf8"));
+    assert.deepEqual(stillQueued.permitQueue ?? [], ["approve"]);
 
-    // 队列被消费后不能复用。
+    // 无键的旧等待方式照旧能取到，且消费后不能复用。
+    assert.equal(await waitForSoloDecision(file, 1_000), "approve");
     const after = JSON.parse(await readFile(file, "utf8"));
     assert.deepEqual(after.permitQueue ?? [], []);
   });
@@ -123,18 +130,16 @@ test("one_queued_decision_is_handed_out_once_not_to_every_waiter", async () => {
   await withDir(async (dir) => {
     const file = path.join(dir, "decisions.json");
     const { appendSoloDecision } = await import("../dist/app/solo-run.js");
-    const alpha = ref({ nodeId: "alpha", attemptId: "att_alpha_1", sessionId: "sess_alpha" });
-    const beta = ref({ nodeId: "beta", attemptId: "att_beta_1", sessionId: "sess_beta" });
 
-    // 旧 CLI 形式：一条队列决定，两条请求同时在等。
+    // 旧调用方式：一条队列决定，两个无键等待者同时在等。
     await appendSoloDecision(file, "approve");
 
     const outcomes = await Promise.all([
-      waitForSoloDecision(file, 700, requestKey(alpha)).then(
+      waitForSoloDecision(file, 700).then(
         (value) => `approve:${value}`,
         () => "timeout",
       ),
-      waitForSoloDecision(file, 700, requestKey(beta)).then(
+      waitForSoloDecision(file, 700).then(
         (value) => `approve:${value}`,
         () => "timeout",
       ),

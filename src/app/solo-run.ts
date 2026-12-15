@@ -835,9 +835,11 @@ export async function recordSoloAnswer(
  * 删除是"消费"：同一条请求只会被执行一次，答案留在文件里会让重启后的
  * 同一个请求被自动放行。
  *
- * 没有这条请求自己的答案时，回退到队列——`run decide <runId> approve` 这个
- * 命令行形式没法指明是哪一条请求，只能按到达顺序发放。回退是为了让旧命令
- * 仍然可用；能指明请求的调用方（服务层）一律按键写入，不会走到这里。
+ * **按键路径只消费这条请求自己的答案**，不回退到遗留的无键队列
+ * （`permitQueue`）：队列里的决定没有"给谁"的信息，在有键路径上回退会让
+ * 一条旧队列决定被随便哪条请求取走，掩盖"这条请求的决定根本没写进来"
+ * （真实 OpenCode 单节点运行就是服务写 `permits[key]`、运行只读队列而超时）。
+ * 遗留队列只由不带键的旧调用方式（`waitForSoloDecision(file, timeout)`）消费。
  */
 export async function takeSoloDecision(
   file: string,
@@ -861,11 +863,26 @@ export async function takeSoloDecision(
       await writeDecisionFile(file, { ...current, answers });
       return answer;
     }
+    return undefined;
+  });
+}
+
+/**
+ * 消费一条遗留的无键队列决定（`run decide <runId> approve` 的旧写法）。
+ *
+ * 读-改-写在锁内串行：一条队列决定只能被一个等待者拿走，两个成员同时
+ * 轮询不会都被放行。
+ */
+export async function takeQueuedDecision(
+  file: string,
+): Promise<"approve" | "deny" | undefined> {
+  return withDecisionLock(file, async () => {
+    const current = await readDecisionFile(file);
     const queue = Array.isArray(current.permitQueue) ? [...current.permitQueue] : [];
-    const queued = queue.shift();
-    if (queued === "approve" || queued === "deny") {
+    const decision = queue.shift();
+    if (decision === "approve" || decision === "deny") {
       await writeDecisionFile(file, { ...current, permitQueue: queue });
-      return queued;
+      return decision;
     }
     return undefined;
   });
@@ -874,18 +891,9 @@ export async function takeSoloDecision(
 /**
  * 等某一条请求的答案。
  *
- * `key` 为空时退化为队列形式（单成员运行的旧路径，T14 直接调用的也是它）。
- *
- * 给出 `key` 时优先只认这条请求自己的答案。**没有自己的答案时会回退到
- * 队列**——因为 `run decide <runId> approve` 这个命令行形式没法指明是哪一条
- * 请求，只能按到达顺序发放；不回退会让命令行批准在多成员运行时永远超时。
- *
- * 回退的代价必须说清：队列里的决定没有"给谁"的信息，所以当**多条**请求
- * 同时在等、而用户只写了队列决定时，谁先轮到谁拿走，这与"用户批准了某一条"
- * 的意图可能不一致。能指明请求的调用方（服务层、IPC）一律按键写入，不会
- * 走到回退；回退只为兼容旧命令而存在。
- *
- * 同一条队列决定不会被发放两次：读-改-写在 `withDecisionLock` 里串行。
+ * - 给出 `key`：只认这条请求自己的 `permits[key]` / `answers[key]`，按键消费、
+ *   取走后删除；**不读遗留队列**。
+ * - `key` 为空：旧调用方式（T14 直接调用、无请求引用的 `run decide`）走队列。
  */
 export async function waitForSoloDecision(
   file: string,
@@ -898,14 +906,8 @@ export async function waitForSoloDecision(
       const value = await takeSoloDecision(file, key);
       if (value === "approve" || value === "deny") return value;
     } else {
-      const current = await readDecisionFile(file);
-      const queue = Array.isArray(current.permitQueue) ? [...current.permitQueue] : [];
-      const decision = queue.shift();
-      if (decision === "approve" || decision === "deny") {
-        // 消费掉这一条，后续请求不会复用。
-        await writeDecisionFile(file, { ...current, permitQueue: queue });
-        return decision;
-      }
+      const decision = await takeQueuedDecision(file);
+      if (decision !== undefined) return decision;
     }
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
