@@ -820,6 +820,11 @@ async function runSelectedAgent(
     instruction: node.instruction,
     nodeId: node.id,
     role: node.role,
+    // 窗格身份与读模型的合成规则一致（att_<node>_<rev> / sess_<node>_<rev>）：
+    // 待决请求引用里的 attemptId/sessionId 才能和快照里的窗格对得上，否则
+    // 校验器会拒整份快照（真实 OpenCode 单会话运行实测）。
+    attemptId: `att_${node.id}_${graph.revision}`,
+    sessionId: `sess_${node.id}_${graph.revision}`,
     // 单会话只有一条请求在等，队列按到达顺序发放不会错位；CLI 的
     // `run decide` 写的就是队列，这里保持同一形式。
     decide: () => waitForSoloDecision(decideFile, 180_000),
