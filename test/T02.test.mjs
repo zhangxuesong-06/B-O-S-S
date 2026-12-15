@@ -32,6 +32,12 @@ const makeFs = (entries) => {
         isFile: entry.kind === "file",
         isDirectory: entry.kind === "dir",
         readable: entry.readable !== false,
+        ...(entry.kind === "file" && typeof entry.size === "number"
+          ? { size: entry.size }
+          : {}),
+        ...(entry.kind === "file" && typeof entry.mtimeMs === "number"
+          ? { mtimeMs: entry.mtimeMs }
+          : {}),
       };
     },
     async readdir(path) {
@@ -64,7 +70,18 @@ const fixture = () => {
     "C:/Users/Test/Desktop/OpenCode.lnk": { kind: "file" },
     "C:/Users/Test/Desktop/Broken.lnk": { kind: "file" },
     "D:/Apps/OpenCode/OpenCode.exe": { kind: "file" },
-    "D:/Apps/OpenCode/resources/opencode-cli.exe": { kind: "file" },
+    "D:/Apps/OpenCode/resources/opencode-cli.exe": {
+      kind: "file",
+      size: 276450696,
+      mtimeMs: 1765000000000,
+    },
+    // 同一份文件的另一个副本（桌面应用复制到用户目录、正在运行的那份）：
+    // 字节相同（同大小同修改时间），发现结果应折叠成一条。
+    "D:/Apps/OpenCode/vendor/opencode-cli.exe": {
+      kind: "file",
+      size: 276450696,
+      mtimeMs: 1765000000000,
+    },
     "D:/Apps/WorkBuddy/WorkBuddy.exe": { kind: "file" },
     "D:/Apps/WorkBuddy/resources/cli/dist/codebuddy-lite-wb.mjs": {
       kind: "file",
@@ -273,6 +290,7 @@ const fixture = () => {
     ],
     processPaths: [
       { pid: 1234, path: "D:/Apps/OpenCode/OpenCode.exe" },
+      { pid: 7777, path: "D:/Apps/OpenCode/vendor/opencode-cli.exe" },
       { pid: 4321, path: "C:/Locked/Antigravity.exe" },
     ],
     configDirs: [{ path: "C:/Users/Test/.gemini", productHint: "gemini" }],
@@ -327,6 +345,18 @@ test("resolve_real_entry", async () => {
     openCode.sources.some((source) => normalize(source).endsWith("OpenCode.lnk")),
   );
   assert.ok(openCode.sources.some((source) => source.includes("process:1234")));
+
+  // 同一份 OpenCode CLI 的两个副本（自带 + 运行中的副本，同大小同修改时间）
+  // 折叠成一条，另一条的来源并进来。
+  const openCodeEntries = candidates.filter((candidate) =>
+    normalize(candidate.entrypoint).toLowerCase().endsWith("opencode-cli.exe"),
+  );
+  assert.equal(openCodeEntries.length, 1);
+  assert.ok(
+    openCodeEntries[0].sources.includes("process:7777"),
+    "the folded copy's sources must be merged into the kept candidate",
+  );
+  assert.equal(openCodeEntries[0].version, "2.3.0");
 
   // VS Code 的 copilot 转发器与真实 Copilot 入口保留关联。
   const copilot = find((candidate) => candidate.product === "GitHub Copilot CLI");

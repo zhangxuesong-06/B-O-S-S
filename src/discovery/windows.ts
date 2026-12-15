@@ -108,6 +108,10 @@ export interface FsStat {
   isFile: boolean;
   isDirectory: boolean;
   readable: boolean;
+  /** 文件字节数（仅文件提供）；用于识别同一份文件的两个副本。 */
+  size?: number;
+  /** 修改时间毫秒（仅文件提供）。 */
+  mtimeMs?: number;
 }
 
 export interface FsProbe {
@@ -413,6 +417,66 @@ const toCandidate = (entry: ResolvedEntry): Candidate => {
 };
 
 /**
+ * 折叠同一份文件的多个副本。
+ *
+ * 真实例子：OpenCode 桌面版自带的 `resources\opencode-cli.exe` 与它复制到
+ * `%APPDATA%\ai.opencode.desktop\cli\<版本>-x64\opencode-cli.exe` 的副本
+ * 字节完全相同（同大小、同修改时间）；后者的候选只来自正在运行的进程路径。
+ * 两条入口路径不同，按入口归并不会合并——结果是 `agent list` 里同一个
+ * OpenCode 出现两次（一个带版本、一个不带）。
+ *
+ * 判据取「同一产品 + 入口文件大小相同 + 修改时间相同」：不是靠产品名硬折叠，
+ * 两个真实不同的安装（版本/构建不同）不会误合。保留版本有值 / 来源更多的
+ * 那条，另一条的来源与证据并进来。
+ */
+const foldDuplicateEntries = async (
+  entries: ResolvedEntry[],
+  fs: FsProbe,
+): Promise<ResolvedEntry[]> => {
+  const identityOf = async (entry: ResolvedEntry): Promise<string | null> => {
+    if (entry.entryState !== "present") return null;
+    const path = entry.entrypoint ?? entry.launcher;
+    if (!path) return null;
+    try {
+      const info = await fs.stat(path);
+      if (typeof info.size !== "number" || typeof info.mtimeMs !== "number") {
+        return null;
+      }
+      return `${info.size}:${Math.round(info.mtimeMs)}`;
+    } catch {
+      return null;
+    }
+  };
+  const score = (entry: ResolvedEntry): number =>
+    (entry.version ? 100 : 0) + entry.sources.length;
+
+  const kept: Array<{ entry: ResolvedEntry; identity: string | null }> = [];
+  for (const entry of entries) {
+    const fileIdentity = await identityOf(entry);
+    const key = fileIdentity
+      ? `${entry.product.toLowerCase()}|${fileIdentity}`
+      : null;
+    const existing = key
+      ? kept.find((item) => item.identity === key)
+      : undefined;
+    if (!existing) {
+      kept.push({ entry: { ...entry }, identity: key });
+      continue;
+    }
+    const winner =
+      score(entry) > score(existing.entry) ? entry : existing.entry;
+    const loser = winner === entry ? existing.entry : entry;
+    existing.entry = {
+      ...winner,
+      sources: [...new Set([...winner.sources, ...loser.sources])],
+      evidence: [...winner.evidence, ...loser.evidence],
+    };
+    existing.identity = key;
+  }
+  return kept.map((item) => item.entry);
+};
+
+/**
  * 从注入的来源发现候选。合成测试传入内存文件系统，现场模式传入
  * `createWindowsSources()` 的扫描结果。
  */
@@ -450,7 +514,7 @@ export async function discover(
       });
     }
   }
-  const merged = mergeEntries(resolved);
+  const merged = await foldDuplicateEntries(mergeEntries(resolved), sources.fs);
   const presentProducts = new Set(
     merged
       .filter((entry) => entry.entryState === "present")
@@ -490,6 +554,9 @@ const realFs: FsProbe = {
         isFile: info.isFile(),
         isDirectory: info.isDirectory(),
         readable,
+        ...(info.isFile()
+          ? { size: info.size, mtimeMs: info.mtimeMs }
+          : {}),
       };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
