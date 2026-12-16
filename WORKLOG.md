@@ -41,6 +41,14 @@
 
 ## 工作记录
 
+### 2026-12-16 — 主菜单每轮重读项目状态（后端报的前端缺陷）
+
+- **缺陷**：`src/cli/home.ts` 的 `runHome()` 只在进菜单时 `loadProjectState(remembered)` 一次，循环里 `runGoalWizard(...)` 跑完后不重新加载——用户从选项 1 新建并跑完任务回到主菜单，「任务：N 个」与「最近运行：…」仍是进入时的旧值，选项 2「查看上次运行」用的 `latestRun(state)` 也看不到刚跑完的这次。
+- **修法**：每轮循环开头 `const current = await loadProjectState(remembered)`，菜单头部与 `last` 都改用 `current`。先确认过服务自己每条命令都重读状态（`service.ts` 的 `#dispatch` 调 `loadState`），所以这样读到的与服务看到的是同一份；服务写回时整份 state 对象保存，`agent`/`leadAgent` 不会丢。
+- **测试**：`home_menu_rereads_project_state_every_loop` 驱动真实子进程进主菜单，菜单等待输入时由父进程改写 `project.json`（等价于向导跑完后服务写回），选 4 回到菜单，断言第二轮显示新值且旧值不在。**反证**：退回只读一次后第二轮仍显示 `任务：1 个` / `run_1`，测试变红；恢复后 sha256 逐字节一致。
+- **测试写法上的两处坑（我自己踩的）**：① `waitFor` 用 `output.includes(提示)` 判第二轮菜单——第一轮已含该字符串会立即返回，改成按出现次数等；② `child.on("exit")` 必须**提前**注册成 Promise，事后再挂监听永远等不到事件（子进程可能已退出）——第一版因此挂死无输出。
+- 全量 **452 项 437 通过 / 0 失败 / 15 跳过**。
+
 ### 2026-12-16 — 本机安装为可用工具；修 `agent select/add` 结果缺 `agent` 对象
 
 - **本机安装**：从共享树（含前端 `96746ac`/`e9d216f`）`npm run build` → `tools/package-internal.mjs`

@@ -1392,3 +1392,173 @@ test("home_menu_shows_the_last_workspace", async () => {
     { workspace: true, member: true, tasks: true, lastRun: true, menu: true, noWizard: true },
   );
 });
+
+test("home_menu_rereads_project_state_every_loop", async () => {
+  // 主菜单每轮都要重读项目状态：向导跑完一次任务后服务把 `project.json`
+  // 写回，进菜单时读的那份就过期了——任务数、最近运行、选项 2 用的 `last`
+  // 都停在进入时的旧值。
+  const { mkdtemp, mkdir, writeFile } = await import("node:fs/promises");
+  const { projectIdFor } = await import("../dist/cli/settings.js");
+  const root = await mkdtemp(path.join(os.tmpdir(), "boss-t14-home-reload-"));
+  const project = path.join(root, "project");
+  const appData = path.join(root, "appdata");
+  const projectId = projectIdFor(project);
+  const dataDir = path.join(appData, "B-O-S-S", "projects", projectId);
+  const stateFile = path.join(dataDir, "project.json");
+  await mkdir(project, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  const createdAt = "2026-01-01T00:00:00.000Z";
+  const graph = (graphId, objective) => ({
+    graphId,
+    revision: 1,
+    objective,
+    workspace: { root: project, mode: "files" },
+    constraints: {},
+    routing: { mode: "auto", pool: "" },
+    delegation: { mode: "auto", minimumWorkers: 1, workerNodes: ["edit"], distinctOwners: [] },
+    nodes: [
+      {
+        id: "edit",
+        title: "修改",
+        role: "lead",
+        instruction: "只改错字",
+        inputs: [],
+        outputs: [],
+        requiredCapabilities: [],
+        workspacePolicy: "files",
+        permissionProfile: "workspace-write",
+        acceptance: ["差异可审阅"],
+        readScopes: ["."],
+        writeScopes: ["."],
+        approvalOperations: [],
+        tempDir: "tmp/edit",
+      },
+    ],
+    edges: [],
+    finalAcceptance: { mode: "user", requiredEvidence: [] },
+    state: "confirmed",
+    hash: "h",
+  });
+  // `completed` 是真实终态：重启对账只改 running/awaiting_user，不会动它。
+  const run = (runId, graphId, at) => ({
+    runId,
+    graphId,
+    revision: 1,
+    status: "completed",
+    pendingRequests: [],
+    createdAt: at,
+    mode: "live",
+    reason: null,
+  });
+
+  const baseState = {
+    version: 1,
+    projectId,
+    root: project,
+    dataDir,
+    settings: { filePolicy: "auto", delegation: "auto", memberInput: false, concurrency: 2 },
+    agent: {
+      candidateId: "cand_a",
+      product: "OpenCode",
+      executable: "C:/opencode.exe",
+      argv: ["acp"],
+      transport: "acp",
+      version: "2.3.0",
+      profile: "default",
+      identityHash: "cand_a",
+      selectedAt: createdAt,
+      requestedModel: "magpie/m",
+    },
+    leadAgent: null,
+    daemon: { instanceId: "d1", createdAt },
+    graphs: { tg_1: graph("tg_1", "修正错字") },
+    runs: { run_1: run("run_1", "tg_1", createdAt) },
+  };
+  await writeFile(stateFile, JSON.stringify(baseState), "utf8");
+
+  const child = spawn(process.execPath, [cli], {
+    cwd: root,
+    env: { ...process.env, BOSS_DATA_DIR: "", LOCALAPPDATA: appData },
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let output = "";
+  child.stdout.on("data", (chunk) => {
+    output += String(chunk);
+  });
+  child.stderr.on("data", (chunk) => {
+    output += String(chunk);
+  });
+  // 必须提前注册：子进程可能在我们开始等待之前就已经退出，
+  // 事后再挂监听永远等不到事件。
+  const exited = new Promise((resolve) => {
+    child.on("exit", (code) => resolve(code));
+  });
+
+  const PROMPT = /选择 \[1-4\/q\]：/g;
+  const promptCount = () => (output.match(PROMPT) ?? []).length;
+  const waitUntil = async (predicate, label) => {
+    for (let index = 0; index < 400; index += 1) {
+      if (predicate()) return;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(`timed out waiting for ${label}; output so far:\n${output}`);
+  };
+
+  try {
+    await waitUntil(() => promptCount() >= 1, "the first menu");
+
+    // 菜单停在这里等输入——此刻由外部把状态改掉，等价于向导跑完一次任务后
+    // 服务写回 `project.json`。
+    const updated = {
+      ...baseState,
+      graphs: { tg_1: graph("tg_1", "修正错字"), tg_2: graph("tg_2", "补一个用例") },
+      runs: {
+        run_1: run("run_1", "tg_1", createdAt),
+        run_2: run("run_2", "tg_2", "2026-01-02T00:00:00.000Z"),
+      },
+    };
+    await writeFile(stateFile, JSON.stringify(updated), "utf8");
+
+    // 选 4 只打印帮助并 `continue` 回到菜单——不碰任务流程，专测这一轮重读。
+    child.stdin.write("4\n");
+    await waitUntil(
+      () => output.includes("常用命令") && promptCount() >= 2,
+      "the second menu",
+    );
+
+    child.stdin.write("q\n");
+    const code = await Promise.race([
+      exited,
+      new Promise((resolve) => setTimeout(() => resolve("timeout"), 15_000)),
+    ]);
+
+    const helpAt = output.indexOf("常用命令");
+    const firstMenu = output.slice(0, helpAt);
+    const afterHelp = output.slice(helpAt);
+
+    assert.deepEqual(
+      {
+        firstTasks: firstMenu.includes("任务：1 个"),
+        firstRun: firstMenu.includes("最近运行：run_1 · completed"),
+        secondTasks: afterHelp.includes("任务：2 个"),
+        secondRun: afterHelp.includes("最近运行：run_2 · completed"),
+        // 旧值不该还留在第二轮里。
+        secondStillShowsOldRun: afterHelp.includes("最近运行：run_1"),
+        exited: code,
+      },
+      {
+        firstTasks: true,
+        firstRun: true,
+        secondTasks: true,
+        secondRun: true,
+        secondStillShowsOldRun: false,
+        exited: 0,
+      },
+    );
+  } finally {
+    child.stdin.end();
+    child.kill();
+  }
+});

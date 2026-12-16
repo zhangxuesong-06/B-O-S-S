@@ -60,15 +60,20 @@ export async function runHome(): Promise<void> {
   try {
     await client.open();
     for (;;) {
-      const last = latestRun(state);
+      // 每轮从头读磁盘：向导跑完一次任务后 `project.json` 已被服务写回，
+      // 进菜单时读的那份就过期了——任务数、最近运行（以及选项 2 用的
+      // `last`）都会停在进入时的旧值。服务自己每条命令都重读状态，这里
+      // 与它保持同一份数据。
+      const current = await loadProjectState(remembered);
+      const last = latestRun(current);
       console.log("");
       console.log("==============================================");
       console.log("  B-O-S-S");
       console.log("==============================================");
-      console.log(`工作目录：${state.root}`);
-      console.log(`成员：${agentLabel(state.agent)}`);
-      console.log(`Lead：${agentLabel(state.leadAgent ?? null)}`);
-      console.log(`任务：${Object.keys(state.graphs).length} 个`);
+      console.log(`工作目录：${current.root}`);
+      console.log(`成员：${agentLabel(current.agent)}`);
+      console.log(`Lead：${agentLabel(current.leadAgent ?? null)}`);
+      console.log(`任务：${Object.keys(current.graphs).length} 个`);
       console.log(
         last
           ? `最近运行：${last.runId} · ${last.status}${last.reason ? `（${last.reason}）` : ""}`
@@ -134,7 +139,7 @@ export async function runHome(): Promise<void> {
         "在 hello.txt 写入 Hello，并给出可审阅的差异",
       );
       let template: "single-edit" | "change-and-verify" = "single-edit";
-      if (state.leadAgent) {
+      if (current.leadAgent) {
         const mode = await prompt(
           "执行方式：1 单人修改，2 实现加独立验收（默认 2）：",
           "2",
