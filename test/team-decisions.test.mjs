@@ -220,3 +220,62 @@ test("the_scripted_team_points_its_refs_at_real_graph_nodes", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("scripted_team_permissions_pass_the_command_validator", async () => {
+  // 团队夹具分支缺少节点绑定会让 read-model 投影不出 authorisation，逐请求
+  // 授权（15a819a）随后把 request.approve 拒成 ERR_APPROVAL_NOT_ALLOWED。
+  // 前端分支经契约校验器跑 CLI 时就这样失败（后端分支的 main.ts 绕过校验器）。
+  const { assertBackendCommand } = await import("../dist/backend/contracts.js");
+  const { buildSnapshot } = await import("../dist/backend/read-model.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-team-validator-"));
+  const previous = process.env.BOSS_TEAM_FAKE;
+  process.env.BOSS_TEAM_FAKE = "1";
+  try {
+    const root = path.join(dir, "proj");
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, "readme.md"), "# demo\n", "utf8");
+    const single = confirmedGraph();
+    single.graphId = "tg_single";
+    single.nodes = [{ ...single.nodes[0], id: "edit", title: "改一处" }];
+    single.workspace = { root, mode: "files" };
+    const state = {
+      version: 1,
+      projectId: "proj_single",
+      root,
+      dataDir: path.join(dir, "data"),
+      settings,
+      daemon: { instanceId: "d", createdAt: new Date().toISOString() },
+      graphs: { tg_single: single },
+      runs: {},
+    };
+    const { runTask, decideRun, answerRun } = await import("../dist/cli/tasks.js");
+    const running = runTask(state, "tg_single", {});
+    let run = null;
+    for (let index = 0; index < 200; index += 1) {
+      await sleep(50);
+      run = Object.values(state.runs)[0] ?? null;
+      if (run && run.pendingRequests.length > 0) break;
+    }
+    assert.ok(run && run.pendingRequests.length > 0);
+    const permit = run.pendingRequests.find((item) => item.request.kind === "permit");
+    const snapshot = buildSnapshot({ state, runId: run.runId, view: null, configs: [] });
+    const checked = assertBackendCommand(
+      {
+        commandId: "cmd_approve_fixture",
+        type: "request.approve",
+        projectId: state.projectId,
+        payload: { runId: run.runId, request: permit.request },
+      },
+      { snapshot, leases: [] },
+    );
+    assert.equal(checked.type, "request.approve");
+    await decideRun(state, run.runId, "approve", permit.request);
+    const ask = run.pendingRequests.find((item) => item.request.kind === "ask");
+    await answerRun(state, run.runId, "保留末尾换行", ask.request);
+    await running;
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_TEAM_FAKE;
+    else process.env.BOSS_TEAM_FAKE = previous;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

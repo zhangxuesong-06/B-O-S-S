@@ -411,6 +411,26 @@ export async function runTask(
     const fake = process.env.BOSS_TEAM_FAKE === "1";
     const profiles = fake ? [] : loadLiveProfiles();
     const budget = fake ? null : new LiveBudget(profiles);
+    // 团队夹具分支也要写节点绑定：读模型按绑定投影授权，没有绑定就没有
+    // authorisation，逐请求授权会把这条许可请求拒成 ERR_APPROVAL_NOT_ALLOWED
+    // （前端分支经契约校验器跑 team_cli_user_decision 就是这样失败的）。
+    // 夹具的两条固定许可命令列入逐次审批清单；这是测试/演示分支，不代表
+    // 真实节点策略。
+    const teamBindings: Record<string, RunNodeBinding> = {};
+    for (const node of graph.nodes) {
+      const binding = bindNode(
+        node,
+        `pane_${node.id}`,
+        `cfg_team_${node.id}`,
+        `att_${node.id}_${graph.revision}`,
+        `sess_${node.id}_${graph.revision}`,
+      );
+      binding.approvalOperations = [
+        "node --check test/csv.test.cjs",
+        "edit tests/b-check.txt",
+      ];
+      teamBindings[node.id] = binding;
+    }
     const run: ProjectRunState = {
       runId,
       graphId,
@@ -418,6 +438,7 @@ export async function runTask(
       status: "running",
       pendingRequests: [],
       createdAt: new Date().toISOString(),
+      bindings: teamBindings,
       // 重启对账靠它判活：这个进程不在了，这次运行就没人跑了。
       ownerPid: process.pid,
     };
