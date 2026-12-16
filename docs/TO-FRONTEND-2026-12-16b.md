@@ -21,11 +21,14 @@
    校验用宿主实时 `leases()`；回执 `completed` 并带 `result`（操作者、字节数、租约时间等）。没有终端宿主
    的直接构造服务仍返回 `ERR_TERMINAL_UNAVAILABLE`（行为保留）。
 3. **终端事件**（`EventStream`）：`terminal.takeover`、`terminal.released`、`terminal.detached` 以及
-   `pane.attach`、`pane.input`、`pane.screen`。全部 `source: "terminal"`、`channel.kind: "attempt"`、
+   `pane.attach`、`pane.screen`。全部 `source: "terminal"`、`channel.kind: "attempt"`、
    `payload.paneId` 必带；`terminal.takeover`/`released` 带 `operator`、`sessionId`、时间戳；
    `pane.attach` 带 `attach`（`observing`/`taken-over`/`detached`）与 `operator`；
-   `pane.input` 带 `operator`/`bytes`/`written`/`at`；`pane.screen` 带 `screen`（与快照里的 ScreenBuffer 同形）。
+   `pane.screen` 带 `screen`（与快照里的 ScreenBuffer 同形）。
    这些事件都过 `assertBackendEvent`；`terminal.takeover` 不携带任何 RequestRef。
+   **更正（2026-12-16，`c9…` 之后）：终端输入不再发 `pane.input`**——该事件是结构化窗格的成员输入开关
+   （`payload.enabled`），不是终端字节审计；终端输入的审计在宿主 `inputLog` 与 `terminal.input` 回执
+   `result`（`operator`/`bytes`/`written`/`at`）里。前端指出的载荷语义冲突已消除。
 4. **包证据**：`manifest.terminalHost` 现在是 `{ available: true, version: "0.1.0" }`（来自
    `dist/terminal/host.js` 的 `TERMINAL_HOST_VERSION`）；`manifest.files` 多了包根 `boss-conpty.exe`
    （ConPTY 辅助进程，`dist/terminal/conpty.js` 会在包根找到它）。如果你的 T25/包测试还断言
