@@ -4098,3 +4098,135 @@ test("tui_never_emits_a_line_wider_than_the_terminal", async () => {
     input.pause();
   }
 });
+
+test("render_view_output_is_exact_display_width_at_every_size", async () => {
+  // 必须走 renderView 的真实输出：只验 fitColumns 等于自己验自己。
+  // CJK 与表情在终端里占 2 列但 JS 里只有 1 个码元——按码元切会让每行超宽，
+  // 真实终端里逐行折行错位。
+  const { lineWidth } = await import("../dist/ui/text-width.js");
+
+  // 先钉住量尺本身：量尺错了，渲染与断言会一起错。
+  assert.deepEqual(
+    {
+      cjk: lineWidth("中文"),
+      ascii: lineWidth("abc"),
+      emoji: lineWidth("😀"),
+      combining: lineWidth("e\u0301"),
+      zeroWidth: lineWidth("\u200d"),
+    },
+    { cjk: 4, ascii: 3, emoji: 2, combining: 1, zeroWidth: 0 },
+  );
+
+  const terminal = paneSnapshot({
+    paneId: "pane_term",
+    nodeId: "cases",
+    attemptId: "att_cases_1",
+    sessionId: "sess_cases",
+    role: "测试角色",
+    source: "terminal",
+    attach: "observing",
+    capabilities: ["observe", "takeover"],
+    entries: [],
+    lastProgressAt: null,
+    screen: {
+      columns: 30,
+      rows: 3,
+      lines: ["$ 中文😀命令", "输出结果很长的中文行", ""],
+      alternateScreen: false,
+    },
+  });
+  const view = viewFromSnapshot(
+    snapshotFixture({
+      run: runHeader({ status: "awaiting_user", unresolvedRequests: 2 }),
+      panes: [
+        paneSnapshot({
+          role: "实现角色",
+          product: "产品名称",
+          entries: [
+            {
+              id: "e1",
+              kind: "message",
+              text: "这是一段很长的中文内容用来测试宽度是否正确",
+              time: "10:00",
+              source: "member",
+              progress: true,
+            },
+            {
+              id: "e2",
+              kind: "tool",
+              text: "读取文件 src/导出/数据.csv 并校验😀",
+              time: "10:01",
+              source: "member",
+              progress: true,
+            },
+          ],
+        }),
+        terminal,
+      ],
+    }),
+  );
+
+  const sizes = [
+    [40, 12],
+    [33, 10],
+    [100, 30],
+    [21, 8],
+  ];
+  const loneSurrogate = (line) =>
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
+      line,
+    );
+  const actual = sizes.map(([columns, rows]) => {
+    const frame = renderView(view, { columns, rows });
+    const widths = frame.lines.map((line) => lineWidth(line));
+    return {
+      columns,
+      lineCount: frame.lines.length,
+      widest: Math.max(...widths),
+      narrowest: Math.min(...widths),
+      overWide: widths.filter((width) => width > columns).length,
+      halfCharacter: frame.lines.some(loneSurrogate),
+    };
+  });
+
+  assert.deepEqual(
+    actual,
+    sizes.map(([columns, rows]) => ({
+      columns,
+      lineCount: rows,
+      widest: columns,
+      narrowest: columns,
+      overWide: 0,
+      halfCharacter: false,
+    })),
+  );
+});
+
+test("render_view_truncates_by_display_width_without_splitting_a_wide_character", () => {
+  // 单窗格 40 列：行文本是 " [message] "（11 列）加中文（每字 2 列），
+  // 放得下 14 个字（39 列），第 15 个字放不下就停，再补 1 个空格到 40 列。
+  const view = viewFromSnapshot(
+    snapshotFixture({
+      panes: [
+        paneSnapshot({
+          role: "实现角色",
+          product: "产品名称",
+          entries: [
+            {
+              id: "e1",
+              kind: "message",
+              text: "这是一段很长的中文内容用来测试宽度是否正确",
+              time: "10:00",
+              source: "member",
+              progress: true,
+            },
+          ],
+        }),
+      ],
+    }),
+  );
+  const frame = renderView(view, { columns: 40, rows: 12 });
+  const row = frame.lines.find((line) => line.startsWith(" [message] "));
+
+  assert.equal(row, " [message] 这是一段很长的中文内容用来测 ");
+});

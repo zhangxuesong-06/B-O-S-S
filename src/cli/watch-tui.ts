@@ -13,6 +13,10 @@ import { readFile } from "node:fs/promises";
 
 import type { FrontendClient } from "../frontend/client.js";
 import { renderView, type ViewState } from "../ui/transcript.js";
+import {
+  fitColumns,
+  lineWidth as lineWidthOf,
+} from "../ui/text-width.js";
 
 const wait = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -83,62 +87,22 @@ export function chooseViewSource(
 }
 
 /**
- * 一个字符占几列。
+ * 整行的显示宽度（列数）。
  *
- * CJK 与全角标点在终端里占 2 列，但 JS 里是 1 个码元——按 `slice`/`padEnd`
- * 算宽度会让每行超宽，真实终端里逐行折行错位。组合符号（变体选择符、零宽
- * 连接符）不占位。
+ * 规则在 `src/ui/text-width.ts`，渲染层与 TUI 层共用一份：两边各写一份迟早
+ * 会分叉，而分叉只在真实终端里才显形。
  */
-const displayWidth = (char: string): number => {
-  const code = char.codePointAt(0) ?? 0;
-  // 零宽：变体选择符、零宽连接/不连接符、BOM。
-  if (code === 0xfe0f || code === 0x200c || code === 0x200d || code === 0xfeff) return 0;
-  // 组合用符号（重音等）不占位。
-  if (code >= 0x0300 && code <= 0x036f) return 0;
-  // CJK 统一表意文字、假名、韩文、全角标点与符号、表情符号区。
-  if (
-    (code >= 0x1100 && code <= 0x115f) ||
-    (code >= 0x2e80 && code <= 0x303e) ||
-    (code >= 0x3041 && code <= 0x33ff) ||
-    (code >= 0x3400 && code <= 0x4dbf) ||
-    (code >= 0x4e00 && code <= 0x9fff) ||
-    (code >= 0xa000 && code <= 0xa4cf) ||
-    (code >= 0xac00 && code <= 0xd7a3) ||
-    (code >= 0xf900 && code <= 0xfaff) ||
-    (code >= 0xfe30 && code <= 0xfe6f) ||
-    (code >= 0xff00 && code <= 0xff60) ||
-    (code >= 0xffe0 && code <= 0xffe6) ||
-    (code >= 0x1f300 && code <= 0x1faff) ||
-    (code >= 0x20000 && code <= 0x3fffd)
-  ) {
-    return 2;
-  }
-  return 1;
-};
-
-/** 整行的显示宽度（列数）。 */
-export const lineWidth = (text: string): number =>
-  [...text].reduce((sum, char) => sum + displayWidth(char), 0);
+export const lineWidth = (text: string): number => lineWidthOf(text);
 
 /**
  * 把一行裁到 `columns` 列并补齐到正好 `columns` 列。
  *
  * 按显示宽度算，不按码元：超宽时从尾部丢字符（不在半个宽字符中间截断），
- * 不足时补空格。`renderView` 内部按码元补齐，所以这里统一归一化——真实终端
- * 里每行必须正好占满，否则会折行错位。
+ * 不足时补空格。`renderView` 已经按显示宽度输出，这里是防御——它的每个
+ * 调用方都直接写终端，不该依赖上游恰好算对。
  */
-export const fitLine = (text: string, columns: number): string => {
-  let width = 0;
-  let kept = "";
-  for (const char of text) {
-    const next = displayWidth(char);
-    // 放不下整个字符就停：截在半个宽字符中间会显示成乱码。
-    if (width + next > columns) break;
-    kept += char;
-    width += next;
-  }
-  return kept + " ".repeat(Math.max(0, columns - width));
-};
+export const fitLine = (text: string, columns: number): string =>
+  fitColumns(text, columns);
 
 export async function watchTui(source: string | ViewSource): Promise<void> {
   if (!process.stdout.isTTY || !process.stdin.isTTY) {

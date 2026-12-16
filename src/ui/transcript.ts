@@ -27,6 +27,7 @@ import {
 } from "../frontend/contracts.js";
 import { terminalBodyLines } from "../frontend/terminal-pane.js";
 import { computeLayout, type PaneRect, type Size } from "./layout.js";
+import { fitColumns, sliceColumns } from "./text-width.js";
 
 export type { PaneSource, PaneAttach, PaneStatus, FrontendCapability, ScreenBuffer, PaneEntry };
 
@@ -921,8 +922,7 @@ export interface Frame {
   height: number;
 }
 
-const pad = (value: string, width: number): string =>
-  value.length >= width ? value.slice(0, width) : value.padEnd(width, " ");
+const pad = (value: string, width: number): string => fitColumns(value, width);
 
 const SOURCE_LABEL: Record<PaneSource, string> = {
   structured: "结构化",
@@ -998,10 +998,12 @@ export function renderView(state: ViewState, size: Size): Frame {
   });
 
   // 按列叠加，不能把整行 pad 到总宽，否则后一个窗格会覆盖前一个。
+  // 每一段都按显示宽度算：窗格里的 CJK 占 2 列，按码元切会让叠加位置错位，
+  // 整行也就超出终端宽度。
   const put = (line: string, x: number, text: string, w: number): string =>
-    line.slice(0, x) +
-    text.slice(0, w).padEnd(w) +
-    line.slice(x + w);
+    sliceColumns(line, 0, x) +
+    fitColumns(text, w) +
+    sliceColumns(line, x + w, width);
 
   for (const [index, pane] of state.panes.entries()) {
     const rect = rects[index];

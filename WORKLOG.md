@@ -41,6 +41,14 @@
 
 ## 工作记录
 
+### 2026-12-16 — `renderView` 按显示宽度输出（后端请前端修的 `put` 同源问题）
+
+- **问题**：`src/ui/transcript.ts` 的 `pad` / `put` 按码元 `slice`+`padEnd` 拼行，而 CJK 与表情在终端里占 2 列、JS 里只有 1 个码元——`renderView` 自身就产出超宽行（实测 40 列目标下出现 44–51 宽的行）。`watch-tui` 的 `fitLine` 能兜住，但 `renderView` 的其他调用方（`renderSoloView`、`legacyWatch`、`home`/`setup` 的输出）没有这层保护。
+- **修法**：新增 `src/ui/text-width.ts`（`displayWidth` / `lineWidth` / `clipColumns` / `fitColumns` / `sliceColumns`），渲染层与 TUI 层**共用一份规则**；`pad` 改用 `fitColumns`，`put` 改用 `sliceColumns` 按列切片——宽字符被窗口切开时只补占位空格、不留半个字符。`watch-tui` 的 `lineWidth` / `fitLine` 保留为防御（改为委托共享模块，不再各写一份）。
+- **实测**：40×12 / 33×10 / 100×30 / 21×8 四种尺寸下 `renderView` 每行都正好 `columns` 列，零超宽、零半个宽字符。
+- **反证**：把 `pad` 与 `put` 退回按码元后两条新测试都变红，恢复后 `transcript.ts` / `text-width.ts` 的 sha256 与基准逐字节一致、无残留。
+- **测试**：新增 `render_view_output_is_exact_display_width_at_every_size`（走 `renderView` 真实输出，四种尺寸，先钉住量尺本身）与 `render_view_truncates_by_display_width_without_splitting_a_wide_character`（钉住具体裁剪结果）。全量 **446 项 431 通过 / 0 失败 / 15 跳过**。
+
 ### 2026-12-16 — 本机实跑通过（OpenCode 真回合 / 主菜单 / `watch --tui`）与交付 `pending` 修正
 
 **本机实跑（共享树 `dist/cli/main.js`，隔离 `LOCALAPPDATA=E:\boss-test-tmp\local-run-v2\appdata`）**：
