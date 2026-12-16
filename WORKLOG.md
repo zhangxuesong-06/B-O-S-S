@@ -38,7 +38,18 @@
 
 ## 工作记录
 
-### 2026-12-16 — 本机实跑发现：已写回/已拒绝交付仍有 `pending` 项（读模型）
+### 2026-12-16 — 本机实跑通过（OpenCode 真回合 / 主菜单 / `watch --tui`）与交付 `pending` 修正
+
+**本机实跑（共享树 `dist/cli/main.js`，隔离 `LOCALAPPDATA=E:\boss-test-tmp\local-run-v2\appdata`）**：
+- `setup --yes --agent cand_c0ea2fa778f064ee（OpenCode 2.5.1）--workspace E:\boss-test-tmp\local-run-v2\workspace --goal … --approve`：
+  扫描 45 候选→选中模型→建图确认→真实运行→许可自动批准→`completed`→`delivery: applied`，`hello.txt` 写入 `Hello`；
+  `run watch <runId> --json` 正常（修复前显示 `pending: 1` 已由下面 `cec7629` 修掉）。
+- 无参数主界面在 ConPTY 真终端里显示工作目录/成员/最近运行与菜单；选项 `2` 能显示上次运行与交付状态。
+- `run watch <runId> --tui`：前端 `34624f2` 修掉 `stdin` 退出后仍 flowing（按 q 后进程挂住）与 CJK 按码元
+  `padEnd` 造成折行；后端用 ConPTY 复测：100 列多窗格排版对齐、Unicode 正常、按 q 后 `exitCode 0`。
+- 交互主界面选项 `1`（新建任务）在 ConPTY 中驱动到许可提示→答 `y`→模型写入→交付提示 `把改动写回工作目录？`，
+  提示与真实决定链路正常（驱动脚本停在交付提示等用户输入，属预期交互，未继续喂键）。
+- 已用新开控制台窗口启动本机主界面（隔离测试工作区），供直接查看。
 
 本机用真实 OpenCode 跑通 `setup --yes --agent … --workspace … --goal … --approve`：任务创建→确认→运行→
 许可自动批准→`completed`→`delivery: applied`、`hello.txt` 写入；`run watch --json` 与主菜单（ConPTY 真终端）
