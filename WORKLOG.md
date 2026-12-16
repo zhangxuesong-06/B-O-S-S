@@ -38,6 +38,19 @@
 
 ## 工作记录
 
+### 2026-12-16 — 本机实跑发现：已写回/已拒绝交付仍有 `pending` 项（读模型）
+
+本机用真实 OpenCode 跑通 `setup --yes --agent … --workspace … --goal … --approve`：任务创建→确认→运行→
+许可自动批准→`completed`→`delivery: applied`、`hello.txt` 写入；`run watch --json` 与主菜单（ConPTY 真终端）
+均正常显示。主菜单"查看上次运行"显示"交付：applied，待应用 1 项"——`preview.json` 的 items 在写回后仍是
+`status:"ready"`，`readDeliveryItems` 继续按它计数，快照出现 `status:"applied"` 与 `pending:1` 自相矛盾
+（`deliverRun` 已把 state 的 `pending` 置 0）。修法：`readDeliveryItems` 对 `status` 为 `applied`/`denied`
+返回空清单（交付不再有待写回项），`pending` 随之 0；`pending`/`conflict`/`blocked` 行为不变。新增回归
+`an_applied_or_denied_delivery_has_no_pending_items`（反证去掉条件变红、恢复 sha256 一致）。另：前端
+`watch-tui.ts` 的 `input.resume()` 后 finally 不 `pause` 导致 `--tui` 按 q 后 watchTui 已返回但 Node 进程
+挂住（已实测 active handle `ReadStream flowing=true`），以及 CJK 宽字符按码元 padEnd 导致折行，已发消息
+给前端会话（已接收）由其修复。
+
 ### 2026-12-16 — Task 10 Linux/macOS 平台适配（PlatformHost、POSIX PTY 抽象、POSIX 发现、T29/T30）
 
 **平台宿主（`src/platform/`）。** 新增 `posix.ts` 共享实现与 `linux.ts` / `macos.ts` 两个工厂：

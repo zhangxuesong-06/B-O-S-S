@@ -327,6 +327,89 @@ test("a_delivery_state_carries_the_items_it_counts", () => {
   assert.equal(snapshot.delivery.items[2].status, "conflict");
 });
 
+test("an_applied_or_denied_delivery_has_no_pending_items", async () => {
+  // preview.json 在写回后仍是预览时的 status: "ready"；已写回/已拒绝的交付
+  // 不能再把它算成待应用项（否则界面显示 "已写回，待应用 1 项"）。
+  const { mkdtemp, writeFile: write, rm: remove } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-delivery-"));
+  try {
+    const previewPath = path.join(dir, "preview.json");
+    await write(
+      previewPath,
+      JSON.stringify({
+        items: [
+          { relativePath: "hello.txt", mode: "replace", status: "ready" },
+          { relativePath: "other.txt", mode: "create", status: "conflict" },
+        ],
+      }),
+      "utf8",
+    );
+    const { readDeliveryItems } = await import("../dist/backend/read-model.js");
+    for (const status of ["applied", "denied"]) {
+      const items = await readDeliveryItems({
+        runId: "run_1",
+        graphId: "tg_1",
+        revision: 1,
+        status: "completed",
+        pendingRequests: [],
+        createdAt: now(),
+        delivery: { previewPath, pending: 0, deletions: 0, status },
+      });
+      assert.deepEqual(items, []);
+      const snapshot = assertBackendSnapshot(
+        build({
+          state: state({
+            runs: {
+              run_1: {
+                ...state().runs.run_1,
+                status: "completed",
+                delivery: { previewPath, pending: 0, deletions: 0, status },
+              },
+            },
+          }),
+          view: null,
+          deliveryItems: items,
+        }),
+      );
+      assert.equal(snapshot.delivery.status, status);
+      assert.equal(snapshot.delivery.pending, 0);
+      assert.deepEqual(snapshot.delivery.items, []);
+    }
+    // 还在等批准的交付仍按清单里的 ready 项计数。
+    const pendingItems = await readDeliveryItems({
+      runId: "run_1",
+      graphId: "tg_1",
+      revision: 1,
+      status: "completed",
+      pendingRequests: [],
+      createdAt: now(),
+      delivery: { previewPath, pending: 1, deletions: 0, status: "pending" },
+    });
+    assert.equal(pendingItems.length, 2);
+    assert.equal(
+      assertBackendSnapshot(
+        build({
+          state: state({
+            runs: {
+              run_1: {
+                ...state().runs.run_1,
+                status: "completed",
+                delivery: { previewPath, pending: 1, deletions: 0, status: "pending" },
+              },
+            },
+          }),
+          view: null,
+          deliveryItems: pendingItems,
+        }),
+      ).delivery.pending,
+      1,
+    );
+  } finally {
+    await remove(dir, { recursive: true, force: true });
+  }
+});
+
 test("pending_is_counted_from_the_items_not_taken_on_faith", () => {
   // 状态文件说 pending: 2，但清单里只有一个 ready。以清单为准——清单才是
   // 用户要批准的东西。声称有两个待写回、却只拿得出一个，比少说更误导。
