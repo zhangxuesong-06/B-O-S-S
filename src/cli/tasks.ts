@@ -212,6 +212,8 @@ export interface RunTaskOptions {
   };
   /** 测试注入的许可往返探测（缺省 `probePermissionNative`）。 */
   permissionProbe?: (options: PermissionProbeOptions) => Promise<PermissionProbeResult>;
+  /** 测试/集成注入的运行端口工厂；生产不传，按 Agent 配置实际创建。 */
+  portFactory?: Parameters<typeof runSoloAgent>[0]["portFactory"];
 }
 
 /**
@@ -787,6 +789,7 @@ async function runGraphTask(
       await options.onNode?.(nodeId, status);
     },
     ...(options.onAbort ? { onAbort: options.onAbort } : {}),
+    ...(options.portFactory ? { portFactory: options.portFactory } : {}),
   });
 
   run.status =
@@ -954,50 +957,66 @@ async function runSelectedAgent(
     }
   }
 
-  const result = await runSoloAgent({
-    root: state.root,
-    runRoot,
-    // 单会话的请求引用同样带真实项目与运行标识。
-    projectId: state.projectId,
-    runId,
-    seedFiles: options.seed?.seedFiles,
-    agent,
-    goal: graph.objective || node.title,
-    instruction: node.instruction,
-    nodeId: node.id,
-    role: node.role,
-    // 节点策略同步进这次尝试：范围、命令审批清单与文件操作审批开关。
-    readScopes: binding.readScopes,
-    writeScopes: binding.writeScopes,
-    approvalOperations: binding.approvalOperations,
-    allowFileApproval: binding.allowFileApproval,
-    permissionCapabilityVerified,
-    ...(permissionBlockReason ? { permissionBlockReason } : {}),
-    // 窗格身份与读模型的合成规则一致（att_<node>_<rev> / sess_<node>_<rev>）：
-    // 待决请求引用里的 attemptId/sessionId 才能和快照里的窗格对得上，否则
-    // 校验器会拒整份快照（真实 OpenCode 单会话运行实测）。
-    attemptId,
-    sessionId,
-    // 按请求寻址：正式路径把决定写在 permits[requestKey] 里（`decideRun` 带
-    // 引用时），这里必须拿同一条请求的键去取——不传键只会读旧的 permitQueue，
-    // 永远等不到服务写下的那条决定（真实 OpenCode 单节点运行实测 180s 超时）。
-    decide: (pending) =>
-      waitForSoloDecision(decideFile, 180_000, requestKey(pending.request)),
-    onView: (view) => {
-      saveSoloView(runRoot, view).catch(() => {});
-    },
-    onPending: async (pending) => {
-      run.pendingRequests = pending.map((item) => ({
-        request: item.request,
-        text: item.text,
-        command: item.command,
-      }));
-      // 决定后队列会变空：此时不该继续显示“等待用户”。
-      run.status = pending.length > 0 ? "awaiting_user" : "running";
-      await saveProjectState(state);
-      await options.onPending?.(pending);
-    },
-  });
+  // 单节点运行也要登记中止控制器：attempt.stop / run.cancel 只有拿到它
+  // 才能真正结束正在跑的会话（此前只给多节点图运行登记，单节点停不下来）。
+  const controller = new AbortController();
+  options.onAbort?.(node.id, controller);
+  let result: Awaited<ReturnType<typeof runSoloAgent>>;
+  try {
+    result = await runSoloAgent({
+      root: state.root,
+      runRoot,
+      // 单会话的请求引用同样带真实项目与运行标识。
+      projectId: state.projectId,
+      runId,
+      seedFiles: options.seed?.seedFiles,
+      agent,
+      goal: graph.objective || node.title,
+      instruction: node.instruction,
+      nodeId: node.id,
+      role: node.role,
+      // 节点策略同步进这次尝试：范围、命令审批清单与文件操作审批开关。
+      readScopes: binding.readScopes,
+      writeScopes: binding.writeScopes,
+      approvalOperations: binding.approvalOperations,
+      allowFileApproval: binding.allowFileApproval,
+      permissionCapabilityVerified,
+      ...(permissionBlockReason ? { permissionBlockReason } : {}),
+      // 窗格身份与读模型的合成规则一致（att_<node>_<rev> / sess_<node>_<rev>）：
+      // 待决请求引用里的 attemptId/sessionId 才能和快照里的窗格对得上，否则
+      // 校验器会拒整份快照（真实 OpenCode 单会话运行实测）。
+      attemptId,
+      sessionId,
+      // 按请求寻址：正式路径把决定写在 permits[requestKey] 里（`decideRun` 带
+      // 引用时），这里必须拿同一条请求的键去取——不传键只会读旧的 permitQueue，
+      // 永远等不到服务写下的那条决定（真实 OpenCode 单节点运行实测 180s 超时）。
+      decide: (pending) =>
+        waitForSoloDecision(
+          decideFile,
+          180_000,
+          requestKey(pending.request),
+          controller.signal,
+        ),
+      onView: (view) => {
+        saveSoloView(runRoot, view).catch(() => {});
+      },
+      onPending: async (pending) => {
+        run.pendingRequests = pending.map((item) => ({
+          request: item.request,
+          text: item.text,
+          command: item.command,
+        }));
+        // 决定后队列会变空：此时不该继续显示“等待用户”。
+        run.status = pending.length > 0 ? "awaiting_user" : "running";
+        await saveProjectState(state);
+        await options.onPending?.(pending);
+      },
+      abort: controller.signal,
+      ...(options.portFactory ? { portFactory: options.portFactory } : {}),
+    });
+  } finally {
+    options.onAbort?.(node.id, null);
+  }
 
   await saveSoloView(runRoot, result.view);
   run.status =

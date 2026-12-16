@@ -600,7 +600,21 @@ export async function runSoloAgent(
         });
         setStatus("awaiting_permission");
         await options.onPending?.([...pending]);
-        const decision = await options.decide(pendingItem);
+        let decision: "approve" | "deny";
+        try {
+          decision = await options.decide(pendingItem);
+        } catch (error) {
+          // 用户在这条许可等待期间按了停止：决定等待被中止信号打断。
+          // 这不是成员失败；不再向已结束的会话发送决定，按 stopped 收尾。
+          if (options.abort?.aborted) {
+            stopped = true;
+            const index = pending.indexOf(pendingItem);
+            if (index >= 0) pending.splice(index, 1);
+            await options.onPending?.([...pending]);
+            break;
+          }
+          throw error;
+        }
         const delivery = await port.send(session, {
           kind: "decision",
           sessionId,
@@ -996,9 +1010,17 @@ export async function waitForSoloDecision(
   file: string,
   timeoutMs: number,
   key?: string,
+  signal?: AbortSignal,
 ): Promise<"approve" | "deny"> {
   const deadline = Date.now() + timeoutMs;
+  const aborted = (): boolean => signal?.aborted === true;
+  const abortError = (): Error => {
+    const error = new Error("permission decision aborted");
+    error.name = "AbortError";
+    return error;
+  };
   while (Date.now() < deadline) {
+    if (aborted()) throw abortError();
     if (key !== undefined) {
       const value = await takeSoloDecision(file, key);
       if (value === "approve" || value === "deny") return value;
@@ -1006,8 +1028,24 @@ export async function waitForSoloDecision(
       const decision = await takeQueuedDecision(file);
       if (decision !== undefined) return decision;
     }
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // 轮询间隔也能被中止唤醒：停止按钮不能等满 180 秒的许可等待。
+    await new Promise<void>((resolve) => {
+      if (aborted()) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, 200);
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
+  if (aborted()) throw abortError();
   throw new Error("permission decision timed out");
 }
 
