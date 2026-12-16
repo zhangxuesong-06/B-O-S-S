@@ -38,6 +38,42 @@
 
 ## 工作记录
 
+### 2026-12-16 — 三个阻断点（P0-1 决定寻址 / P0-2 能力证据链 / P0-3 文件与命令审批分开）；真实 OpenCode single-edit 通过
+
+**P0-1 决定写入与消费（`3876123`）。** `runSelectedAgent` 的 `decide` 改传 `requestKey(pending.request)`（原先
+无键只读 `permitQueue`，服务写的是 `permits[requestKey]` → 真实 OpenCode 单节点 180s 超时）。按键路径
+`takeSoloDecision(file, key)` 只消费该请求自己的 `permits/answers[key]`，不再回退遗留队列；无键旧调用方式
+单独走带锁的 `takeQueuedDecision`。更新 request-addressing 测试。
+
+**P0-3 文件操作审批与命令清单分开（`15a819a`）。** 新增 `allowFileApproval`（`GraphNode`/`Assignment`/
+`NodeAuthorisation`/校验器/模板 `single-edit.edit` 与 `change-and-verify.implement,cases`；旧快照缺字段按 false）。
+`capabilitiesFor` 的 `approve` = `permission.native` 已验证 && (`approvalOperations` 非空 || `allowFileApproval`)。
+读模型授权改用运行启动时绑定的 `ProjectRunState.bindings`（configId/paneId/策略/范围）与确认图节点策略，
+不再按角色把 Lead 一律投成只读（single-edit 的 Lead 是 workspace-write）。逐请求授权：`solo-run` 对策略外的
+文件/命令许可直接拒绝（`scope.denied`，不交给用户）；`checkRequestDecision` 对策略外许可以
+`ERR_APPROVAL_NOT_ALLOWED` 拒绝，并对 live 运行里 `paneId:null` 的真实许可仍按尝试授权查能力（无窗格也查）。
+
+**P0-2 能力证据链（`15a819a`）。** `selectAgent` 的 `identityHash` 改为入口文件内容 sha256（同路径替换可识别）。
+新 `src/backend/capability-evidence.ts`：`<dataDir>/capability-evidence.json` 存 ProbeEvidence，读取时用
+`assess(config, evidence)` 按 configId/version/profile/identityHash 重评估（不匹配降级 unknown）；`snapshotSource`
+默认加载（`createService` 三个 CLI 入口一致，注入 `configs` 仍可覆盖）。新 `src/app/capability-probe.ts`：受管
+临时副本里做一次可控原生许可往返（OpenCode edit=ask 围栏 → 收到 permission.request → 一次性拒绝
+`reject_once` 优先 → 核对投递回执 delivered），只授予 `permission.native: verified`（不授予
+`conversation.reply`）。`runSelectedAgent` 启动后确保证据：没有就探测并持久化；探测失败/策略不允许时传
+`permissionCapabilityVerified=false`，`runSoloRun` 收到许可请求直接拒绝并以 blocked 收尾（不进入 180s 等待）。
+`acp #chooseOption` 优先 `allow_once`/`reject_once`；`solo-run` 核对决定投递回执；`request.created` 的
+`paneId` 从运行绑定取（单会话 `pane_lead`），与读模型一致。
+
+**调试教训。** 探测循环每次超时都新建 `iterator.next()`，被放弃的 next 抢走 `session/update` 事件 → 看不到
+许可请求；改成只保留一个未决 next 后通过。
+
+**真实端到端（本机，解压包临时拷入本分支 dist，自动批准）。** OpenCode 2.5.1 `single-edit`：探测持久化
+`permission.native: verified`（identity `sha256:435545fa…`）→ 实际运行许可自动批准（写入 `permits[requestKey]`，
+单节点按键取走、优先 `allow_once`）→ `completed`、待决 0、`delivery: applied`、`hello.txt` 写入成功；
+`request.created` paneId 为 `pane_lead`。后端全套 **321 项 308 通过 / 0 失败 / 13 跳过**；交接
+`docs/TO-FRONTEND-2026-12-15f.md`（请前端拣选 `3876123`+`15a819a`；其 `assertAuthorisation` 需读
+`allowFileApproval`）。
+
 ### 2026-12-15 — 发现折叠；真实 OpenCode 运行暴露的读模型身份缺陷（后端）
 
 **发现折叠（`8103282`）。** 同一产品且入口文件大小、修改时间相同的副本折叠成一条（保留版本/来源多的那条，
