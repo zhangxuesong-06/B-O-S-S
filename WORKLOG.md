@@ -38,6 +38,39 @@
 
 ## 工作记录
 
+### 2026-12-16 — Task 7 终端宿主与原生 TUI 窗格（ConPTY / 屏幕 / 接管租约 / 人工接管 / 持久化）
+
+**原生宿主。** 新增 `native/win/conpty/session.cpp`（CMake 静态 CRT，`build.cmd` 产物 `boss-conpty.exe`）：
+在 Windows 伪控制台里启动子进程，stdin/stdout 按行 JSON（base64 输出/输入、resize、stop、exit）。
+修掉子进程旁路输出：子进程 stdio 若继承辅助进程的 stdout 管道，`cmd.exe`/Node 的输出会绕过 ConPTY
+把原始字节插进 JSON 流；给 `STARTUPINFO` 加 `STARTF_USESTDHANDLES` + 空句柄后输出只走伪控制台管道。
+
+**终端模块（`src/terminal/`）。** `screen.ts` 维护 VT 字符网格（UTF-8 分片、CSI 光标/擦除、备用屏
+`?1049h/l`、SGR 忽略、滚动、resize）；`conpty.ts` 封装 `boss-conpty.exe` 的 JSON 行协议；
+`contracts.ts` 定义 `TerminalHost` 接口；`host.ts`（`ConPtyTerminalHost`，导出 `TERMINAL_HOST_VERSION`）
+维护会话/独占接管租约/输入审计（目标、操作者、请求与实际字节数、时间）/停止报告/人工接管检测
+（`detectUnparsedPrompt` 只标状态，不合成 RequestRef）；`store.ts` 把会话元数据、租约历史、输入审计
+原子写入 `<dataDir>/terminals.json`，重启装载时把上次 `running` 会话对账为 `interrupted` 并补停止
+报告、给生效租约补 `releasedAt`，窗格以 detached 留在快照里。
+
+**读模型 / 服务 / 事件。** `buildSnapshot` 新增可选 `terminalHost`：选中运行的终端记录并入快照
+（`source: "terminal"` 窗格、`terminals`、`sessions` 中的终端会话、仅指向现存终端会话的 `leases`），
+可与结构化窗格同屏（Task 8 后端部分）；屏幕只在 `pane.screen`，不进 `entries`。`BackendService` /
+`createService()` 装配宿主（持久化文件为 `<dataDir>/terminals.json`），`terminal.*` 命令不再返回
+`ERR_TERMINAL_UNAVAILABLE` 而是真正派发：校验用宿主实时租约，执行调用宿主，并发出
+`terminal.takeover` / `terminal.released` / `terminal.detached` 与 `pane.attach` / `pane.input` /
+`pane.screen`（`source: "terminal"`，带 `paneId`）。没有宿主的直接构造服务仍如实返回 failed +
+`ERR_TERMINAL_UNAVAILABLE`。
+
+**测试。** 新增 `test/T28.test.mjs`（19 项）：屏幕解析单测、假进程宿主语义（只读浏览零输入字节、
+租约独占/按会话隔离、错误操作者/无租约/释放后拒绝、分离隐藏屏幕保活重连、自然退出报告、resize、
+人工接管不产生请求、元数据/租约/审计跨重启对账）、真实 ConPTY（Unicode/ANSI/备用屏、尺寸变化
+`ResizePseudoConsole` 到子进程、输入只达被接管会话、进程退出、人工接管提示）以及服务/读模型/事件
+对接（命令回执、快照过契约校验、事件过 `assertBackendEvent`）。五处反证（宿主租约、提示检测、
+读模型终端窗格、重启对账、服务租约上下文）均注入缺陷变红、恢复 sha256 一致。打包：`package-internal`
+随包 `boss-conpty.exe`，`package-evidence` 读到 `terminalHost: {available:true, version:"0.1.0"}`。
+后端全套 **341 项 328 通过 / 0 失败 / 13 跳过**。
+
 ### 2026-12-16 — 团队夹具分支补 `bindings`（`5b2d6c8`）
 
 前端分支拣选 `15a819a` 后经契约校验器跑 `team_cli_user_decision`（`BOSS_TEAM_FAKE=1`）失败：

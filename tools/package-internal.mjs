@@ -96,6 +96,17 @@ const hostSource = [
 if (!hostSource) throw new Error("boss-host.exe not built; run the native build first");
 await cp(hostSource, path.join(stage, "boss-host.exe"));
 
+// ConPTY 终端宿主辅助进程（Task 7）：放在包根，dist/terminal/conpty.js 的
+// 候选路径会在包根找到它。
+const conptySource = [
+  "native/win/conpty/build/boss-conpty.exe",
+  "native/win/conpty/build/Release/boss-conpty.exe",
+].find((candidate) => existsSync(candidate));
+if (!conptySource) {
+  throw new Error("boss-conpty.exe not built; run native/win/conpty/build.cmd");
+}
+await cp(conptySource, path.join(stage, "boss-conpty.exe"));
+
 // 2. 启动器：用相对路径调用私有 Node。
 await writeFile(
   path.join(stage, "boss.cmd"),

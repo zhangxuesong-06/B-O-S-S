@@ -40,7 +40,9 @@ import type {
   RunAgentRef,
   RunStatus,
   SessionSnapshot,
+  TakeoverLease,
   TaskGraphSnapshot,
+  TerminalSession,
   VerificationSnapshot,
 } from "../core/contracts.js";
 import { BACKEND_CONTRACT_VERSION } from "../core/contracts.js";
@@ -48,6 +50,7 @@ import type { ProjectRunState, ProjectState } from "../cli/settings.js";
 import type { SelectedAgent } from "../app/solo-run.js";
 import { validateGraph, type TaskGraph } from "../planning/graph.js";
 import type { UiPane, ViewState } from "../ui/transcript.js";
+import type { TerminalHost, TerminalPaneRecord } from "../terminal/contracts.js";
 import { capabilitiesFor } from "./contracts.js";
 
 /** 读模型需要的输入；全部由调用方提供，读模型自己不读盘。 */
@@ -77,6 +80,11 @@ export interface SnapshotInput {
    * 清单在预览文件里，由调用方用 `readDeliveryItems` 读出来传进来。
    */
   deliveryItems?: DeliverySnapshot["items"];
+  /**
+   * 终端宿主（Task 7）。给出时，选中运行的终端窗格、终端会话与接管租约
+   * 并入快照；未给出时与旧快照相同（`terminals`/`leases` 为空）。
+   */
+  terminalHost?: TerminalHost;
 }
 
 /**
@@ -105,7 +113,33 @@ export function buildSnapshot(input: SnapshotInput): BackendSnapshot {
   }
 
   const graph = graphOf(state, selected, input.graphId);
-  const panes = selected && input.view ? panesOf(state, selected, input.view, input.configs) : [];
+  const authorisations = selected ? authorisationsOf(state, graph, selected) : [];
+  const structuredPanes =
+    selected && input.view
+      ? panesOf(state, selected, input.view, input.configs, authorisations)
+      : [];
+  // 终端窗格与结构化窗格并列：终端宿主给出的记录按选中运行过滤，屏幕
+  // 缓冲留在宿主里（窗格只带此刻的副本），绝不变成结构化 transcript 条目。
+  const terminalRecords =
+    selected && input.terminalHost
+      ? input.terminalHost
+          .panes()
+          .filter(
+            (record) =>
+              record.route.projectId === state.projectId &&
+              record.route.runId === selected.runId,
+          )
+      : [];
+  const terminalPanes = selected
+    ? terminalPanesOf(state, selected, terminalRecords, input.configs, authorisations)
+    : [];
+  const panes = [...structuredPanes, ...terminalPanes];
+  const terminals =
+    selected && input.terminalHost
+      ? terminalSessionsOf(input.terminalHost, state, selected, terminalRecords)
+      : [];
+  const leases =
+    selected && input.terminalHost ? terminalLeasesOf(input.terminalHost, terminals) : [];
   const nodes = selected ? nodesOf(graph, selected, panes) : [];
 
   return {
@@ -119,23 +153,25 @@ export function buildSnapshot(input: SnapshotInput): BackendSnapshot {
       member: agentRef(state.agent),
       lead: agentRef(state.leadAgent),
     },
-    configs: configsWithEvidence(input, selected),
+    configs: configsWithEvidence(input, selected, terminalRecords),
     graph,
     run: selected ? runOf(state, selected) : null,
     runs: Object.values(state.runs).map(listItemOf),
     nodes,
-    authorisations: selected ? authorisationsOf(state, graph, selected) : [],
+    authorisations,
     panes,
-    // 终端会话与接管租约属于 Task 7；结构化窗格的会话由 panesOf 一并给出。
-    // 会话不只从窗格来：待决请求引用的会话也必须在（合成运行没有 view.json）。
-    sessions: selected ? sessionsOf(state, selected, panes) : [],
-    terminals: [],
+    // 会话不只从窗格来：待决请求引用的会话也必须在（合成运行没有 view.json）；
+    // 终端窗格的会话来自终端宿主。
+    sessions: selected
+      ? sessionsOf(state, selected, structuredPanes, terminals, terminalRecords)
+      : [],
+    terminals,
     requests: selected ? requestsOf(selected, panes) : [],
     artifacts: [],
     delivery: selected ? deliveryOf(selected, input.deliveryItems ?? []) : null,
     audit: { denials: 0, decisions: 0, stops: null },
     receipts: input.receipts ?? [],
-    leases: [],
+    leases,
   };
 }
 
@@ -403,13 +439,105 @@ const paneIdentity = (
   };
 };
 
+/**
+ * 终端窗格：来源固定为 terminal，没有结构化条目与待批项。
+ *
+ * 控制器/操作者/屏幕/人工接管状态全部来自宿主记录，读模型不推断终端画面上
+ * 的任何文字；能力仍按同一规则（证据 + 节点授权）计算，终端窗格只会拿到
+ * observe/stop/revoke（+ 非只读时的 takeover）。
+ */
+const terminalPanesOf = (
+  state: ProjectState,
+  run: ProjectRunState,
+  records: TerminalPaneRecord[],
+  configs: CapabilitySet[],
+  authorisations: NodeAuthorisation[],
+): PaneSnapshot[] =>
+  records.map((record) => {
+    const nodeId = record.route.nodeId;
+    const authorisation =
+      authorisations.find((item) => item.nodeId === nodeId) ??
+      unverifiedAuthorisation(nodeId);
+    const capabilities = capabilitiesFor({
+      config: configOf(configs, authorisation.configId) ?? NO_EVIDENCE,
+      auth: authorisation,
+      inputEnabled: false,
+      source: "terminal",
+    });
+    const status: PaneStatus = !record.alive
+      ? "done"
+      : record.manualTakeover
+        ? "awaiting_user"
+        : "running";
+    return {
+      paneId: record.paneId,
+      runId: run.runId,
+      nodeId,
+      attemptId: record.route.attemptId,
+      sessionId: record.sessionId,
+      agentId: record.configId,
+      role: record.role,
+      product: record.product,
+      source: "terminal" as const,
+      status,
+      attach: record.attach,
+      capabilities,
+      inputEnabled: false,
+      entries: [],
+      pendingApprovals: [],
+      lastProgressAt: null,
+      screen: record.screen,
+      manualTakeover: record.manualTakeover,
+      operator: record.leasedBy,
+    };
+  });
+
+/**
+ * 终端会话列表：只列已接入（未分离/未停止）且属于选中运行的会话。
+ * 宿主里其它运行的终端会话不会混进这份快照；已分离/停止的会话对应的窗格
+ * 是 detached，快照不为它声明终端会话。
+ */
+const terminalSessionsOf = (
+  host: TerminalHost,
+  state: ProjectState,
+  run: ProjectRunState,
+  records: TerminalPaneRecord[],
+): TerminalSession[] => {
+  const paneBySession = new Map(records.map((record) => [record.sessionId, record]));
+  return host
+    .sessions()
+    .filter(
+      (session) =>
+        session.route.projectId === state.projectId &&
+        session.route.runId === run.runId &&
+        paneBySession.get(session.sessionId)?.attach !== "detached",
+    )
+    .map((session) => ({ ...session, route: { ...session.route } }));
+};
+
+/**
+ * 快照里的接管租约：只保留指向本次列出终端会话的条目（含已释放的）。
+ * 其余运行或已经分离/停止的会话的租约不在快照里——契约要求每条租约
+ * 引用一个存在的终端会话。
+ */
+const terminalLeasesOf = (
+  host: TerminalHost,
+  terminals: TerminalSession[],
+): TakeoverLease[] => {
+  const ids = new Set(terminals.map((terminal) => terminal.sessionId));
+  return host
+    .leases()
+    .filter((lease) => ids.has(lease.sessionId))
+    .map((lease) => ({ ...lease }));
+};
+
 const panesOf = (
   state: ProjectState,
   run: ProjectRunState,
   view: ViewState,
   configs: CapabilitySet[],
+  authorisations: NodeAuthorisation[],
 ): PaneSnapshot[] => {
-  const authorisations = authorisationsOf(state, graphOf(state, run), run);
   return view.panes.map((pane) => {
     const pending = run.pendingRequests.filter(
       (item) => item.request.nodeId === pane.nodeId,
@@ -712,15 +840,20 @@ const authorisationsOf = (
 const configsWithEvidence = (
   input: SnapshotInput,
   selected: ProjectRunState | null,
+  terminalRecords: TerminalPaneRecord[] = [],
 ): CapabilitySet[] => {
   const known = new Map(input.configs.map((item) => [item.configId, item]));
   const view = input.view;
-  if (!view || !selected) return [...known.values()];
+  if (!selected) return [...known.values()];
   const state = input.state;
-  for (const pane of view.panes) {
+  for (const pane of view?.panes ?? []) {
     const configId = configIdFor(state, selected, pane.nodeId);
     if (known.has(configId)) continue;
     known.set(configId, { configId, capabilities: {} });
+  }
+  for (const record of terminalRecords) {
+    if (known.has(record.configId)) continue;
+    known.set(record.configId, { configId: record.configId, capabilities: {} });
   }
   return [...known.values()];
 };
@@ -785,8 +918,27 @@ const sessionsOf = (
   state: ProjectState,
   run: ProjectRunState,
   panes: PaneSnapshot[],
+  terminals: TerminalSession[] = [],
+  terminalRecords: TerminalPaneRecord[] = [],
 ): SessionSnapshot[] => {
   const byId = new Map<string, SessionSnapshot>();
+  const recordBySession = new Map(
+    terminalRecords.map((record) => [record.sessionId, record]),
+  );
+  for (const terminal of terminals) {
+    const record = recordBySession.get(terminal.sessionId);
+    byId.set(terminal.sessionId, {
+      sessionId: terminal.sessionId,
+      route: { ...terminal.route },
+      configId: terminal.configId,
+      agentId: terminal.configId,
+      role: record?.role ?? "terminal",
+      source: "terminal",
+      connectionEpoch: 1,
+      state: record && !record.alive ? "closed" : "running",
+      inputEnabled: false,
+    });
+  }
   for (const pane of panes) {
     if (pane.source !== "structured" && pane.source !== "result-only") continue;
     byId.set(pane.sessionId, {

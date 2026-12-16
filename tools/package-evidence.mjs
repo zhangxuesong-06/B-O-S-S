@@ -8,9 +8,9 @@
  * 版本号**从将要打进包里的代码读**（`dist/`），不从 `package.json` 或
  * 手写常量猜：打包的是 `dist/`，证据就该是 `dist/` 里的值。
  *
- * 终端宿主（PlatformTerminalHost，Task 7）尚未实现：如实写
- * `{ available: false, version: null }`，不编版本号。落地后从
- * `dist/terminal/host.js` 的 `TERMINAL_HOST_VERSION` 读取。
+ * 终端宿主（PlatformTerminalHost，Task 7）落地后从 `dist/terminal/host.js`
+ * 的 `TERMINAL_HOST_VERSION` 读取；包内没有这个模块时如实写
+ * `{ available: false, version: null }`，不编版本号。
  */
 
 import { existsSync } from "node:fs";

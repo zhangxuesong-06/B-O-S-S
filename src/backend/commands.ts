@@ -43,11 +43,11 @@ export type Disposition =
 export type CommandHandler = BackendCommandName;
 
 /**
- * 目前由应用服务直接执行、不需要外部宿主的命令。
+ * 需要终端宿主（Task 7）的命令。
  *
- * 终端类命令需要 `PlatformTerminalHost`（Task 7），在它落地前统一返回
- * `unavailable`，并说明原因——这比假装执行成功、或让用户看到"没有反应"
- * 要好。
+ * `createService()` 默认装配 `ConPtyTerminalHost`，这些命令在其上真正执行；
+ * 直接构造的服务如果没有给出 `terminalHost`，统一返回 `unavailable` 并说明
+ * 原因——这比假装执行成功、或让用户看到"没有反应"要好。
  */
 export const TERMINAL_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "terminal.attach",
@@ -58,10 +58,10 @@ export const TERMINAL_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "terminal.resize",
 ]);
 
-/** 需要终端宿主的命令在当前构建里一律不可用。 */
+/** 服务没有装配终端宿主时，终端类命令如实不可用。 */
 export const unavailableWithoutTerminalHost = (
   command: CheckedCommand,
 ): Disposition => ({
   kind: "unavailable",
-  reason: `terminal host is not available yet (${command.type} needs PlatformTerminalHost, Task 7)`,
+  reason: `terminal host is not available in this service (${command.type} needs a terminalHost)`,
 });

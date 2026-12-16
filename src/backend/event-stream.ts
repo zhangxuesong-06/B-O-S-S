@@ -444,3 +444,23 @@ export const paneEvent = (
   channel: { kind: "attempt", route },
   payload: { paneId, ...payload },
 });
+
+/**
+ * 构造终端事件（Task 7）：接管、释放、分离。
+ *
+ * 来源恒为 terminal，通道是该终端窗格的尝试路由，载荷带 `paneId`。
+ * 终端事件永远不带请求引用——无法解析的提示只体现为人工接管状态。
+ */
+export const terminalEvent = (
+  kind: "terminal.takeover" | "terminal.released" | "terminal.detached",
+  route: Route,
+  paneId: string,
+  payload: Record<string, unknown> = {},
+  options: { origin?: BackendEvent["origin"] } = {},
+): PendingEvent => ({
+  kind,
+  origin: options.origin ?? "user",
+  source: "terminal",
+  channel: { kind: "attempt", route },
+  payload: { paneId, ...payload },
+});
