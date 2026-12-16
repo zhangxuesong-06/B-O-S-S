@@ -32,7 +32,7 @@
   "architectureRows": [
     { "id": "snapshot-reload", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑：慢客户端被事件缓冲溢出推去重取快照" },
     { "id": "command-authorization", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑：越权/过期命令由后端拒绝" },
-    { "id": "structured-and-terminal-panes", "required": false, "status": "blocked", "evidence": [], "note": "依赖 Task 7 终端宿主（ConPTY）；v0.1 结构化模式不阻塞" },
-    { "id": "manual-takeover", "required": false, "status": "blocked", "evidence": [], "note": "依赖 Task 7 终端宿主（ConPTY）；v0.1 结构化模式不阻塞" }
+    { "id": "structured-and-terminal-panes", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑：结构化与终端窗格同屏（Task 7 终端宿主已落地）" },
+    { "id": "manual-takeover", "required": true, "status": "blocked", "evidence": [], "note": "待独立环境实跑：无法解析的终端提示进入人工接管（Task 7 终端宿主已落地）" }
   ]
 }

@@ -57,8 +57,8 @@ certutil -hashfile boss-0.1.0-internal.zip SHA256
 | --- | --- | --- |
 | `snapshot-reload` | 快照重载：慢客户端被事件缓冲溢出推去重取快照 | 是 |
 | `command-authorization` | 后端命令授权：越权/过期命令由后端拒绝 | 是 |
-| `structured-and-terminal-panes` | 结构化与终端窗格同屏 | 否——依赖 Task 7 终端宿主（ConPTY） |
-| `manual-takeover` | 无法解析的终端提示进入人工接管 | 否——依赖 Task 7 终端宿主（ConPTY） |
+| `structured-and-terminal-panes` | 结构化与终端窗格同屏 | 是（Task 7 终端宿主已随包带 `boss-conpty.exe`） |
+| `manual-takeover` | 无法解析的终端提示进入人工接管 | 是（Task 7 终端宿主已随包带 `boss-conpty.exe`） |
 
 证据用同一条 `t26-evidence.mjs` 记录，id 换成字符串，写到 `<测试根>\ARCH\<id>\report.json`：
 
@@ -66,7 +66,7 @@ certutil -hashfile boss-0.1.0-internal.zip SHA256
 node t26-evidence.mjs --id snapshot-reload --status pass --zip ..\boss-0.1.0-internal.zip --note "慢客户端重取快照"
 ```
 
-证据规则与 16 项完全相同：`live: true`、非 `testOnly`、`buildHash` 等于分发的 ZIP。在验收表的 `architectureRows[]` 里把 `status` 与 `evidence` 填成实测值（形如 `{ "ref": "ARCH/snapshot-reload/report.json", "mode": "live", "buildHash": "<ZIP sha256>" }`）。缺必需行、必需行不是 pass、或来源是回放/异构建，都会阻塞 `ready`；两条可选行照实记录，不阻塞 v0.1。旧验收表不带 `architectureRows` 时报告里 `architecture` 为 `null`，结论不变。
+证据规则与 16 项完全相同：`live: true`、非 `testOnly`、`buildHash` 等于分发的 ZIP。在验收表的 `architectureRows[]` 里把 `status` 与 `evidence` 填成实测值（形如 `{ "ref": "ARCH/snapshot-reload/report.json", "mode": "live", "buildHash": "<ZIP sha256>" }`）。缺必需行、必需行不是 pass、或来源是回放/异构建，都会阻塞 `ready`；旧验收表若把某行显式标成 `required: false`，仍按表里的声明作为可选行记录、不阻塞。旧验收表不带 `architectureRows` 时报告里 `architecture` 为 `null`，结论不变。
 
 ## 4. 出结论
 

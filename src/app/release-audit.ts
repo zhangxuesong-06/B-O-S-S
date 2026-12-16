@@ -23,8 +23,9 @@ export type AcceptanceId = (typeof ACCEPTANCE_IDS)[number];
  * 完全相同：live、非 testOnly、且构建哈希与待发布 ZIP 一致。
  *
  * `structured-and-terminal-panes` 与 `manual-takeover` 依赖 Task 7 的终端
- * 宿主（ConPTY）；v0.1 的正式入口是结构化模式，所以模板把它们标为
- * `required: false`（记录、不阻塞）。终端宿主落地后在模板里改为必需。
+ * 宿主（ConPTY）。终端宿主已落地（v0.1 的包随包带 `boss-conpty.exe`，
+ * manifest `terminalHost.available` 为 true），所以模板四项全部标为必需；
+ * 旧验收表若显式把某行标成 `required: false`，审计仍按表里的声明处理。
  */
 export const ARCHITECTURE_SCENARIOS = [
   { id: "snapshot-reload", title: "快照重载：慢客户端被事件缓冲溢出推去重取快照" },
