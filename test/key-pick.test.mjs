@@ -36,6 +36,9 @@ const catalog = [
 ];
 
 /** 列表项：显示文本 + 原始值（不传 values 时 value 是 undefined）。 */
+// 测试里不能往 process.stdout 写：node --test 的子进程 stdout 是 IPC 通道，
+// 原始文本会破坏序列化帧（"Unable to deserialize cloned data"）。
+const sink = new PassThrough();
 const list = {
   title: "选择供应商",
   items: catalog.map((entry) => `${entry.name} (${entry.id})`),
@@ -45,7 +48,7 @@ const list = {
 test("a_single_digit_selects_immediately_without_enter", async () => {
   const input = fakeTty();
   const reader = createKeyReader(input);
-  const pending = chooseFromList(reader, { ...list, hint: "单键选择" });
+  const pending = chooseFromList(reader, { ...list, output: sink, hint: "单键选择" });
   // 只按 "2"，不回车。
   input.write("2");
   const picked = await pending;
@@ -59,7 +62,7 @@ test("a_single_digit_selects_immediately_without_enter", async () => {
 test("arrow_keys_move_the_highlight_and_enter_confirms", async () => {
   const input = fakeTty();
   const reader = createKeyReader(input);
-  const pending = chooseFromList(reader, { ...list, hint: "方向键 + 回车" });
+  const pending = chooseFromList(reader, { ...list, output: sink, hint: "方向键 + 回车" });
   input.write("\u001b[B"); // 下
   input.write("\u001b[B"); // 再下
   input.write("\r"); // 确认
@@ -74,7 +77,7 @@ test("arrow_keys_move_the_highlight_and_enter_confirms", async () => {
 test("the_highlight_stays_inside_the_list", async () => {
   const input = fakeTty();
   const reader = createKeyReader(input);
-  const pending = chooseFromList(reader, { ...list, hint: "" });
+  const pending = chooseFromList(reader, { ...list, output: sink, hint: "" });
   // 从头按上：不能绕到末尾。
   input.write("\u001b[A");
   input.write("\u001b[A");
@@ -88,7 +91,7 @@ test("the_highlight_stays_inside_the_list", async () => {
 test("a_digit_outside_the_list_is_ignored", async () => {
   const input = fakeTty();
   const reader = createKeyReader(input);
-  const pending = chooseFromList(reader, { ...list, hint: "" });
+  const pending = chooseFromList(reader, { ...list, output: sink, hint: "" });
   // 列表只有 3 项：9 不存在，Ctrl+C 取消。
   input.write("9");
   input.write("\u0003");
@@ -103,7 +106,7 @@ test("ctrl_c_cancels_immediately_and_the_reader_stops_listening", async () => {
   const input = fakeTty();
   const reader = createKeyReader(input);
   const started = Date.now();
-  const pending = chooseFromList(reader, { ...list, hint: "" });
+  const pending = chooseFromList(reader, { ...list, output: sink, hint: "" });
   input.write("\u0003");
   const picked = await pending;
   const elapsed = Date.now() - started;
@@ -124,7 +127,7 @@ test("a_lone_escape_is_recognised_only_after_the_parser_gives_up", async () => {
   const input = fakeTty();
   const reader = createKeyReader(input);
   const started = Date.now();
-  const pending = chooseFromList(reader, { ...list, hint: "" });
+  const pending = chooseFromList(reader, { ...list, output: sink, hint: "" });
   input.write("\u001b");
   const picked = await pending;
   const elapsed = Date.now() - started;
@@ -158,7 +161,7 @@ test("the_reader_takes_over_raw_mode_and_gives_it_back", async () => {
     return input;
   };
   const reader = createKeyReader(input);
-  const pending = chooseFromList(reader, { ...list, hint: "" });
+  const pending = chooseFromList(reader, { ...list, output: sink, hint: "" });
   input.write("1");
   await pending;
   reader.close();
