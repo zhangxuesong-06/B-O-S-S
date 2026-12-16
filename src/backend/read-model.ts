@@ -1086,6 +1086,12 @@ export async function readDeliveryItems(
   run: ProjectRunState,
 ): Promise<DeliverySnapshot["items"]> {
   if (!run.delivery?.previewPath) return [];
+  // 已写入/已拒绝的交付不再有待写回项：preview.json 里的 status 是预览时
+  // 的快照，不会随写回更新。继续按 preview 的 ready 项计数，会让快照出现
+  // `status: "applied"` 同时 `pending: 1`——界面就会显示"已写回、待应用 1 项"。
+  if (run.delivery.status === "applied" || run.delivery.status === "denied") {
+    return [];
+  }
   try {
     const preview = JSON.parse(
       await readFile(run.delivery.previewPath, "utf8"),
