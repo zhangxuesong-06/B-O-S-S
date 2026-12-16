@@ -41,6 +41,33 @@
 
 ## 工作记录
 
+### 2026-12-16 — Task 10 Linux/macOS 平台适配（PlatformHost、POSIX PTY 抽象、POSIX 发现、T29/T30）
+
+**平台宿主（`src/platform/`）。** 新增 `posix.ts` 共享实现与 `linux.ts` / `macos.ts` 两个工厂：
+目录约定（Linux 走 XDG，macOS 走 `~/Library/Application Support/BOSS`，路径按 POSIX 语义拼接）、
+`currentUser`、`openIpc`（仅属主可进入的目录 + `.sock` 端点说明）、受管进程（POSIX 新进程组 +
+SIGTERM→宽限→SIGKILL 并核实根进程消失）、文件操作（stat/readFile/writeAtomic/list，真实可用）。
+写范围强制边界（bwrap/landlock、sandbox-exec）**没有实现**，`proveScope` 明确返回
+`verified: false`、`parentChildTested: false` 与 `unverifiedReasons`——按验收要求把不支持的强制
+边界标为未验证，不冒充已验证。服务装配终端宿主按平台选择：Windows `ConPtyTerminalHost`，其余
+`PosixTerminalHost`。`discoverAgents` 在非 Windows 走新的 `src/discovery/posix.ts`（扫描 PATH、
+`~/.local/bin`、Homebrew 目录、产品配置目录；只按现有 `PRODUCT_RULES` 归候选，不执行产品；只有
+配置目录线索给 unresolved，不可执行文件标 unreadable）。
+
+**POSIX PTY 抽象（`src/terminal/pty.ts` + `native/posix/pty/pty.c`）。** 与 `boss-conpty.exe` 逐字段
+相同的 JSON 行协议：`boss-pty --cols N --rows N -- program args...`，C 侧 `forkpty` 起子进程（新会话/
+进程组）、base64 输出/输入、TIOCSWINSZ 改尺寸、stop/stdin 关闭向进程组发信号、退出码按行上报；
+`PosixPtyProcess` 封装协议并喂入同一个 `TerminalScreen`，`PosixTerminalHost` 继承同一套会话/租约/
+审计/持久化语义。附 `native/posix/pty/build.sh`（Linux 链 `-lutil`，macOS 不链）。
+
+**测试。** 新增 `test/T29.test.mjs`（Linux，9 项）与 `test/T30.test.mjs`（macOS，5 项）：注入
+env/home/fs 验证 XDG 与 Application Support 目录、IPC/文件/写范围未验证声明、受管进程停止/退出码、
+POSIX 发现的 PATH/额外目录/配置线索/不可执行判定、PTY 参数形状与宿主包装语义（假进程）、缺 helper
+的明确报错。三处反证（发现可执行判定、写范围 verified、目录分隔符）均红→恢复 sha256 一致。**本机
+只有 Windows：原生 Linux/macOS 目标上的真实 `boss-pty` 编译运行、进程组信号、现场发现扫描未实跑**，
+对应测试标为 skip（pending）；`pty.c` 未经编译器验证，需在目标机 `sh native/posix/pty/build.sh`
+后补跑 T29/T30。后端全套 **354 项 339 通过 / 0 失败 / 15 跳过**。
+
 ### 2026-12-16 — Task 7 终端宿主与原生 TUI 窗格（ConPTY / 屏幕 / 接管租约 / 人工接管 / 持久化）
 
 **原生宿主。** 新增 `native/win/conpty/session.cpp`（CMake 静态 CRT，`build.cmd` 产物 `boss-conpty.exe`）：

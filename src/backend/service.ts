@@ -65,6 +65,7 @@ import { processAlive, reconcileRuns } from "./recovery.js";
 import { loadCapabilityAssessments } from "./capability-evidence.js";
 import type { TerminalHost, TerminalPaneRecord } from "../terminal/contracts.js";
 import { ConPtyTerminalHost } from "../terminal/host.js";
+import { PosixTerminalHost } from "../terminal/pty.js";
 
 /** 一次派发的结果：给客户端的可见数据，写进回执的 `result`。 */
 export interface DispatchResult {
@@ -1217,10 +1218,15 @@ export const createService = (options: {
   const dataDir = options.dataDir ?? dataDirFor(options.root);
   const terminalHost =
     options.terminalHost ??
-    new ConPtyTerminalHost({
-      ...(options.now ? { now: options.now } : {}),
-      statePath: path.join(dataDir, "terminals.json"),
-    });
+    (process.platform === "win32"
+      ? new ConPtyTerminalHost({
+          ...(options.now ? { now: options.now } : {}),
+          statePath: path.join(dataDir, "terminals.json"),
+        })
+      : new PosixTerminalHost({
+          ...(options.now ? { now: options.now } : {}),
+          statePath: path.join(dataDir, "terminals.json"),
+        }));
   return new BackendService({
     root: options.root,
     dataDir,
