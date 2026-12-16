@@ -264,7 +264,7 @@ test("acceptance_template_is_not_evidence", async () => {
   );
   assert.ok(template.rows.every((row) => row.evidence.length === 0));
 
-  // 架构验收行（Task 9）：4 行；结构化两项必需，终端两项依赖 Task 7 不阻塞。
+  // 架构验收行（Task 9）：4 行；Task 7 终端宿主落地后四项全部必需。
   assert.equal(template.architectureRows.length, 4);
   assert.deepEqual(
     template.architectureRows.map((row) => row.id),
@@ -275,7 +275,7 @@ test("acceptance_template_is_not_evidence", async () => {
     template.architectureRows
       .filter((row) => row.required !== false)
       .map((row) => row.id),
-    ["snapshot-reload", "command-authorization"],
+    [...ARCHITECTURE_ACCEPTANCE_IDS],
   );
 
   const report = auditRelease({
@@ -285,13 +285,13 @@ test("acceptance_template_is_not_evidence", async () => {
     environment: template.environment,
   });
   // 表齐了但没有任何真实证据：结论是“不能发布”，不是“待补表”。
-  // 16 项 T26 + 2 项必需架构行 = 18 条阻塞项。
+  // 16 项 T26 + 4 项必需架构行 = 20 条阻塞项。
   assert.equal(report.conclusion, "not-ready");
   assert.equal(report.allSixteenAccountedFor, true);
-  assert.equal(report.blockers.length, 18);
+  assert.equal(report.blockers.length, 20);
   assert.equal(report.architecture.rows.length, 4);
   assert.equal(report.architecture.ok, false);
-  assert.equal(report.architecture.blockers.length, 2);
+  assert.equal(report.architecture.blockers.length, 4);
   assert.equal(report.liveEvidenceOk, false);
   assert.equal(report.buildHash, "");
 
@@ -584,7 +584,7 @@ test("architecture_acceptance_rows_use_the_same_evidence_rules", async () => {
     assert.ok(report.blockers.some((line) => line.startsWith("架构验收 snapshot-reload")));
   }
 
-  // 4. 可选架构行（依赖 Task 7 的终端两项）blocked 不阻塞；缺行仍阻塞。
+  // 4. 显式标为可选（required: false）的架构行 blocked 不阻塞；缺行仍阻塞。
   const optionalBlocked = auditRelease({
     build: { zipSha256: BUILD, version: "0.1.0", signed: false },
     rows: fullRows(),
