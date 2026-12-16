@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"E:/DSH WorkSpace/B-O-S-S-backend/native/win/conpty/build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

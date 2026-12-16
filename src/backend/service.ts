@@ -20,6 +20,8 @@
  *   拿到异常只会记成 `unknown`，用户就看不到原因了。
  */
 
+import path from "node:path";
+
 import type {
   BackendCommandName,
   BackendEvent,
@@ -48,11 +50,21 @@ import {
   type CommandReceipt,
 } from "./contracts.js";
 import { TERMINAL_COMMANDS, unavailableWithoutTerminalHost } from "./commands.js";
-import { EventLog, EventStream, requestEvent, runEvent } from "./event-stream.js";
+import {
+  EventLog,
+  EventStream,
+  paneEvent,
+  requestEvent,
+  runEvent,
+  terminalEvent,
+  type PendingEvent,
+} from "./event-stream.js";
 import { buildSnapshot, readDeliveryItems, readRunView } from "./read-model.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { processAlive, reconcileRuns } from "./recovery.js";
 import { loadCapabilityAssessments } from "./capability-evidence.js";
+import type { TerminalHost, TerminalPaneRecord } from "../terminal/contracts.js";
+import { ConPtyTerminalHost } from "../terminal/host.js";
 
 /** 一次派发的结果：给客户端的可见数据，写进回执的 `result`。 */
 export interface DispatchResult {
@@ -64,7 +76,8 @@ export interface DispatchResult {
  * 服务依赖的外部能力。
  *
  * 默认值让服务在 CLI 里能直接跑；测试可以替换它们而不碰磁盘。终端宿主
- * （Task 7）还没有实现，所以 `terminal` 相关命令一律如实返回不可用。
+ * （Task 7）通过 `ServiceOptions.terminalHost` 注入；`createService()` 默认
+ * 装配 ConPTY 宿主，直接构造服务且不给宿主时 `terminal.*` 如实返回不可用。
  */
 export interface ServiceDeps {
   /** 读取当前项目状态。 */
@@ -113,6 +126,8 @@ export const snapshotSource =
     lastSeq?: () => number;
     /** 配置与能力证据；由探测提供。 */
     configs?: () => Promise<import("../core/contracts.js").CapabilitySet[]>;
+    /** 终端宿主（Task 7）；给出时选中运行的终端窗格并入快照。 */
+    terminalHost?: TerminalHost;
   }) => {
   // 修订号按快照源各自计数：两个服务实例共享一个计数器会让双方的
   // expectedRevision 互相干扰。
@@ -152,6 +167,7 @@ export const snapshotSource =
       view,
       configs,
       deliveryItems,
+      ...(options.terminalHost ? { terminalHost: options.terminalHost } : {}),
       lastSeq: options.lastSeq?.() ?? 0,
       revision,
       now,
@@ -171,6 +187,14 @@ export interface ServiceOptions extends Partial<ServiceDeps> {
    * 服务仍然工作，只是客户端只能靠重取快照看到变化。
    */
   events?: EventStream;
+  /**
+   * 终端宿主（Task 7）。
+   *
+   * 给出时 `terminal.*` 命令真正作用在宿主会话上，接管租约参与命令校验，
+   * 快照由 `snapshotSource` 并入终端窗格；不给出时终端命令如实返回
+   * `ERR_TERMINAL_UNAVAILABLE`，不伪装成功。
+   */
+  terminalHost?: TerminalHost;
 }
 
 /**
@@ -188,6 +212,7 @@ export class BackendService {
   /** 回执落盘；没有保存目录时为 null（注入式测试只在内存里记账）。 */
   readonly #receipts: ReceiptStore | null;
   readonly #events: EventStream | undefined;
+  readonly #terminalHost: TerminalHost | undefined;
   /** 派发是串行的：同一时刻只执行一条命令，避免两个决定交错写状态文件。 */
   #queue: Promise<unknown> = Promise.resolve();
   /**
@@ -243,6 +268,7 @@ export class BackendService {
       this.#receipts?.save(settled, this.#ledger.fingerprint(entry.receipt.commandId));
     }
     this.#events = options.events;
+    this.#terminalHost = options.terminalHost;
   }
 
   /** 把一条已登记的回执写盘（没有保存目录时什么也不做）。 */
@@ -253,6 +279,36 @@ export class BackendService {
   /** 事件流；没有配置时为 undefined。 */
   get events(): EventStream | undefined {
     return this.#events;
+  }
+
+  /** 终端宿主；没有配置时为 undefined。 */
+  get terminalHost(): TerminalHost | undefined {
+    return this.#terminalHost;
+  }
+
+  /** 终端命令需要宿主；没有时如实失败，不假装执行。 */
+  #requireTerminalHost(): TerminalHost {
+    if (!this.#terminalHost) {
+      throw new Error("terminal host is not available in this service");
+    }
+    return this.#terminalHost;
+  }
+
+  /** 按运行与窗格找到终端宿主记录；找不到说明命令指向的窗格已不在宿主里。 */
+  #terminalRecord(
+    host: TerminalHost,
+    runId: string,
+    paneId: string,
+  ): TerminalPaneRecord {
+    const record = host
+      .panes()
+      .find((item) => item.paneId === paneId && item.route.runId === runId);
+    if (!record) throw new Error(`no terminal pane ${paneId} in run ${runId}`);
+    return record;
+  }
+
+  #emitEvents(events: PendingEvent[]): void {
+    for (const event of events) this.#events?.appendOne(event);
   }
 
   /** 当前全部回执，供客户端重连后补齐。 */
@@ -350,7 +406,9 @@ export class BackendService {
       // selected run is run_bad`）——客户端明明看着那一次运行、也传了它的
       // runId，却因为校验用错了快照而失败。
       snapshot: await this.#deps.snapshot(this.#queryFor(raw)),
-      leases: [],
+      // 接管租约来自终端宿主：校验器据此判断 terminal.input 是否由持有者
+      // 发出、terminal.release 是否有租约可释放。没有宿主时为空。
+      leases: this.#terminalHost?.leases() ?? [],
     };
     const outcome = executeCommand(raw, context, this.#ledger);
     // 重放：原回执原样返回，不执行任何副作用。被拒绝的命令不占 commandId，
@@ -367,7 +425,7 @@ export class BackendService {
     this.#persist(outcome.receipt);
 
     const command = outcome.command;
-    if (TERMINAL_COMMANDS.has(command.type)) {
+    if (TERMINAL_COMMANDS.has(command.type) && !this.#terminalHost) {
       const unavailable = unavailableWithoutTerminalHost(command);
       // 用 failed 而不是 rejected：这条命令本身合法（引用、窗格、身份都
       // 对得上），缺的是后端能力。rejected 在契约里意味着"命令不成立，
@@ -433,7 +491,8 @@ export class BackendService {
     // 旁路命令（决定/澄清）只写决定文件，同样不能保存项目状态。
     if (
       !BACKGROUND_COMMANDS.has(command.type) &&
-      !SIDECAR_COMMANDS.has(command.type)
+      !SIDECAR_COMMANDS.has(command.type) &&
+      !TERMINAL_COMMANDS.has(command.type)
     ) {
       await this.#deps.saveState(state);
     }
@@ -855,15 +914,196 @@ export class BackendService {
           detail: "workspace initialized",
         };
       }
-      case "terminal.attach":
-      case "terminal.detach":
-      case "terminal.takeover":
-      case "terminal.release":
-      case "terminal.input":
+      case "terminal.attach": {
+        // 接入/分离是观察动作，不需要租约；分离后进程继续运行，可再接入。
+        const host = this.#requireTerminalHost();
+        const runId = text("runId");
+        const paneId = text("paneId");
+        const record = this.#terminalRecord(host, runId, paneId);
+        const session = await host.attach(record.sessionId);
+        this.#emitEvents([
+          paneEvent(
+            "pane.attach",
+            record.route,
+            paneId,
+            { attach: "observing", operator: null, sessionId: record.sessionId },
+            { origin: "user", source: "terminal" },
+          ),
+        ]);
+        return {
+          result: {
+            runId,
+            paneId,
+            sessionId: session.sessionId,
+            attachState: session.attachState,
+            leasedBy: session.leasedBy,
+          },
+          detail: "terminal attached",
+        };
+      }
+      case "terminal.detach": {
+        const host = this.#requireTerminalHost();
+        const runId = text("runId");
+        const paneId = text("paneId");
+        const record = this.#terminalRecord(host, runId, paneId);
+        const session = await host.detach(record.sessionId);
+        this.#emitEvents([
+          terminalEvent("terminal.detached", record.route, paneId, {
+            sessionId: record.sessionId,
+          }),
+          paneEvent(
+            "pane.attach",
+            record.route,
+            paneId,
+            { attach: "detached", operator: null, sessionId: record.sessionId },
+            { origin: "user", source: "terminal" },
+          ),
+        ]);
+        return {
+          result: {
+            runId,
+            paneId,
+            sessionId: session.sessionId,
+            attachState: session.attachState,
+            leasedBy: session.leasedBy,
+          },
+          detail: "terminal detached",
+        };
+      }
+      case "terminal.takeover": {
+        // 取得独占租约；已被别人持有时宿主抛出（校验层也会先挡）。
+        const host = this.#requireTerminalHost();
+        const runId = text("runId");
+        const paneId = text("paneId");
+        const operator = text("operator");
+        const record = this.#terminalRecord(host, runId, paneId);
+        const { session, lease } = await host.takeover(record.sessionId, operator);
+        this.#emitEvents([
+          terminalEvent("terminal.takeover", record.route, paneId, {
+            sessionId: record.sessionId,
+            operator,
+            acquiredAt: lease.acquiredAt,
+          }),
+          paneEvent(
+            "pane.attach",
+            record.route,
+            paneId,
+            { attach: "taken-over", operator, sessionId: record.sessionId },
+            { origin: "user", source: "terminal" },
+          ),
+        ]);
+        return {
+          result: {
+            runId,
+            paneId,
+            sessionId: session.sessionId,
+            operator,
+            acquiredAt: lease.acquiredAt,
+            leasedBy: session.leasedBy,
+          },
+          detail: `${operator} took over the terminal`,
+        };
+      }
+      case "terminal.release": {
+        const host = this.#requireTerminalHost();
+        const runId = text("runId");
+        const paneId = text("paneId");
+        const operator = text("operator");
+        const record = this.#terminalRecord(host, runId, paneId);
+        const { session, lease } = await host.release(record.sessionId, operator);
+        this.#emitEvents([
+          terminalEvent("terminal.released", record.route, paneId, {
+            sessionId: record.sessionId,
+            operator,
+            releasedAt: lease.releasedAt,
+          }),
+          paneEvent(
+            "pane.attach",
+            record.route,
+            paneId,
+            { attach: "observing", operator: null, sessionId: record.sessionId },
+            { origin: "user", source: "terminal" },
+          ),
+        ]);
+        return {
+          result: {
+            runId,
+            paneId,
+            sessionId: session.sessionId,
+            operator,
+            releasedAt: lease.releasedAt,
+            leasedBy: session.leasedBy,
+          },
+          detail: `${operator} released the terminal`,
+        };
+      }
+      case "terminal.input": {
+        // 校验器已经核对过租约与操作者；宿主再核对一次并记录输入审计。
+        const host = this.#requireTerminalHost();
+        const runId = text("runId");
+        const paneId = text("paneId");
+        const operator = text("operator");
+        const data = text("data");
+        const record = this.#terminalRecord(host, runId, paneId);
+        const written = await host.writeInput(record.sessionId, data, operator);
+        this.#emitEvents([
+          paneEvent(
+            "pane.input",
+            record.route,
+            paneId,
+            {
+              sessionId: record.sessionId,
+              operator,
+              bytes: written.bytes,
+              written: written.written,
+              at: written.at,
+            },
+            { origin: "user", source: "terminal" },
+          ),
+        ]);
+        return {
+          result: {
+            runId,
+            paneId,
+            sessionId: record.sessionId,
+            operator,
+            bytes: written.bytes,
+            written: written.written,
+            at: written.at,
+          },
+          detail: `${written.written} byte(s) delivered`,
+        };
+      }
       case "terminal.resize": {
-        // 终端命令在派发之前就被 `TERMINAL_COMMANDS` 拦下并如实返回不可用；
-        // 走到这里说明拦截逻辑被改坏了。列出来是为了让穷尽检查完整。
-        throw new Error(`${type} must be intercepted before dispatch`);
+        const host = this.#requireTerminalHost();
+        const runId = text("runId");
+        const paneId = text("paneId");
+        const record = this.#terminalRecord(host, runId, paneId);
+        const columns = payload.columns as number;
+        const rows = payload.rows as number;
+        const session = await host.resize(record.sessionId, columns, rows);
+        const screen = await host.readScreen(record.sessionId);
+        if (screen) {
+          this.#emitEvents([
+            paneEvent(
+              "pane.screen",
+              record.route,
+              paneId,
+              { sessionId: record.sessionId, screen },
+              { origin: "user", source: "terminal" },
+            ),
+          ]);
+        }
+        return {
+          result: {
+            runId,
+            paneId,
+            sessionId: session.sessionId,
+            columns: session.columns,
+            rows: session.rows,
+          },
+          detail: `terminal resized to ${session.columns}x${session.rows}`,
+        };
       }
       default: {
         // 契约里的每个命令都必须在这里有归属；漏一个会在编译期暴露
@@ -926,6 +1166,12 @@ export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "request.approve",
   "request.deny",
   "attempt.stop",
+  "terminal.attach",
+  "terminal.detach",
+  "terminal.takeover",
+  "terminal.release",
+  "terminal.input",
+  "terminal.resize",
   "delivery.approve",
   "delivery.reject",
   "preferences.export",
@@ -957,6 +1203,8 @@ export const createService = (options: {
    */
   eventLogPath?: string;
   configs?: () => Promise<import("../core/contracts.js").CapabilitySet[]>;
+  /** 终端宿主（Task 7）；缺省新建一个 ConPTY 宿主（创建时不启动进程）。 */
+  terminalHost?: TerminalHost;
   now?: () => string;
 }): BackendService => {
   const events =
@@ -967,17 +1215,25 @@ export const createService = (options: {
   // 保存目录缺省时与 loadProjectState 的缺省保持一致：回执持久化与状态
   // 必须落在同一个目录，否则重启后既读不回执、也不知道该对账哪个项目。
   const dataDir = options.dataDir ?? dataDirFor(options.root);
+  const terminalHost =
+    options.terminalHost ??
+    new ConPtyTerminalHost({
+      ...(options.now ? { now: options.now } : {}),
+      statePath: path.join(dataDir, "terminals.json"),
+    });
   return new BackendService({
     root: options.root,
     dataDir,
     ...(options.now ? { now: options.now } : {}),
     ...(events ? { events } : {}),
+    terminalHost,
     snapshot: snapshotSource({
       root: options.root,
       dataDir,
       ...(options.now ? { now: options.now } : {}),
       ...(events ? { lastSeq: () => events!.lastSeq } : {}),
       ...(options.configs ? { configs: options.configs } : {}),
+      terminalHost,
     }),
   });
 };

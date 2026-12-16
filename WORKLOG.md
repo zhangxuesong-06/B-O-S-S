@@ -41,6 +41,116 @@
 
 ## 工作记录
 
+### 2026-12-16 — Task 7 终端宿主与原生 TUI 窗格（ConPTY / 屏幕 / 接管租约 / 人工接管 / 持久化）
+
+**原生宿主。** 新增 `native/win/conpty/session.cpp`（CMake 静态 CRT，`build.cmd` 产物 `boss-conpty.exe`）：
+在 Windows 伪控制台里启动子进程，stdin/stdout 按行 JSON（base64 输出/输入、resize、stop、exit）。
+修掉子进程旁路输出：子进程 stdio 若继承辅助进程的 stdout 管道，`cmd.exe`/Node 的输出会绕过 ConPTY
+把原始字节插进 JSON 流；给 `STARTUPINFO` 加 `STARTF_USESTDHANDLES` + 空句柄后输出只走伪控制台管道。
+
+**终端模块（`src/terminal/`）。** `screen.ts` 维护 VT 字符网格（UTF-8 分片、CSI 光标/擦除、备用屏
+`?1049h/l`、SGR 忽略、滚动、resize）；`conpty.ts` 封装 `boss-conpty.exe` 的 JSON 行协议；
+`contracts.ts` 定义 `TerminalHost` 接口；`host.ts`（`ConPtyTerminalHost`，导出 `TERMINAL_HOST_VERSION`）
+维护会话/独占接管租约/输入审计（目标、操作者、请求与实际字节数、时间）/停止报告/人工接管检测
+（`detectUnparsedPrompt` 只标状态，不合成 RequestRef）；`store.ts` 把会话元数据、租约历史、输入审计
+原子写入 `<dataDir>/terminals.json`，重启装载时把上次 `running` 会话对账为 `interrupted` 并补停止
+报告、给生效租约补 `releasedAt`，窗格以 detached 留在快照里。
+
+**读模型 / 服务 / 事件。** `buildSnapshot` 新增可选 `terminalHost`：选中运行的终端记录并入快照
+（`source: "terminal"` 窗格、`terminals`、`sessions` 中的终端会话、仅指向现存终端会话的 `leases`），
+可与结构化窗格同屏（Task 8 后端部分）；屏幕只在 `pane.screen`，不进 `entries`。`BackendService` /
+`createService()` 装配宿主（持久化文件为 `<dataDir>/terminals.json`），`terminal.*` 命令不再返回
+`ERR_TERMINAL_UNAVAILABLE` 而是真正派发：校验用宿主实时租约，执行调用宿主，并发出
+`terminal.takeover` / `terminal.released` / `terminal.detached` 与 `pane.attach` / `pane.input` /
+`pane.screen`（`source: "terminal"`，带 `paneId`）。没有宿主的直接构造服务仍如实返回 failed +
+`ERR_TERMINAL_UNAVAILABLE`。
+
+**测试。** 新增 `test/T28.test.mjs`（19 项）：屏幕解析单测、假进程宿主语义（只读浏览零输入字节、
+租约独占/按会话隔离、错误操作者/无租约/释放后拒绝、分离隐藏屏幕保活重连、自然退出报告、resize、
+人工接管不产生请求、元数据/租约/审计跨重启对账）、真实 ConPTY（Unicode/ANSI/备用屏、尺寸变化
+`ResizePseudoConsole` 到子进程、输入只达被接管会话、进程退出、人工接管提示）以及服务/读模型/事件
+对接（命令回执、快照过契约校验、事件过 `assertBackendEvent`）。五处反证（宿主租约、提示检测、
+读模型终端窗格、重启对账、服务租约上下文）均注入缺陷变红、恢复 sha256 一致。打包：`package-internal`
+随包 `boss-conpty.exe`，`package-evidence` 读到 `terminalHost: {available:true, version:"0.1.0"}`。
+后端全套 **341 项 328 通过 / 0 失败 / 13 跳过**。
+
+### 2026-12-16 — 团队夹具分支补 `bindings`（`5b2d6c8`）
+
+前端分支拣选 `15a819a` 后经契约校验器跑 `team_cli_user_decision`（`BOSS_TEAM_FAKE=1`）失败：
+`ERR_APPROVAL_NOT_ALLOWED ... no authorisation for the request's node`——`BOSS_TEAM_FAKE/LIVE` 分支
+建 run 时漏写 `ProjectRunState.bindings`，读模型投影不出 authorisation（后端分支绿是因为其旧 `main.ts`
+直接调 `decideRun` 绕过校验器）。已给该分支每个图节点建绑定（`pane_<nodeId>` / `cfg_team_<nodeId>` /
+`att|sess_<nodeId>_<rev>`，夹具两条许可命令列入 `approvalOperations`），新增回归测试
+`scripted_team_permissions_pass_the_command_validator`（反证去掉 bindings 变红）。另更正：前端没有
+`assertAuthorisation`（那是后端 `contracts.ts` 的），`allowFileApproval` 前端无需改。后端全套
+**322 项 309 通过 / 0 失败 / 13 跳过**；交接 `docs/TO-FRONTEND-2026-12-16a.md`。
+
+### 2026-12-16 — 三个阻断点（P0-1 决定寻址 / P0-2 能力证据链 / P0-3 文件与命令审批分开）；真实 OpenCode single-edit 通过
+
+**P0-1 决定写入与消费（`3876123`）。** `runSelectedAgent` 的 `decide` 改传 `requestKey(pending.request)`（原先
+无键只读 `permitQueue`，服务写的是 `permits[requestKey]` → 真实 OpenCode 单节点 180s 超时）。按键路径
+`takeSoloDecision(file, key)` 只消费该请求自己的 `permits/answers[key]`，不再回退遗留队列；无键旧调用方式
+单独走带锁的 `takeQueuedDecision`。更新 request-addressing 测试。
+
+**P0-3 文件操作审批与命令清单分开（`15a819a`）。** 新增 `allowFileApproval`（`GraphNode`/`Assignment`/
+`NodeAuthorisation`/校验器/模板 `single-edit.edit` 与 `change-and-verify.implement,cases`；旧快照缺字段按 false）。
+`capabilitiesFor` 的 `approve` = `permission.native` 已验证 && (`approvalOperations` 非空 || `allowFileApproval`)。
+读模型授权改用运行启动时绑定的 `ProjectRunState.bindings`（configId/paneId/策略/范围）与确认图节点策略，
+不再按角色把 Lead 一律投成只读（single-edit 的 Lead 是 workspace-write）。逐请求授权：`solo-run` 对策略外的
+文件/命令许可直接拒绝（`scope.denied`，不交给用户）；`checkRequestDecision` 对策略外许可以
+`ERR_APPROVAL_NOT_ALLOWED` 拒绝，并对 live 运行里 `paneId:null` 的真实许可仍按尝试授权查能力（无窗格也查）。
+
+**P0-2 能力证据链（`15a819a`）。** `selectAgent` 的 `identityHash` 改为入口文件内容 sha256（同路径替换可识别）。
+新 `src/backend/capability-evidence.ts`：`<dataDir>/capability-evidence.json` 存 ProbeEvidence，读取时用
+`assess(config, evidence)` 按 configId/version/profile/identityHash 重评估（不匹配降级 unknown）；`snapshotSource`
+默认加载（`createService` 三个 CLI 入口一致，注入 `configs` 仍可覆盖）。新 `src/app/capability-probe.ts`：受管
+临时副本里做一次可控原生许可往返（OpenCode edit=ask 围栏 → 收到 permission.request → 一次性拒绝
+`reject_once` 优先 → 核对投递回执 delivered），只授予 `permission.native: verified`（不授予
+`conversation.reply`）。`runSelectedAgent` 启动后确保证据：没有就探测并持久化；探测失败/策略不允许时传
+`permissionCapabilityVerified=false`，`runSoloRun` 收到许可请求直接拒绝并以 blocked 收尾（不进入 180s 等待）。
+`acp #chooseOption` 优先 `allow_once`/`reject_once`；`solo-run` 核对决定投递回执；`request.created` 的
+`paneId` 从运行绑定取（单会话 `pane_lead`），与读模型一致。
+
+**调试教训。** 探测循环每次超时都新建 `iterator.next()`，被放弃的 next 抢走 `session/update` 事件 → 看不到
+许可请求；改成只保留一个未决 next 后通过。
+
+**真实端到端（本机，解压包临时拷入本分支 dist，自动批准）。** OpenCode 2.5.1 `single-edit`：探测持久化
+`permission.native: verified`（identity `sha256:435545fa…`）→ 实际运行许可自动批准（写入 `permits[requestKey]`，
+单节点按键取走、优先 `allow_once`）→ `completed`、待决 0、`delivery: applied`、`hello.txt` 写入成功；
+`request.created` paneId 为 `pane_lead`。后端全套 **321 项 308 通过 / 0 失败 / 13 跳过**；交接
+`docs/TO-FRONTEND-2026-12-15f.md`（请前端拣选 `3876123`+`15a819a`；其 `assertAuthorisation` 需读
+`allowFileApproval`）。
+
+### 2026-12-15 — 发现折叠；真实 OpenCode 运行暴露的读模型身份缺陷（后端）
+
+**发现折叠（`8103282`）。** 同一产品且入口文件大小、修改时间相同的副本折叠成一条（保留版本/来源多的那条，
+另一条的 sources/evidence 并入）。真实场景：OpenCode 桌面版自带 `resources\opencode-cli.exe` 与它复制到
+`%APPDATA%i.opencode.desktop\cli.5.1-x64\` 的副本字节完全相同，后者候选只来自运行中进程路径 →
+`agent list` 里 OpenCode 出现两次。`FsStat` 加可选 `size`/`mtimeMs`（realFs 提供）；T02 夹具加重复副本。
+本机改后：候选 45、agents 18，OpenCode 只剩一条（v2.5.1）。
+
+**真实 OpenCode 运行暴露的快照身份缺陷（`06ce9ae`，已修）。** 用打包 CLI 走 `boss setup --yes --approve`
+跑真实 OpenCode：快照被校验器拒——`panes[0].pendingApprovals[0].ref: attemptId/sessionId does not match
+owning pane pane_lead`。两处根因：
+- `solo-run.ts` 写死 `att_solo`/`sess_solo`，读模型给窗格合成 `att_<node>_<rev>`/`sess_<node>_<rev>`。
+  现在 `runSelectedAgent`（`src/cli/tasks.ts`）与 `graph-team` 传与读模型同规则的标识（graph-team 每节点一组，
+  不再共用）；`panesOf` 另外优先取待决请求引用 / 视图待批引用的真实编号。
+- `requestsOf` 按 `pane_${nodeId}` 找窗格，而单会话窗格 id 是 `pane_lead` → 请求的 paneId 为 null 却嵌在窗格
+  里。改为按 nodeId 找实际窗格。
+回归测试：`backend-read-model.test.mjs` 新增 solo-run 身份用例；全套 **316 项 303 通过 / 0 失败 / 13 跳过**。
+
+**本机 TUI。** 用解压包（临时把后端修的 4 个 dist 文件拷进去验证）`run watch run_... --tui` 开了可见窗口，
+`renderView` 能画出 run 头、窗格、消息/工具条目与「管理区：1 个待决定请求」。
+
+**发现但尚未修的两个阻断点（需要设计决定）**：
+1. 真实 CLI 的 `createService` 不传 `configs` → 快照 `configs` 只有空占位 → `capabilitiesFor` 拿不到
+   verified 证据 → 窗格没有 `approve`/`answer` 能力；前端 `managementCommands` 因此不生成命令、自动批准
+   超时。更根本的是：`src` 里**没有任何生产代码写 verified 能力证据**（只有测试/夹具），`profiles/probe.ts`
+   的 `assess` 没有接入真实运行。
+2. `single-edit` 模板节点 `approvalOperations: []` 且 `role: "lead"`；`capabilitiesFor` 授予 approve 还要求
+   `auth.approvalOperations.length > 0`（契约注释：能力是相对稳定事实，不随待决请求闪现）→ 即使有证据，
+   单节点模板的 `request.approve` 仍被拒。
+
 ### 2026-12-15 — Claude Code 装到 D:\claude；发现器补规则与安装根
 
 **Claude Code。** 原生发行包 `@anthropic-ai/claude-code-win32-x64@2.1.347` 解出的单个自包含

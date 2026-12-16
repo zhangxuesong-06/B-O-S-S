@@ -99,12 +99,23 @@ export async function probePermissionNative(
       .catch(() => undefined);
 
     const deadline = Date.now() + timeoutMs;
+    // 只保留一个未决的 next()：超时轮询若每次新建 next()，被放弃的那个
+    // 仍会抢走下一条事件（这里的事件是 session/update），循环永远读不到。
+    let pendingNext: Promise<IteratorResult<AdapterEvent>> | null = null;
+    const takeNext = (): Promise<IteratorResult<AdapterEvent>> => {
+      if (!pendingNext) pendingNext = events.next();
+      return pendingNext;
+    };
     while (Date.now() < deadline) {
-      const next = await Promise.race([
-        events.next(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 500)),
+      const raced = await Promise.race([
+        takeNext().then((result) => ({ kind: "event" as const, result })),
+        new Promise<{ kind: "tick" }>((resolve) =>
+          setTimeout(() => resolve({ kind: "tick" }), 500),
+        ),
       ]);
-      if (next === null) continue;
+      if (raced.kind === "tick") continue;
+      const next = raced.result;
+      pendingNext = null;
       if (next.done) break;
       if (next.value.kind !== "permission.request") continue;
       const request = next.value.payload.requestRef as RequestRef;
