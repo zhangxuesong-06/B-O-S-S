@@ -10,6 +10,7 @@ import { createReadStream } from "node:fs";
 import path from "node:path";
 
 import { createWindowsSources, discover } from "../discovery/windows.js";
+import { createPosixSources, discoverPosix } from "../discovery/posix.js";
 import type { Candidate } from "../core/contracts.js";
 import type { SelectedAgent } from "../app/solo-run.js";
 import type { ProjectState } from "./settings.js";
@@ -117,10 +118,20 @@ export function summarize(candidate: Candidate): AgentSummary {
   };
 }
 
-/** 现场发现；返回可显示的全部候选。 */
+/**
+ * 现场发现；返回可显示的全部候选。
+ *
+ * Windows 用注册表/卸载记录/快捷方式/PowerShell 包根扫描（T02）；Linux/macOS
+ * 用 POSIX 适配器扫描 PATH、常见用户目录与配置目录（Task 10，共用同一份
+ * 产品规则）。原生 POSIX 目标尚未在本机实跑，发现结果只代表文件线索。
+ */
 export async function discoverAgents(): Promise<Candidate[]> {
-  const sources = await createWindowsSources();
-  return discover(sources);
+  if (process.platform === "win32") {
+    const sources = await createWindowsSources();
+    return discover(sources);
+  }
+  const platform = process.platform === "darwin" ? "darwin" : "linux";
+  return discoverPosix(createPosixSources({ platform }));
 }
 
 export interface AgentListResult {
