@@ -44,7 +44,7 @@
   产出 686 文件包（91.8MB，契约 1/1，`terminalHost {available:true, version:"0.1.0"}`，含 `boss-conpty.exe`）；
   解压验证 `boss.cmd --help` / `--json settings show` 正常，安装到 `D:\Apps\B-O-S-S`（不装 C 盘；
   安装器写桌面与开始菜单「B-O-S-S」快捷方式），ConPTY 实测安装版 `boss.cmd` 无参数启动进入主菜单并正常退出。
-  `97a4e5c` 由前端拣选为 `884fc32` 后再次从共享树重打包并覆盖安装；本机新建干净工作区
+  `97a4e5c` 由前端拣选为 `884fc32`、`home.ts` 状态刷新修复为 `0b14971` 后再次从共享树重打包并覆盖安装；本机新建干净工作区
   `D:\B-O-S-S Workspace`，用安装版 `boss.cmd agent select` 选中 OpenCode 2.5.1（模型
   `magpie/aihub-gpt/gpt-6.2-sol`）并 `rememberWorkspace`，安装版无参数启动确认主菜单显示该工作区/成员，
   已打开可见控制台窗口。
