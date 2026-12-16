@@ -38,6 +38,23 @@
 
 ## 工作记录
 
+### 2026-12-16 — 单节点运行可停止、`run.cancel` 可用、许可等待可中止
+
+- **单节点运行的停止**：`runSelectedAgent` 之前没登记 AbortController、也没把 `abort` 传给 `runSoloAgent`，
+  `attempt.stop` 对单节点运行直接报 `no running attempt…`。现在在调用 `runSoloAgent` 前登记
+  `options.onAbort(node.id, controller)`、传入 `abort: controller.signal`，`finally` 里注销；图运行的
+  `waitForSoloDecision` 也带上各自节点的 `controller.signal`。
+- **许可等待可中止**：`waitForSoloDecision(file, timeoutMs, key?, signal?)` 支持中止信号（轮询间隔也被
+  abort 唤醒，抛 `AbortError`）；`runSoloAgent` 在 `decide` 被中断且 `abort.aborted` 时清掉待决项并按
+  `stopped by user`（`blocked`）收尾，不再等满 180 秒。
+- **`run.cancel` 实现**：中止该运行登记的全部节点 AbortController，回执
+  `{ runId, stopped: N }`；没有在跑的尝试时如实 failed（`no running attempt for run …`）。
+  `IMPLEMENTED_COMMANDS` 加入 `run.cancel`；`run.pause/resume/retry` 等仍如实未实现。
+- **测试**：新增 `test/run-control.test.mjs`（5 项：`waitForSoloDecision` 中止、单节点控制器登记与及时
+  停止、许可等待期间停止、`service.run.cancel` 端到端、完成后再取消 failed）；`backend-service-dispatch`
+  的未实现清单更新；两处反证（AbortError 名称、cancel 计数）变红后恢复 sha256 一致。服务与编排新增
+  测试用 `portFactory`/`runPortFactory` 注入口。
+
 ### 2026-12-16 — 本机实跑通过（OpenCode 真回合 / 主菜单 / `watch --tui`）与交付 `pending` 修正
 
 **本机实跑（共享树 `dist/cli/main.js`，隔离 `LOCALAPPDATA=E:\boss-test-tmp\local-run-v2\appdata`）**：

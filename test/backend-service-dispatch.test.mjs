@@ -106,7 +106,6 @@ test("every_command_name_is_either_implemented_or_explicitly_not", () => {
     "task.update",
     "run.pause",
     "run.resume",
-    "run.cancel",
     "run.retry",
     "attempt.retry",
     "member.send",

@@ -26,6 +26,8 @@ import type {
   BackendCommandName,
   BackendEvent,
   BackendSnapshot,
+  LaunchConfig,
+  RuntimePort,
   SnapshotQuery,
 } from "../core/contracts.js";
 import type { ProjectState } from "../cli/settings.js";
@@ -196,6 +198,11 @@ export interface ServiceOptions extends Partial<ServiceDeps> {
    * `ERR_TERMINAL_UNAVAILABLE`，不伪装成功。
    */
   terminalHost?: TerminalHost;
+  /**
+   * 测试/集成注入的运行端口工厂；生产不传，`run.start` 按 Agent 配置
+   * 实际创建 ACP / app-server / command 端口。
+   */
+  runPortFactory?: (config: LaunchConfig) => RuntimePort;
 }
 
 /**
@@ -214,6 +221,7 @@ export class BackendService {
   readonly #receipts: ReceiptStore | null;
   readonly #events: EventStream | undefined;
   readonly #terminalHost: TerminalHost | undefined;
+  readonly #runPortFactory: ServiceOptions["runPortFactory"];
   /** 派发是串行的：同一时刻只执行一条命令，避免两个决定交错写状态文件。 */
   #queue: Promise<unknown> = Promise.resolve();
   /**
@@ -270,6 +278,7 @@ export class BackendService {
     }
     this.#events = options.events;
     this.#terminalHost = options.terminalHost;
+    this.#runPortFactory = options.runPortFactory;
   }
 
   /** 把一条已登记的回执写盘（没有保存目录时什么也不做）。 */
@@ -646,6 +655,7 @@ export class BackendService {
         const runIdRef: { value: string | null } = { value: null };
         const background = runTask(state, graphId, {
           ...(typeof payload.baseFrom === "string" ? { baseFrom: payload.baseFrom } : {}),
+          ...(this.#runPortFactory ? { portFactory: this.#runPortFactory } : {}),
           onStarted: (run) => {
             events?.appendOne(
               runEvent("run.started", projectId, {
@@ -744,13 +754,32 @@ export class BackendService {
           detail: "run started",
         };
       }
+      case "run.cancel": {
+        // 取消整次运行：中止它当前登记的全部节点尝试。编排层收到中止后
+        // 以 blocked + "stopped by user" 收尾（不是 failed：用户主动停）。
+        const runId = text("runId");
+        const controllers: Array<[string, AbortController]> = [];
+        for (const [key, controller] of this.#aborts) {
+          if (!key.startsWith(`${runId}:`)) continue;
+          if (!controller.signal.aborted) controllers.push([key, controller]);
+        }
+        if (controllers.length === 0) {
+          throw new Error(
+            `no running attempt for run ${runId}; it may have finished already`,
+          );
+        }
+        for (const [, controller] of controllers) controller.abort();
+        return {
+          result: { runId, stopped: controllers.length },
+          detail: `cancelling ${controllers.length} attempt(s)`,
+        };
+      }
       case "run.pause":
       case "run.resume":
-      case "run.cancel":
       case "run.retry": {
-        // 运行级控制需要运行句柄；当前编排模块的暂停/恢复/取消以进程信号
-        // 与状态文件实现，尚未抽出可调用入口。如实返回未实现，而不是把
-        // 状态改成"已暂停"却没有任何东西真的停下。
+        // 暂停/恢复需要运行循环显式停在安全点；当前编排模块没有这组
+        // 控制接口，尚未抽出可调用入口。如实返回未实现，而不是把状态
+        // 改成"已暂停/已重试"却没有任何东西真的停下或重跑。
         throw new Error(`${type} is not implemented by the current run orchestrator`);
       }
       case "attempt.stop": {
@@ -1151,6 +1180,7 @@ export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "task.create",
   "task.confirm",
   "run.start",
+  "run.cancel",
   "request.answer",
   "request.approve",
   "request.deny",
@@ -1194,6 +1224,8 @@ export const createService = (options: {
   configs?: () => Promise<import("../core/contracts.js").CapabilitySet[]>;
   /** 终端宿主（Task 7）；缺省新建一个 ConPTY 宿主（创建时不启动进程）。 */
   terminalHost?: TerminalHost;
+  /** 测试/集成注入的运行端口工厂；生产不传。 */
+  runPortFactory?: (config: LaunchConfig) => RuntimePort;
   now?: () => string;
 }): BackendService => {
   const events =
@@ -1221,6 +1253,7 @@ export const createService = (options: {
     ...(options.now ? { now: options.now } : {}),
     ...(events ? { events } : {}),
     terminalHost,
+    ...(options.runPortFactory ? { runPortFactory: options.runPortFactory } : {}),
     snapshot: snapshotSource({
       root: options.root,
       dataDir,

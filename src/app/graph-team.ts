@@ -249,6 +249,7 @@ export async function runGraphTeam(
           options.decideFile,
           options.timeoutMs ?? 180_000,
           requestKey(pending.request),
+          controller.signal,
         ),
       onPending: options.onPending,
       // 每个成员的事件一产生就写进它自己的窗格，运行中即可 watch。
