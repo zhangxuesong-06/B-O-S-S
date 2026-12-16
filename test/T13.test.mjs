@@ -3952,3 +3952,149 @@ test("a_request_whose_pane_lacks_approve_is_not_sent", async () => {
   );
   await client.close();
 });
+
+test("watch_tui_leaves_stdin_paused_so_the_process_can_exit", async () => {
+  // `input.resume()` 让 stdin 进入 flowing；finally 只 off('data') 不 pause 的话
+  // 事件循环不空，进程一直挂着（后端用 ConPTY 实测 active handles: flowing=true）。
+  const { watchTui } = await import("../dist/cli/watch-tui.js");
+  const input = process.stdin;
+  const out = process.stdout;
+  const original = {
+    inTTY: input.isTTY,
+    outTTY: out.isTTY,
+    columns: out.columns,
+    rows: out.rows,
+    setRawMode: input.setRawMode,
+    write: out.write,
+  };
+  let rawAfter = null;
+  try {
+    input.isTTY = true;
+    out.isTTY = true;
+    out.columns = 80;
+    out.rows = 24;
+    input.setRawMode = (value) => {
+      rawAfter = value;
+      return input;
+    };
+    out.write = () => true;
+    input.resume();
+
+    const view = { async start() {}, async read() { return null; }, close() {} };
+    const running = watchTui(view);
+    setTimeout(() => input.emit("data", Buffer.from("q")), 120);
+    await running;
+
+    assert.deepEqual(
+      { paused: input.isPaused(), raw: rawAfter },
+      // stdin 归还为暂停、raw mode 关掉：进程才能自然退出。
+      { paused: true, raw: false },
+    );
+  } finally {
+    input.isTTY = original.inTTY;
+    out.isTTY = original.outTTY;
+    out.columns = original.columns;
+    out.rows = original.rows;
+    if (original.setRawMode) input.setRawMode = original.setRawMode;
+    else delete input.setRawMode;
+    out.write = original.write;
+    input.pause();
+  }
+});
+
+test("tui_lines_are_fitted_by_display_width_not_code_units", async () => {
+  // CJK 在终端里占 2 列但 JS 里是 1 个码元：按 slice/padEnd 算会让每行超宽，
+  // 真实 100 列终端里逐行折行错位。
+  const { fitLine, lineWidth } = await import("../dist/cli/watch-tui.js");
+  const cases = [
+    // [输入, 目标列数, 期望结果]
+    ["中文abc", 6, "中文ab"],
+    ["中文abc", 7, "中文abc"],
+    ["中文abc", 9, "中文abc  "],
+    ["abc", 6, "abc   "],
+    ["", 3, "   "],
+    ["超长中文内容需要被裁掉", 8, "超长中文"],
+    // 表情占 2 列：裁到 3 列时不能停在半个表情中间。
+    ["a😀b", 3, "a😀"],
+    ["a😀b", 4, "a😀b"],
+  ];
+  const actual = cases.map(([text, columns]) => {
+    const fitted = fitLine(text, columns);
+    return { fitted, width: lineWidth(fitted), columns };
+  });
+
+  assert.deepEqual(
+    actual,
+    cases.map(([, columns, expected]) => ({
+      fitted: expected,
+      width: columns,
+      columns,
+    })),
+  );
+});
+
+test("tui_never_emits_a_line_wider_than_the_terminal", async () => {
+  // 必须走 watchTui 的真实输出：只验 fitLine 等于自己验自己。
+  // renderView 内部按码元补齐会产出超宽行，TUI 层要统一归一化到正好 columns 列。
+  const { watchTui, lineWidth } = await import("../dist/cli/watch-tui.js");
+  const input = process.stdin;
+  const out = process.stdout;
+  const original = {
+    inTTY: input.isTTY, outTTY: out.isTTY,
+    columns: out.columns, rows: out.rows,
+    setRawMode: input.setRawMode, write: out.write,
+  };
+  try {
+    input.isTTY = true; out.isTTY = true;
+    out.columns = 40; out.rows = 12;
+    input.setRawMode = () => input;
+    const written = [];
+    out.write = (chunk) => { written.push(String(chunk)); return true; };
+    input.resume();
+
+    const view = {
+      async start() {},
+      async read() {
+        return viewFromSnapshot(
+          snapshotFixture({
+            panes: [
+              paneSnapshot({
+                role: "测试角色",
+                product: "产品",
+                entries: [
+                  { id: "e1", kind: "message", text: "这是一段很长的中文内容用来测试宽度是否正确", time: "10:00", source: "member", progress: true },
+                ],
+              }),
+            ],
+          }),
+        );
+      },
+      close() {},
+    };
+    const running = watchTui(view);
+    setTimeout(() => input.emit("data", Buffer.from("q")), 150);
+    await running;
+
+    // 画面是光标归位之后那一整块写入（末尾的 "q 退出" 是另一次写入，不算）。
+    const home = written.findIndex((chunk) => chunk.includes(String.fromCharCode(27) + "[H"));
+    const frame = home >= 0 ? (written[home + 1] ?? "") : "";
+    const lines = frame.split(String.fromCharCode(10));
+    const widths = lines.map((line) => lineWidth(line));
+
+    assert.deepEqual(
+      {
+        everyLineExact: widths.every((w) => w === 40),
+        widest: Math.max(...widths),
+        lineCount: lines.length,
+      },
+      { everyLineExact: true, widest: 40, lineCount: 12 },
+    );
+  } finally {
+    input.isTTY = original.inTTY; out.isTTY = original.outTTY;
+    out.columns = original.columns; out.rows = original.rows;
+    if (original.setRawMode) input.setRawMode = original.setRawMode;
+    else delete input.setRawMode;
+    out.write = original.write;
+    input.pause();
+  }
+});
