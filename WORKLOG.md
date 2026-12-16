@@ -38,6 +38,17 @@
 
 ## 工作记录
 
+### 2026-12-16 — 团队夹具分支补 `bindings`（`5b2d6c8`）
+
+前端分支拣选 `15a819a` 后经契约校验器跑 `team_cli_user_decision`（`BOSS_TEAM_FAKE=1`）失败：
+`ERR_APPROVAL_NOT_ALLOWED ... no authorisation for the request's node`——`BOSS_TEAM_FAKE/LIVE` 分支
+建 run 时漏写 `ProjectRunState.bindings`，读模型投影不出 authorisation（后端分支绿是因为其旧 `main.ts`
+直接调 `decideRun` 绕过校验器）。已给该分支每个图节点建绑定（`pane_<nodeId>` / `cfg_team_<nodeId>` /
+`att|sess_<nodeId>_<rev>`，夹具两条许可命令列入 `approvalOperations`），新增回归测试
+`scripted_team_permissions_pass_the_command_validator`（反证去掉 bindings 变红）。另更正：前端没有
+`assertAuthorisation`（那是后端 `contracts.ts` 的），`allowFileApproval` 前端无需改。后端全套
+**322 项 309 通过 / 0 失败 / 13 跳过**；交接 `docs/TO-FRONTEND-2026-12-16a.md`。
+
 ### 2026-12-16 — 三个阻断点（P0-1 决定寻址 / P0-2 能力证据链 / P0-3 文件与命令审批分开）；真实 OpenCode single-edit 通过
 
 **P0-1 决定写入与消费（`3876123`）。** `runSelectedAgent` 的 `decide` 改传 `requestKey(pending.request)`（原先
