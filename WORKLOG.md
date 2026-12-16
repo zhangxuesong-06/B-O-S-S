@@ -38,6 +38,20 @@
 
 ## 工作记录
 
+### 2026-12-16 — 本机安装为可用工具；修 `agent select/add` 结果缺 `agent` 对象
+
+- **本机安装**：从共享树（含前端 `96746ac`/`e9d216f`）`npm run build` → `tools/package-internal.mjs`
+  产出 686 文件包（91.8MB，契约 1/1，`terminalHost {available:true, version:"0.1.0"}`，含 `boss-conpty.exe`）；
+  解压验证 `boss.cmd --help` / `--json settings show` 正常，安装到 `D:\Apps\B-O-S-S`（不装 C 盘；
+  安装器写桌面与开始菜单「B-O-S-S」快捷方式），ConPTY 实测安装版 `boss.cmd` 无参数启动进入主菜单并正常退出。
+- **实跑发现缺陷**：安装版 `boss.cmd agent select <id>` 报
+  `Cannot read properties of undefined (reading 'executable')`——服务 `agent.select` / `agent.add` 回执只给
+  扁平 `candidateId`/`product`，而前端 CLI 读 `result.agent` 的完整 SelectedAgent（executable/argv/version/
+  requestedModel）；已让两者同时返回 `{ agent, candidateId, product }`（扁平字段保留兼容），并给 `agent.refresh`
+  /`agent.select`/`agent.models` 加 `discoverCandidates` 测试注入口。新增回归
+  `agent_select_returns_the_full_selected_agent_for_the_cli`（反证去掉 `agent` 字段变红、恢复 sha256 一致）。
+- 另更正上条口径：`test/run-control.test.mjs` 实为 4 个 `test()`（“完成后再取消 failed”在第 4 项内部断言）。
+
 ### 2026-12-16 — 单节点运行可停止、`run.cancel` 可用、许可等待可中止
 
 - **单节点运行的停止**：`runSelectedAgent` 之前没登记 AbortController、也没把 `abort` 传给 `runSoloAgent`，
@@ -50,10 +64,10 @@
 - **`run.cancel` 实现**：中止该运行登记的全部节点 AbortController，回执
   `{ runId, stopped: N }`；没有在跑的尝试时如实 failed（`no running attempt for run …`）。
   `IMPLEMENTED_COMMANDS` 加入 `run.cancel`；`run.pause/resume/retry` 等仍如实未实现。
-- **测试**：新增 `test/run-control.test.mjs`（5 项：`waitForSoloDecision` 中止、单节点控制器登记与及时
-  停止、许可等待期间停止、`service.run.cancel` 端到端、完成后再取消 failed）；`backend-service-dispatch`
-  的未实现清单更新；两处反证（AbortError 名称、cancel 计数）变红后恢复 sha256 一致。服务与编排新增
-  测试用 `portFactory`/`runPortFactory` 注入口。
+- **测试**：新增 `test/run-control.test.mjs`（4 项：`waitForSoloDecision` 中止、单节点控制器登记与及时
+  停止、许可等待期间停止、`service.run.cancel` 端到端——最后一并断言完成后再取消 failed）；
+  `backend-service-dispatch` 的未实现清单更新；两处反证（AbortError 名称、cancel 计数）变红后恢复
+  sha256 一致。服务与编排新增测试用 `portFactory`/`runPortFactory` 注入口。
 
 ### 2026-12-16 — 本机实跑通过（OpenCode 真回合 / 主菜单 / `watch --tui`）与交付 `pending` 修正
 

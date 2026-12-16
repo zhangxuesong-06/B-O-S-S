@@ -12,9 +12,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+
+import { testTmpRoot } from "./tmp-root.mjs";
 
 import { BackendService, IMPLEMENTED_COMMANDS } from "../dist/backend/service.js";
 import { BACKEND_COMMAND_NAMES, BACKEND_CONTRACT_VERSION } from "../dist/core/contracts.js";
@@ -728,6 +730,60 @@ test("a_command_targeting_an_older_run_is_not_refused_as_unknown_run", async () 
       "ERR_UNKNOWN_RUN",
       `an older run must still be addressable: ${receipt.detail}`,
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("agent_select_returns_the_full_selected_agent_for_the_cli", async () => {
+  // 前端 `boss agent select` 读 `result.agent` 的 executable/argv/version/...；
+  // 之前服务只给扁平 candidateId+product，CLI 直接报
+  // `Cannot read properties of undefined (reading 'executable')`。
+  const { createService } = await import("../dist/backend/service.js");
+  const dir = await mkdtemp(path.join(testTmpRoot(), "boss-agent-select-"));
+  try {
+    const root = path.join(dir, "project");
+    await mkdir(root, { recursive: true });
+    const entry = path.join(dir, "opencode.exe");
+    await writeFile(entry, "fake binary", "utf8");
+    const candidate = {
+      id: "cand_test_opencode",
+      product: "OpenCode",
+      kind: "agent",
+      sources: ["fixture"],
+      launcher: entry,
+      entrypoint: entry,
+      arguments: null,
+      entryState: "present",
+      version: "1.2.3",
+    };
+    const service = createService({
+      root,
+      dataDir: path.join(dir, "data"),
+      discoverCandidates: async () => [candidate],
+    });
+    const projectId = (await service.snapshot()).projectId;
+    const receipt = await service.submit({
+      commandId: "c_agent_select",
+      type: "agent.select",
+      projectId,
+      payload: { candidateId: "cand_test_opencode", model: "m1", role: "member" },
+    });
+    assert.equal(receipt.status, "completed", receipt.detail ?? "");
+    const agent = receipt.result?.agent;
+    assert.equal(typeof agent, "object");
+    assert.equal(agent.candidateId, "cand_test_opencode");
+    assert.equal(agent.product, "OpenCode");
+    assert.equal(agent.executable, entry);
+    assert.deepEqual(agent.argv, ["acp"]);
+    assert.equal(agent.transport, "acp");
+    assert.equal(agent.requestedModel, "m1");
+    // 旧的扁平字段仍在，避免旧读取方断裂。
+    assert.equal(receipt.result.candidateId, "cand_test_opencode");
+    assert.equal(receipt.result.product, "OpenCode");
+    // 选择确实落盘进了项目状态。
+    const saved = JSON.parse(await readFile(path.join(dir, "data", "project.json"), "utf8"));
+    assert.equal(saved.agent.candidateId, "cand_test_opencode");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

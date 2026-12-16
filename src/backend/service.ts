@@ -26,6 +26,7 @@ import type {
   BackendCommandName,
   BackendEvent,
   BackendSnapshot,
+  Candidate,
   LaunchConfig,
   RuntimePort,
   SnapshotQuery,
@@ -203,6 +204,8 @@ export interface ServiceOptions extends Partial<ServiceDeps> {
    * 实际创建 ACP / app-server / command 端口。
    */
   runPortFactory?: (config: LaunchConfig) => RuntimePort;
+  /** 测试注入的候选发现（缺省走真实 `discoverAgents()`）。 */
+  discoverCandidates?: () => Promise<Candidate[]>;
 }
 
 /**
@@ -222,6 +225,7 @@ export class BackendService {
   readonly #events: EventStream | undefined;
   readonly #terminalHost: TerminalHost | undefined;
   readonly #runPortFactory: ServiceOptions["runPortFactory"];
+  readonly #discoverCandidates: ServiceOptions["discoverCandidates"];
   /** 派发是串行的：同一时刻只执行一条命令，避免两个决定交错写状态文件。 */
   #queue: Promise<unknown> = Promise.resolve();
   /**
@@ -279,6 +283,7 @@ export class BackendService {
     this.#events = options.events;
     this.#terminalHost = options.terminalHost;
     this.#runPortFactory = options.runPortFactory;
+    this.#discoverCandidates = options.discoverCandidates;
   }
 
   /** 把一条已登记的回执写盘（没有保存目录时什么也不做）。 */
@@ -539,7 +544,9 @@ export class BackendService {
       }
       case "agent.refresh": {
         const { discoverAgents, summarize } = await import("../cli/agents.js");
-        const candidates = await discoverAgents();
+        const candidates = this.#discoverCandidates
+          ? await this.#discoverCandidates()
+          : await discoverAgents();
         // 客户端（`main.ts` 的 `agent list`）读 `result.agents` 数组并逐项显示
         // 产品、版本、入口与不可用原因；只给一个计数等于让它显示"找到 0 个"。
         return {
@@ -554,9 +561,14 @@ export class BackendService {
         const agent = await selectAgent(state, text("candidateId"), {
           model: (payload.model as string | null | undefined) ?? null,
           role: payload.role === "lead" ? "lead" : "member",
+          ...(this.#discoverCandidates ? { candidates: await this.#discoverCandidates() } : {}),
         });
         return {
-          result: { candidateId: agent.candidateId, product: agent.product },
+          // 前端 `agent select` 读 `result.agent` 的完整 SelectedAgent（executable/
+          // argv/version/model 等）来显示“已选择 / 启动”；只给扁平 candidateId+
+          // product 会让它解引用 undefined 报 `reading 'executable'`。扁平字段
+          // 保留给旧读取方。
+          result: { agent, candidateId: agent.candidateId, product: agent.product },
           detail: `${agent.product} selected`,
         };
       }
@@ -568,7 +580,7 @@ export class BackendService {
           role: payload.role === "lead" ? "lead" : "member",
         });
         return {
-          result: { candidateId: agent.candidateId, product: agent.product },
+          result: { agent, candidateId: agent.candidateId, product: agent.product },
           detail: `${agent.product} added`,
         };
       }
@@ -578,7 +590,10 @@ export class BackendService {
         const { discoverAgents } = await import("../cli/agents.js");
         const { discoverModels } = await import("../cli/model-catalog.js");
         const candidateId = text("candidateId");
-        const candidate = (await discoverAgents()).find(
+        const candidates = this.#discoverCandidates
+          ? await this.#discoverCandidates()
+          : await discoverAgents();
+        const candidate = candidates.find(
           (entry) => entry.id === candidateId,
         );
         if (!candidate) throw new Error(`unknown agent: ${candidateId}`);
@@ -1226,6 +1241,8 @@ export const createService = (options: {
   terminalHost?: TerminalHost;
   /** 测试/集成注入的运行端口工厂；生产不传。 */
   runPortFactory?: (config: LaunchConfig) => RuntimePort;
+  /** 测试/集成注入的候选发现；生产不传（真实扫描本机）。 */
+  discoverCandidates?: () => Promise<Candidate[]>;
   now?: () => string;
 }): BackendService => {
   const events =
@@ -1254,6 +1271,7 @@ export const createService = (options: {
     ...(events ? { events } : {}),
     terminalHost,
     ...(options.runPortFactory ? { runPortFactory: options.runPortFactory } : {}),
+    ...(options.discoverCandidates ? { discoverCandidates: options.discoverCandidates } : {}),
     snapshot: snapshotSource({
       root: options.root,
       dataDir,
