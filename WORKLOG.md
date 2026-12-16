@@ -53,6 +53,9 @@
 - 交互主界面选项 `1`（新建任务）在 ConPTY 中驱动到许可提示→答 `y`→模型写入→交付提示 `把改动写回工作目录？`，
   提示与真实决定链路正常（驱动脚本停在交付提示等用户输入，属预期交互，未继续喂键）。
 - 已用新开控制台窗口启动本机主界面（隔离测试工作区），供直接查看。
+- 前端反馈 `pane.input` 语义冲突（前端把它当结构化窗格成员输入开关 `payload.enabled`，后端终端输入曾发
+  `operator/bytes/written/at`）：已去掉 `terminal.input` 的 `pane.input` 事件（终端输入审计保留在宿主
+  `inputLog` 与命令回执 `result`），T28 加断言并反证；`renderView` 的 `put` 宽字符问题由前端按显示宽度修。
 
 本机用真实 OpenCode 跑通 `setup --yes --agent … --workspace … --goal … --approve`：任务创建→确认→运行→
 许可自动批准→`completed`→`delivery: applied`、`hello.txt` 写入；`run watch --json` 与主菜单（ConPTY 真终端）

@@ -1047,21 +1047,9 @@ export class BackendService {
         const data = text("data");
         const record = this.#terminalRecord(host, runId, paneId);
         const written = await host.writeInput(record.sessionId, data, operator);
-        this.#emitEvents([
-          paneEvent(
-            "pane.input",
-            record.route,
-            paneId,
-            {
-              sessionId: record.sessionId,
-              operator,
-              bytes: written.bytes,
-              written: written.written,
-              at: written.at,
-            },
-            { origin: "user", source: "terminal" },
-          ),
-        ]);
+        // 这里**不发 `pane.input`**：该事件在契约/前端里表示结构化窗格的
+        // 「成员输入开关」（payload.enabled），不是终端字节审计；终端输入
+        // 的审计在宿主 inputLog 与命令回执 result（operator/bytes/written/at）。
         return {
           result: {
             runId,

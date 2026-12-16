@@ -922,6 +922,13 @@ test("service_terminal_commands_dispatch_update_snapshot_and_emit_valid_events",
   assert.equal(host.inputLog().length, 1);
   assert.equal(host.inputLog()[0].operator, "client_alice");
   assert.equal(host.inputLog()[0].bytes, 4);
+  // `pane.input` 在契约/前端里是结构化窗格的成员输入开关（payload.enabled），
+  // 终端输入审计走宿主 inputLog 与回执 result，不能发这个事件去误触发开关。
+  assert.equal(
+    validEvents().some((event) => event.kind === "pane.input"),
+    false,
+    "terminal input must not emit pane.input",
+  );
 
   // 观察者（不带客户端身份）也能调整尺寸；事件里带新屏幕。
   const resize = await send("terminal.resize", {
