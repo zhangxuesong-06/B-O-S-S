@@ -2707,3 +2707,47 @@ T06 投影：`{"views":["interactive","observe","result"],"headlessOnlyApprovalV
 
 - 
 -->
+
+### 2026-12-18 — 用户可用性闭环：OpenCode 单节点审批与初始化入口
+
+**目标**：把当前 E 盘前端工作树推进到本机用户可以完成“初始化工作区、发现 Agent、创建任务、批准原生文件许可、查看运行状态、批准交付”的程度，并核对前后端真实联调。
+
+**本轮修正**
+
+- 修正 `src/cli/main.ts` 的 `workspace init` 回执解包。`resultOf()` 已经返回扁平的 `receipt.result`，旧代码再次读取 `.result`，会在正常初始化时抛出 `Cannot read properties of undefined (reading 'git')`。现在直接使用初始化结果。
+- 其余审批链修复沿用现有代码，包括 `src/backend/capability-evidence.ts`、`src/app/capability-probe.ts`、`src/cli/tasks.ts`、`src/app/solo-run.ts`、`src/backend/service.ts` 和 `src/planning/templates/single-edit.json`。
+
+**验证**
+
+| 项目 | 命令或证据 | 状态 |
+| --- | --- | --- |
+| TypeScript | `node_modules\\.bin\\tsc --noEmit -p tsconfig.json` | pass |
+| 正式编译 | `npm.cmd run build` | pass，重新生成 `dist` 于 2026-12-18 12:47:40 |
+| 审批、能力证据、请求寻址和停止回归 | `$env:BOSS_TEST_TMP='D:\\DSH WorkSpace\\B-O-S-S\\.test-tmp'; node --test test/capability-evidence.test.mjs test/run-control.test.mjs test/request-addressing.test.mjs` | 15 pass / 0 fail |
+| 初始化烟囱测试 | `workspace init --root D:\\DSH WorkSpace\\B-O-S-S\\.smoke-work-2 --branch main --include README.md --yes --json` | pass，系统 Git 2.55.0.windows.3，首提交 `2caced1fdb6ab0fe8d7c636f119652a130b48375` |
+| 真实 OpenCode 入口 | `C:\\Users\\HUAWEI\\AppData\\Local\\Programs\\ai.opencode.desktop\\resources\\opencode-cli.exe`，OpenCode 2.5.1，`acp` | pass |
+| 真实运行 | 项目 `D:\\DSH WorkSpace\\B-O-S-S\\.smoke-live`，运行 `run_232a893e-bef2-4746-b37a-b4afb3650039` | pass |
+| 发行包 | `E:\\DSH WorkSpace\\B-O-S-S\\dist-package\\boss-0.1.0-internal-20261218.zip` | pass，91,807,610 bytes，SHA-256 `57AD204B56CCD7F84B986AED77B902893A6845BEC0541B2BA7EDA52FF29961FA` |
+| 随包自检 | `node t26-selfcheck.mjs --zip ... --project D:\\DSH WorkSpace\\B-O-S-S\\.package-smoke-project` | pass，manifest、契约版本、私有 Node、MinGit、任务模板、Agent 发现和项目目录隔离共 7 项通过 |
+
+**真实 OpenCode 证据**
+
+- 能力证据文件为 `D:\\DSH WorkSpace\\B-O-S-S\\.smoke-live-data\\capability-evidence.json`。
+- 记录的配置为 `cfg_cand_c0ea2fa778f064ee`，版本 `2.5.1`，profile `default`，identityHash `sha256:435545fa956faebbe10314a73258dc50100a0f7420d3868c9e54254fea4e6e37`。
+- `permission.native` 已写为 `verified`，证据说明为观察到原生许可请求并成功投递一次性拒绝决定。
+- 运行绑定使用 `pane_lead`，`permissionProfile=workspace-write`，`readOnly=false`，`allowFileApproval=true`，`approvalOperations=[]`，写范围为 `.`。
+- 原生许可请求完整引用为 `projectId=proj_37c391afc675`、`runId=run_232a893e-bef2-4746-b37a-b4afb3650039`、`revision=1`、`nodeId=edit`、`attemptId=att_edit_1`、`sessionId=sess_edit_1`、`kind=permit`、`connectionEpoch=1`、`nativeId=0`。
+- 用户批准后，`run decide` 返回 `completed`，决定文件为 `D:\\DSH WorkSpace\\B-O-S-S\\.smoke-live-data\\runs\\run_232a893e-bef2-4746-b37a-b4afb3650039\\decisions.json`。原调用继续执行，运行最终 `completed`，`pendingRequests=[]`，随后交付批准将 `README.md` 写回并报告 `applied=1`、`conflicted=0`。
+- 运行快照中的窗格显示了 OpenCode 的消息、工具事件、`awaiting_permission`、`approve` 后的 `running` 和最终 `done`。这证明管理区看到的请求与后端实际回传的原生调用属于同一条请求。
+
+**前后端联调结论**
+
+- 前端工作树 `E:\\DSH WorkSpace\\B-O-S-S` 负责 `src/frontend`、`src/ui`、`src/cli`。CLI 通过 `FrontendClient` 和 `serviceTransport` 发命令、读取 `BackendSnapshot`、显示窗格事件和审批回执。前端不直接读 Agent 管道，也不直接写用户工作区。
+- 后端工作树 `E:\\DSH WorkSpace\\B-O-S-S-backend` 负责 `src/backend`、`src/app`、`src/adapters`、`src/workspace`、`src/terminal`。`createService` 读取能力证据，`runTask` 启动 ACP 会话，后端登记完整 `RequestRef`，按同一 `requestKey` 记录和消费决定，再由适配器把一次性决定回传 OpenCode，并负责交付预览和写回。
+- 本轮真实运行确认前端提交的批准命令被后端接受，后端返回的决定到达 OpenCode 原调用，事件流和最终快照又被前端正确展示。前后端主审批链已经联通。
+
+**遗留与边界**
+
+- 本轮真实验证使用开发机上已登录的 OpenCode 2.5.1 和临时仓库。独立 Windows 11 虚拟机上的最终 ZIP 安装、无系统 Git 快照和 DSH 真实会话仍需按 T26 手册单独取证。
+- `conversation.reply` 尚未通过独立原生证据探测。当前已验证的是 `permission.native`。
+- 多成员真实分工、DSH 适配、断线恢复和跨平台运行仍不影响本机单节点首版的基本使用，但尚未宣称完成。

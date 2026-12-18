@@ -206,6 +206,9 @@ async function main(): Promise<void> {
     const project = snapshot.project;
 
     if (group === "workspace" && command === "init") {
+      // `resultOf()` 已经取出回执里的 `result`。这里直接使用扁平的
+      // `InitWorkspaceResult`，再取一层会让正常初始化报
+      // "Cannot read properties of undefined (reading 'git')"。
       const result = resultOf(
         await client.send({
           type: "workspace.init",
@@ -217,7 +220,7 @@ async function main(): Promise<void> {
             .filter(Boolean),
           approve: raw.includes("--yes"),
         }),
-      ).result as Record<string, unknown>;
+      ) as Record<string, unknown>;
       const git = asRecord(result.git);
       emit({ ok: true, result }, [
         `initialized ${String(result.root)} on ${String(result.branch)}`,
