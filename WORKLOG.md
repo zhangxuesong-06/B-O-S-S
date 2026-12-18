@@ -2422,3 +2422,44 @@ T06 投影：`{"views":["interactive","observe","result"],"headlessOnlyApprovalV
 
 - 
 -->
+
+### 2026-12-18 — 后端联调完成：能力证据、原生审批和请求键闭环
+
+**目标**：从后端视角核对本机单节点首版是否已经能被用户正常使用，并记录前端修正与后端服务的配合边界。
+
+**后端核查结果**
+
+- `src/backend/service.ts` 的 `snapshotSource` 默认读取并重评估 `capability-evidence.json`，快照不会因为待决请求刚出现才临时增加 `approve` 能力。
+- `src/app/capability-probe.ts` 对当前实际 OpenCode 入口执行受管临时副本的原生许可往返。真实现场写入 `permission.native=verified`，并绑定配置 ID、版本、profile 和 identityHash。
+- `src/cli/tasks.ts` 在单节点启动前按实际 `state.agent` 建立绑定，使用 `pane_lead`、`cfg_cand_c0ea...` 和 `allowFileApproval=true`。`single-edit` 的空 `approvalOperations` 不再阻断文件许可。
+- `src/app/solo-run.ts` 与服务命令使用完整 `RequestRef` 生成同一个 `requestKey`。用户批准只写入目标请求，等待器只消费这个键，消费后决定文件中的 `permits` 为空，旧无键队列不会误领决定。
+- `src/backend/read-model.ts` 将真实窗格、请求、能力和待决状态投影到快照。真实运行在 `awaiting_permission` 时显示 1 个待决请求，批准后变为 `running`，结束时变为 `completed` 且待决数为 0。
+
+**真实后端证据**
+
+- OpenCode 2.5.1 入口为 `C:\\Users\\HUAWEI\\AppData\\Local\\Programs\\ai.opencode.desktop\\resources\\opencode-cli.exe`，协议入口为 `acp`。
+- 真实运行编号为 `run_232a893e-bef2-4746-b37a-b4afb3650039`，临时项目为 `D:\\DSH WorkSpace\\B-O-S-S\\.smoke-live`。
+- 请求引用为 `projectId=proj_37c391afc675`、`nodeId=edit`、`attemptId=att_edit_1`、`sessionId=sess_edit_1`、`kind=permit`、`connectionEpoch=1`、`nativeId=0`，窗格为 `pane_lead`。
+- 能力证据位置为 `D:\\DSH WorkSpace\\B-O-S-S\\.smoke-live-data\\capability-evidence.json`。记录 `cfg_cand_c0ea2fa778f064ee`、版本 `2.5.1`、profile `default`、identityHash `sha256:435545fa956faebbe10314a73258dc50100a0f7420d3868c9e54254fea4e6e37`，能力状态为 `verified`。
+- 用户批准后原生调用继续执行，服务返回 `completed`，`pendingRequests=[]`，交付阶段将 `README.md` 应用成功，`applied=1`、`conflicted=0`。决定文件最终只保留空的 `permits`，表示该决定已经被目标等待器消费。
+
+**验证**
+
+| 项目 | 命令 | 状态 |
+| --- | --- | --- |
+| 后端类型检查 | `node_modules\\.bin\\tsc --noEmit -p tsconfig.json` | pass |
+| 前端能力与控制回归 | `node --test test/capability-evidence.test.mjs test/run-control.test.mjs test/request-addressing.test.mjs`，临时目录使用 D 盘 | 15 pass / 0 fail |
+| 正式编译 | `npm.cmd run build` | pass |
+| ZIP 包自检 | `node t26-selfcheck.mjs ...` | pass，7 项机械检查全部通过 |
+
+**前后端协作结论**
+
+- 前端只负责 `FrontendClient`、CLI/TUI、快照和事件展示、审批/停止/交付命令。前端修正了 `workspace init` 对扁平回执的多解包问题，避免首次初始化就报错。
+- 后端负责 Agent 启动、ACP 读写、能力证据、请求登记、权限校验、决定投递、运行状态、交付预览和工作区写回。
+- 本轮运行证明前端的批准命令和后端的权限验证、请求寻址、ACP 原生回传、快照更新以及交付写回是同一条闭环。当前可把本机单节点 OpenCode 视为可用入口。
+
+**遗留与阻塞**
+
+- 独立 Windows 11 虚拟机的安装包验收、无系统 Git 场景和 DSH 真实会话尚未在本轮重新取证。
+- `conversation.reply`、多成员真实协作、断线重连和跨平台适配仍是后续验收项。
+- E 盘当前环境对部分测试临时目录存在 `EPERM`。把 `BOSS_TEST_TMP` 指到 D 盘后，审批相关 15 项回归全部通过。两条读模型测试仍因固定使用 `D:\\d` 的测试夹具而被环境拒绝，未据此判定源码失败。
