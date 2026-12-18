@@ -41,6 +41,14 @@
 
 ## 工作记录
 
+### 2026-12-18 — 桌面安装版通过本机交互验收
+
+- 桌面快捷方式指向 `D:\Apps\B-O-S-S\boss.cmd`，日常工作区为 `D:\B-O-S-S Workspace`。本机沿用已选的 OpenCode 2.5.1，单人任务选菜单 1，菜单 2 可回看。运行时先确认工具操作，结束后再决定是否把改动写回工作目录。
+- 基于前端 `a187169` 打包，包含 `fbef13f` 的 `workspace init` 回执修复。最终 ZIP 为 `dist-package/boss-0.1.0-internal-20261218.zip`，91,810,042 字节，SHA-256 `9B5F72119F53689AC28D8FFB0B6DF34E51A58983FADEC5237202876D9DC4E547`。本条是打包后的外部记录。随包自检 7/7 通过，报告在 `D:\DSH WorkSpace\B-O-S-S\.package-check-b68dcb0c\selfcheck-report.json`。已备份旧版差异文件至 `E:\boss-test-tmp\boss-prior-f0185014`，更新安装目录后 686 个文件逐个匹配清单。安装版用 MinGit 2.56.1 在临时目录完成 `workspace init`，返回首提交 `3a408b6`，分支 main 干净。
+- 使用安装版无参数入口、相同成员模型设置和独立临时目录 `.home-live-a69cee57`。沙箱内首次启动遇到 `JSON-RPC connection closed`，普通用户环境下运行 `run_547fa495-f540-4362-b9f9-606ff4496696` 成功。手动在主菜单分别输入两次 `y`。第一次许可后，副本的 `hello.txt` 已改为 `BOSS menu verified`，原文件仍为 `hello`。第二次批准写回后读取原文件确认新内容，回到菜单再按 2 显示 `completed`、`applied`、待应用 0 项。
+- 前端 `FrontendClient` 经进程内 `serviceTransport` 连接 `createService`，双方契约版本均为 1。运行时快照中 `pane_lead` 有 `approve`，前端提交一次 `request.approve`，后端投递 ACP、消费决定，另一次 `delivery.approve` 应用 1 个文件。前端集成树包含与后端工作树一致的核心运行模块。另一次独立 CLI 运行 `run_232a893e-bef2-4746-b37a-b4afb3650039` 验证了跨进程决定与 README 写回，详见文末同日记录。
+- 此次验收范围为本机 OpenCode 单人任务。仅以 `--role lead` 选定入口时会提示先配置成员。运行回看中副本路径可能显示 `工作区 null`。多成员和独立 VM 留待后续验收。
+
 ### 2026-12-16 — 主菜单每轮重读项目状态（后端报的前端缺陷）
 
 - **缺陷**：`src/cli/home.ts` 的 `runHome()` 只在进菜单时 `loadProjectState(remembered)` 一次，循环里 `runGoalWizard(...)` 跑完后不重新加载——用户从选项 1 新建并跑完任务回到主菜单，「任务：N 个」与「最近运行：…」仍是进入时的旧值，选项 2「查看上次运行」用的 `latestRun(state)` 也看不到刚跑完的这次。
