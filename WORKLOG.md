@@ -38,6 +38,13 @@
 
 ## 工作记录
 
+### 2026-12-18 — 本机安装版主菜单与后端实际联调
+
+- 后端 `244077b` 与集成树 `a187169` 的 `src/backend`、`src/core`、`src/app`、`src/adapters`、`src/workspace`、`src/terminal` 和 `src/cli/tasks.ts` 内容一致。桌面运行集成树构建的 `D:\Apps\B-O-S-S\boss.cmd`，通过进程内服务衔接前端。契约版本为 1/1。`workspace.init` 返回扁平结果，前端 `fbef13f` 修正读取方式，安装版已用 MinGit 完成一次临时建仓及首提交。
+- 在普通用户权限下，安装版主菜单用已有 OpenCode 2.5.1 配置运行 `run_547fa495-f540-4362-b9f9-606ff4496696`。测试项目和数据分别在 `D:\DSH WorkSpace\B-O-S-S\.home-live-a69cee57` 下的 `project` 和 `data`。同目录沙箱尝试曾报 `JSON-RPC connection closed`。
+- 快照在 `awaiting_user` 时显示 `pane_lead` 的 `observe/stop/revoke/approve`。完整请求键为 `["proj_a43e81600b10","run_547fa495-f540-4362-b9f9-606ff4496696",1,"edit","att_edit_1","sess_edit_1","permit",1,"0"]`。主菜单一次确认，`request.approve` 回执 1 条且 `completed`，`decisions.json` 中 `permits` 为空。批准交付前原文件为 `hello`，副本为 `BOSS menu verified`。再确认交付后，`delivery.approve` 回执 1 条且 `completed`，原文件已核对，最终待决 0、写回 1、待应用 0。
+- 最终 `boss-0.1.0-internal-20261218.zip` 的 SHA-256 为 `9B5F72119F53689AC28D8FFB0B6DF34E51A58983FADEC5237202876D9DC4E547`，7 项自检通过，安装目录 686 个文件匹配清单。本条为包外验收记录。此前独立 CLI 运行见文末同日条目。本轮以本机单人交付为准，多成员及独立 VM 后续复验。
+
 ### 2026-12-16 — 本机安装为可用工具；修 `agent select/add` 结果缺 `agent` 对象
 
 - **本机安装**：从共享树（含前端 `96746ac`/`e9d216f`）`npm run build` → `tools/package-internal.mjs`
