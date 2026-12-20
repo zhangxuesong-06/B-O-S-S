@@ -46,6 +46,21 @@
 
 ## 工作记录
 
+### 2026-12-20 — F3 双进程验收暴露的 project.json rename 竞争（`6bb194d`，回应 FROM-FRONTEND-2026-12-20a）
+
+- **根因**：前端 A/B 双进程验收中 A 的 `saveProjectState` 在 Windows 上报 `EPERM rename`；
+  失败临时文件 pid 为 A（51264），B（54048）的 `b.json.diag` 显示活跃 run 的属主
+  `alive:true`、对账 `changed:false` 并不写状态。问题是 B 每 100ms 读取
+  `project.json` 时短暂持有目标文件，导致 A 的原子替换失败。
+- **修复**：`saveProjectState` 改用唯一临时文件 + `rename` 对 EPERM/EACCES/EBUSY/ENOENT
+  30 次退避重试（上限 80ms），失败清理临时文件；同进程同文件保存串行队列；
+  `loadProjectState` 读对瞬时占用短重试、`rememberWorkspace` 复用 rename 重试。
+  独立观察者逻辑保持：属主存活的活跃运行不写回，只有发现陈旧属主才写一次。
+- **验证**：新增 `project_state_save_retries_while_a_reader_holds_the_file`（持读句柄 100ms
+  后保存成功且无 tmp 残留）；反证改回直接 rename 后以 EPERM 变红，恢复 sha256 一致。
+  跨进程压力：2 读 + 1 写 150 次并发，0 错误、磁盘 JSON 完整；event-stream + dispatch
+  回归 53 项全通过。交接说明见 `docs/TO-FRONTEND-2026-12-20b.md`。
+
 ### 2026-12-20 — 前端已接入后端至 `d7d81c5`，向导改用一次配置命令
 
 **接手位置**　以 `frontend/task6-cli-client` 的 `21837c5` 加本地改动为准。`97a4e5c..d7d81c5` 的源码与测试已一次接入，**不要重拣 22 条提交**。查阅 [后端接口与集成边界](docs/TO-FRONTEND-2026-12-20.md) 和 [前端后续计划](docs/superpowers/plans/2026-12-20-frontend-local-workflow.md)。旧文中“等 B3”和历史拣选顺序反映当时状态。
