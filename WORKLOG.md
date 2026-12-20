@@ -40,6 +40,24 @@
 
 ## 工作记录
 
+### 2026-12-20 — B8 交付整组预检、拒绝种子隔离与修订后迟到决定（`793c2db`）
+
+- **交付前整组预检**：`deliverRun/applySoloChanges` 在写任何文件前核对全部选中项：存在性、预览状态
+  ready、路径不逃出用户工作区、候选源文件哈希等于 afterSha256、目标当前哈希仍匹配 beforeSha/创建条件；
+  任一项失败整组冲突拒绝（operations 为空、一个字节不写）。落盘阶段仍逐项复核并写 journal。
+- **续办种子校验**：`seedFromRun` 校验来源运行同项目/已存在预览/已完成/预览根等于项目根；
+  denied/conflict 旧交付直接拒绝启动后续，已写回的交付从当前目录取（空种子）；未写回只复用 ready
+  且源文件哈希匹配的条目，并记录 `prerequisiteHashes`；`deliverRun` 按哈希核对前置是否已写回。
+  血缘/followup 中 denied/stale 产物不进入依赖与 `requiresWriteAuthorization`。
+- **修订后迟到决定**：验证 activateRevision 后旧 ref 的 `isPermissionAuthorized` 为 false，旧 revision
+  再次激活返回 ERR_REVISION_MISMATCH（新增 T15 `late_decision_after_revision_is_rejected`）。
+- **测试**：新增 `changed_target_detected_before_apply`（改坏一个目标整组零写入、文件保留用户内容）、
+  `restart_repeats_delivery_receipt_without_second_write`（重启服务重放同一 commandId 不二次写入/回执
+  一致）、`denied_seed_never_enters_followup`（播拒绝产物不入依赖、baseFrom 拒绝运行不能作种子）。
+  B8 相关 delivery-selection/T15/T16/T19/T21/T24 共 **25 项全通过**；T14/T08 等先前回归通过。
+  仍留待后续：artifact.preview（真实产物清单/受限文本 diff）、verification.run 重跑证据、交付拒绝后
+  旧批准复活语义、并行调度与跨进程修订持久化。
+
 ### 2026-12-20 — B7 执行器跟随确认图的角色、范围与非 CSV 路径（`e47ebba`）
 
 - **节点身份去模板化**：`graph-team` 不再依赖 `spec/implement/cases` 固定节点名，按确认图的

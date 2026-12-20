@@ -94,3 +94,13 @@ type ConfigureResult = {
 
 - 前端 F5/F6 无需新接口形状；确认图的节点名不再需要固定为 spec/implement/cases，角色齐全即可执行。
 - 测试文件目录从 tests/ 扩展为 test/tests/checks 或 *.test.* / *.spec.*；T24 新增 non_csv_paths_follow_confirmed_graph。
+
+
+## B8 完成（后续提交）
+
+| 顺序 | 提交 | 父提交 | 内容 |
+| --- | --- | --- | --- |
+| 10 | `793c2db` | `d93917e` | B8 交付整组预检零写入、拒绝/冲突种子隔离与 prerequisiteHashes、修订后迟到决定校验 |
+
+- F6 续办样本：`delivery.approve` 选中的任一文件在预览后发生用户修改时，回执 `status: conflict`、`operations: []`，不写其他文件；`baseFrom` 指向 denied/conflict 运行会明确失败；approved 后重启重放同 commandId 只生效一次。
+- 尚留待后续卡：artifact.preview、verification.run、并行调度、运行中 revision 持久化。
