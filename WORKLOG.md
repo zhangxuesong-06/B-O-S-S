@@ -40,7 +40,41 @@
 
 ## 工作记录
 
-### 2026-12-20 — B1 启动预检与 B2 团队冷启动许可证据（`e473713`）
+### 2026-12-20 — B3 配置一次保存与 B4 运行持续观察（`da7c3c1`、`7ce5465`）
+
+- **B3 `project.configure`（`da7c3c1`）**：新增契约 `AgentChoice { candidateId, model: string | null }` 与命令
+  `project.configure`，负载 `{ member: AgentChoice; lead?: AgentChoice | null }`。服务根目录由构造参数绑定；
+  省略 `lead` 沿用目标项目原 `leadAgent`，显式 `null` 才解除绑定；候选/模型/第二次选择任一步失效时
+  旧项目与最近工作区都不变。校验全部通过后先落盘完整项目状态，再单独更新最近工作区（原子临时文件+替换）；
+  最近目录写入失败返回 `remembered: false` 与 `rememberedError`，项目配置已保存不丢。结果形状
+  `{ projectId, root, member: AgentRef, lead: AgentRef | null, remembered, rememberedError? }`。存在非合成
+  活动运行时拒绝重配并给出原因。`loadProjectState` 只在 `ENOENT` 时初始化空状态；损坏 JSON、访问错误、
+  根目录错配保留原文件并返回诊断。`agentFromChoice` 从 `selectAgent` 拆出供复用。
+- **B4 运行持续观察（`7ce5465`）**：
+  - `BackendService.streams(runId?)`：未指定运行仍报告本进程有事件通道；指定运行时只对本次通道启动过的
+    运行返回 true，独立观察进程返回 false（退回快照跟随）。
+  - `snapshotSource`：查询未知 `runId` 原样传给读模型，返回 `run: null` 与空窗格/请求，不再退回最近一次运行。
+  - `RunViewWriter`（`src/app/view-writer.ts`）：同一 `view.json` 串行队列，发布时立即序列化不可变文本，
+    唯一临时文件同目录 rename 替换；失败保留上一份好视图并记录诊断；`drain()` 等队列排空。单人任务、
+    图团队与 `saveSoloView`/`writeView` 都走它，`onPending` 前先等当前帧落盘，终态等待队列。
+  - `run.start` 到窗格/请求的差量事件：新窗格发 `pane.joined`（负载含完整读模型 `PaneSnapshot`），
+    新条目发 `pane.entry`，状态变化发 `pane.status`，不重复历史；待决请求按 `requestKey` 发
+    `request.created`、决定命令发 `request.decided`（按原引用），未决定而消失的发 `request.closed`；
+    `run.finished` 前从磁盘读取最终视图/状态补齐终态并保证最终节点、待决、交付已持久化。
+  - 已完成的测试根 `run.start` 5 秒兜底定时器在启动成功后清除，事件循环不被空挂 5 秒。
+- **测试与反证**：B3 相关 `backend-service-dispatch`、`receipt-shapes`、`backend-service`、`T02`、`T03`
+  共 100 项（98 通过 / 2 跳过）；新增 `configure_clears_lead_only_on_explicit_null`、
+  `invalid_second_choice_keeps_previous_project`、`configure_reports_remember_failure_without_losing_the_saved_project`、
+  `load_project_state_keeps_corrupt_file_and_reports_the_diagnostic` 与 `project_configure_returns_member_lead_refs_and_remembered`。
+  B4 相关 `backend-event-stream`、`backend-read-model`、`event-persistence`、`recovery` 共 69 项全通过；
+  新增 `independent_observer_sees_new_frames_before_finish`（独立服务 B 在 A 等许可时从快照看到请求、工具消息和
+  最终状态；`b.streams(runId) === false`；未知运行返回缺失；事件全部过契约校验且无历史重复、终态顺序正确）
+  与 `view_writer_serialises_frames_and_keeps_last_good_on_failure`。B1/B2/B3/B4 合并回归 106 项全通过。
+  反证：将 `streams(runId)` 退回只查 `#events` 后目标测试变红；恢复后 `sha256sum -c` 一致并重编译。
+- **前端集成提交顺序**：按历史顺序拣选 `e473713`（B1+B2）→ `7da06e0`（B1+B2 工作记录）→
+  `da7c3c1`（B3，含 `project.configure` 契约/校验/服务/测试）→ `7ce5465`（B4，含 `streams(runId?)`、
+  未知运行快照、视图写入器与差量事件）。B3/B4 只改后端边界文件与 `src/cli/{agents,settings,tasks}.ts`，
+  未改前端边界；F1 可直接按 `project.configure` 负载提交，F3 用 `streams(runId)` 判断是否退回轮询。
 
 - **B1 启动预检（`preflightRun`）**：`runTask` / 服务 `run.start` 在登记运行和启动端口前按图形态与
   已选岗位预检。`change-and-verify` 四节点（spec/implement/cases/verify）按实际节点/岗位校验；缺
