@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { cp, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import type { TaskGraph } from "../planning/graph.js";
+import type { GraphNode, TaskGraph } from "../planning/graph.js";
 import type { PaneStatus, UiPane, ViewState } from "../ui/transcript.js";
 import type { SelectedAgent } from "./solo-run.js";
 import {
@@ -53,6 +53,19 @@ export interface GraphTeamOptions {
   portFactory?: Parameters<typeof runSoloAgent>[0]["portFactory"];
   /** 写边界探测；缺省用 `qualifyScope`。测试可以注入失败证明以验证门槛。 */
   scopeProbe?: typeof qualifyScope;
+  /**
+   * 许可岗位的批准能力预检（B2）：由 runGraphTask 提供，节点启动前调用。
+   * 返回 false + 原因时 runSoloAgent 会在第一条许可请求处立即拒绝并按
+   * blocked 收尾，不进入 180/240 秒等待。
+   */
+  permissionPreflight?: (
+    node: GraphNode,
+    agent: SelectedAgent,
+    readOnly: boolean,
+  ) => Promise<{
+    permissionCapabilityVerified: boolean;
+    permissionBlockReason?: string;
+  }>;
   seedFiles?: Array<{ relativePath: string; sourcePath: string }>;
 }
 
@@ -221,6 +234,12 @@ export async function runGraphTeam(
       await writeView();
     }
     await options.onNode?.(node.id, `running:${agent.product}`);
+    // 许可预检在写岗位启动前完成：冷启动团队时与单人同一标准，先做一次
+    // 受控许可往返并把证据按配置身份落盘；同一精确配置的后续岗位命中证据
+    // 不再探测。失败时返回明确原因，由 runSoloAgent 立即拒绝许可请求。
+    const permission = options.permissionPreflight
+      ? await options.permissionPreflight(node, agent, readOnly)
+      : { permissionCapabilityVerified: true };
     // 登记中止控制器：这是 attempt.stop 能找到"正在跑的那个节点"的唯一
     // 途径。节点结束后立刻注销，避免停到一个已经结束的尝试。
     const controller = new AbortController();
@@ -242,6 +261,10 @@ export async function runGraphTeam(
       readScopes: node.readScopes ?? ["."],
       approvalOperations: node.approvalOperations ?? [],
       allowFileApproval: node.allowFileApproval === true,
+      permissionCapabilityVerified: permission.permissionCapabilityVerified,
+      ...(permission.permissionBlockReason
+        ? { permissionBlockReason: permission.permissionBlockReason }
+        : {}),
       // 按请求寻址：多成员同时等许可时，用户批准的是哪一条就只能唤醒哪一条。
       // 用共享队列会按醒来顺序发放，用户批准乙、甲却拿到批准。
       decide: (pending) =>

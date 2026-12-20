@@ -14,6 +14,7 @@ import {
   renderSoloView,
   saveSoloView,
   waitForSoloDecision,
+  type SelectedAgent,
   type SoloPending,
 } from "../app/solo-run.js";
 import {
@@ -23,6 +24,7 @@ import {
 } from "../app/capability-probe.js";
 import {
   hasVerifiedCapability,
+  hasVerifiedCapabilityFor,
   recordCapabilityEvidence,
 } from "../backend/capability-evidence.js";
 import {
@@ -212,6 +214,8 @@ export interface RunTaskOptions {
   };
   /** 测试注入的许可往返探测（缺省 `probePermissionNative`）。 */
   permissionProbe?: (options: PermissionProbeOptions) => Promise<PermissionProbeResult>;
+  /** 测试注入的写边界探测（缺省 `qualifyScope`）。 */
+  scopeProbe?: Parameters<typeof runGraphTeam>[0]["scopeProbe"];
   /** 测试/集成注入的运行端口工厂；生产不传，按 Agent 配置实际创建。 */
   portFactory?: Parameters<typeof runSoloAgent>[0]["portFactory"];
 }
@@ -374,6 +378,207 @@ async function seedFromRun(
   };
 }
 
+/**
+ * 团队执行器当前完整支持的 change-and-verify 节点与岗位。
+ *
+ * 图可以保存、查看与确认任意模板（文献图亦然），但真正开跑前必须按执行
+ * 能力预检：不支持的节点不能悄悄跳过，也不能退化成"只跑第一个节点"。
+ */
+const TEAM_SUPPORTED_NODES: Record<string, string> = {
+  spec: "analysis",
+  implement: "implementation",
+  cases: "test-author",
+  verify: "verification",
+};
+
+const isReadOnlyTeamRole = (role: string): boolean =>
+  role === "lead" || role === "analysis" || role === "verification";
+
+/**
+ * 运行启动预检：在登记任何运行或启动任何端口之前，按图形态与当前选中的
+ * 人员判断能不能跑，返回具体、可操作的问题列表。
+ *
+ * - 空图：直接报错。
+ * - 单节点：需要选定的成员 Agent（不要求 Lead）。只选了 Lead 时说明缺执行器。
+ * - 多节点：团队执行器只支持四节点 change-and-verify；未知节点/岗位逐项
+ *   报告；每个只读岗位需要独立 Lead，写岗位需要成员 Agent。
+ * - 成员与 Lead 都没选：交给后面的合成引导分支（标为 synthetic，不启动
+ *   任何端口，不算正式执行）。
+ * - 显式 `BOSS_TEAM_FAKE/LIVE`：允许没有成员配置的夹具分支运行（仅测试入口）。
+ */
+export const preflightRun = (state: ProjectState, graph: TaskGraph): Issue[] => {
+  const issues: Issue[] = [];
+  if (graph.nodes.length === 0) {
+    issues.push({
+      code: "EMPTY_GRAPH",
+      severity: "error",
+      message: "task graph has no nodes to run",
+    });
+    return issues;
+  }
+  const fixtureActive =
+    (process.env.BOSS_TEAM_FAKE === "1" ||
+      process.env.BOSS_TEAM_LIVE === "1") &&
+    !state.agent;
+  if (!state.agent && !state.leadAgent) return issues;
+  if (fixtureActive) return issues;
+
+  if (graph.nodes.length === 1) {
+    if (!state.agent) {
+      issues.push({
+        code: "MISSING_MEMBER",
+        severity: "error",
+        message:
+          "single-node run requires a member Agent (executor); only a Lead is selected — select a member with `boss agent select <candidate-id>`",
+      });
+    }
+    return issues;
+  }
+
+  const seen = new Set<string>();
+  for (const node of graph.nodes) {
+    seen.add(node.id);
+    const expectedRole = TEAM_SUPPORTED_NODES[node.id];
+    if (!expectedRole) {
+      issues.push({
+        code: "UNSUPPORTED_NODE",
+        severity: "error",
+        message: `team execution does not support node ${node.id} (role ${node.role}); supported change-and-verify nodes are spec, implement, cases, verify`,
+        nodeId: node.id,
+      });
+    } else if (node.role !== expectedRole) {
+      issues.push({
+        code: "UNSUPPORTED_ROLE",
+        severity: "error",
+        message: `team execution does not support role ${node.role} for node ${node.id}; expected ${expectedRole}`,
+        nodeId: node.id,
+      });
+    }
+  }
+  for (const id of Object.keys(TEAM_SUPPORTED_NODES)) {
+    if (!seen.has(id)) {
+      issues.push({
+        code: "MISSING_NODE",
+        severity: "error",
+        message: `team execution requires node ${id}`,
+      });
+    }
+  }
+  const needsLead = graph.nodes.some((node) => isReadOnlyTeamRole(node.role));
+  const needsMember = graph.nodes.some((node) => !isReadOnlyTeamRole(node.role));
+  if (needsLead && !state.leadAgent) {
+    issues.push({
+      code: "MISSING_LEAD",
+      severity: "error",
+      message:
+        "team execution requires a read-only Lead Agent for analysis/verification nodes; select one with `boss agent select <candidate-id> --role lead`",
+    });
+  }
+  if (needsMember && !state.agent) {
+    issues.push({
+      code: "MISSING_MEMBER",
+      severity: "error",
+      message:
+        "team execution requires a member Agent (executor) for implementation/test nodes; select one with `boss agent select <candidate-id>`",
+    });
+  }
+  return issues;
+};
+
+export interface PermissionPreflightResult {
+  permissionCapabilityVerified: boolean;
+  permissionBlockReason?: string;
+}
+
+/**
+ * 许可岗位的批准能力预检（P0-2 / B2）。
+ *
+ * 单人运行与团队写岗位共用这一条入口：
+ * - 只读岗位不需要许可；
+ * - 写岗位先看节点策略是否允许许可（`allowFileApproval` 或命令清单）；
+ * - 已有与当前 configId/version/profile/identityHash 匹配的 verified 证据
+ *   就直接复用（同一配置的第二岗位不再探测）；
+ * - 没有证据时在受管临时副本做一次一次性拒绝往返，并把证据按身份落盘；
+ * - 探测失败返回明确阻塞原因，由 runSoloAgent 在收到许可请求时立即拒绝并收尾。
+ *
+ * 并发探测对同一身份合并（同一 dataDir + 同一配置身份只起一次探测），
+ * 证据写入由 `recordCapabilityEvidence` 按项目串行合并。
+ */
+const inflightPermissionProbes = new Map<string, Promise<PermissionProbeResult>>();
+
+export async function preflightPermissionCapability(
+  state: ProjectState,
+  agent: SelectedAgent,
+  binding: Pick<
+    RunNodeBinding,
+    "readOnly" | "allowFileApproval" | "approvalOperations"
+  >,
+  options: {
+    permissionProbe?: RunTaskOptions["permissionProbe"];
+    dataDir?: string;
+  } = {},
+): Promise<PermissionPreflightResult> {
+  if (binding.readOnly) {
+    return { permissionCapabilityVerified: true };
+  }
+  const permissionPolicy =
+    binding.allowFileApproval === true ||
+    (binding.approvalOperations?.length ?? 0) > 0;
+  if (!permissionPolicy) {
+    return {
+      permissionCapabilityVerified: false,
+      permissionBlockReason:
+        "node policy does not allow permission approval (allowFileApproval=false and approvalOperations=[])",
+    };
+  }
+  const dataDir = options.dataDir ?? state.dataDir;
+  const config = configFor(agent);
+  if (await hasVerifiedCapabilityFor(config, "permission.native", dataDir)) {
+    return { permissionCapabilityVerified: true };
+  }
+  const probeKey = [
+    path.resolve(dataDir),
+    config.id,
+    config.version ?? "",
+    config.profile ?? "",
+    config.identityHash ?? "",
+  ].join("|");
+  let probePromise = inflightPermissionProbes.get(probeKey);
+  if (!probePromise) {
+    const probeFn = options.permissionProbe ?? probePermissionNative;
+    probePromise = (async () => {
+      const probe = await probeFn({ agent, dataDir });
+      if (probe.ok && probe.evidence) {
+        await recordCapabilityEvidence(
+          dataDir,
+          config,
+          probe.evidence,
+          agent.product,
+        );
+      }
+      return probe;
+    })();
+    inflightPermissionProbes.set(probeKey, probePromise);
+    void probePromise
+      .catch(() => undefined)
+      .finally(() => {
+        if (inflightPermissionProbes.get(probeKey) === probePromise) {
+          inflightPermissionProbes.delete(probeKey);
+        }
+      });
+  }
+  const probe = await probePromise;
+  if (probe.ok && probe.evidence) {
+    return { permissionCapabilityVerified: true };
+  }
+  return {
+    permissionCapabilityVerified: false,
+    permissionBlockReason: `permission.native capability is not verified: ${
+      probe.reason ?? "no native permission round-trip"
+    }`,
+  };
+}
+
 export async function runTask(
   state: ProjectState,
   graphId: string,
@@ -392,13 +597,20 @@ export async function runTask(
   if (graph.state !== "confirmed") {
     throw new Error("task graph must be confirmed before run");
   }
+  const preflight = preflightRun(state, graph);
+  if (preflight.length > 0) {
+    throw new Error(
+      `run preflight failed: ${preflight.map((issue) => issue.message).join("; ")}`,
+    );
+  }
   const runId = `run_${randomUUID()}`;
 
   const seed = options.baseFrom
     ? await seedFromRun(state, options.baseFrom)
     : { seedFiles: [], prerequisites: [] };
   // 多节点图 + 已选 Lead：走真实多成员流程（实现/测试各一次尝试）。
-  if (state.agent && state.leadAgent && graph.nodes.length > 1) {
+  // 预检已保证多节点图不会在缺 Lead 时掉进下面的单人路径。
+  if (graph.nodes.length > 1 && state.agent && state.leadAgent) {
     return runGraphTask(state, graph, runId, { ...options, seed });
   }
   // 用户选定了 Agent：按真实会话跑，不再进入固定的合成待答流程。
@@ -790,6 +1002,19 @@ async function runGraphTask(
     },
     ...(options.onAbort ? { onAbort: options.onAbort } : {}),
     ...(options.portFactory ? { portFactory: options.portFactory } : {}),
+    ...(options.scopeProbe ? { scopeProbe: options.scopeProbe } : {}),
+    permissionPreflight: async (node, agent) => {
+      const binding = bindings[node.id];
+      if (!binding) {
+        return {
+          permissionCapabilityVerified: false,
+          permissionBlockReason: `no node binding for ${node.id}`,
+        };
+      }
+      return preflightPermissionCapability(state, agent, binding, {
+        ...(options.permissionProbe ? { permissionProbe: options.permissionProbe } : {}),
+      });
+    },
   });
 
   run.status =
@@ -919,43 +1144,11 @@ async function runSelectedAgent(
   // 没有就做一次受控许可往返（受管副本里一次性拒绝），成功才持久化证据。
   // 没有已验证的许可能力时不进入 180 秒等待——由 runSoloAgent 直接拒绝并
   // 以 blocked 收尾说明原因。
-  const permissionPolicy =
-    binding.allowFileApproval || binding.approvalOperations.length > 0;
-  let permissionCapabilityVerified = true;
-  let permissionBlockReason: string | undefined;
-  if (!binding.readOnly) {
-    if (!permissionPolicy) {
-      permissionCapabilityVerified = false;
-      permissionBlockReason =
-        "node policy does not allow permission approval (allowFileApproval=false and approvalOperations=[])";
-    } else {
-      const config = configFor(agent);
-      permissionCapabilityVerified = await hasVerifiedCapability(
-        state,
-        config,
-        "permission.native",
-      );
-      if (!permissionCapabilityVerified) {
-        const probe = await (options.permissionProbe ?? probePermissionNative)({
-          agent,
-          dataDir: state.dataDir,
-        });
-        if (probe.ok && probe.evidence) {
-          await recordCapabilityEvidence(
-            state.dataDir,
-            config,
-            probe.evidence,
-            agent.product,
-          );
-          permissionCapabilityVerified = true;
-        } else {
-          permissionBlockReason = `permission.native capability is not verified: ${
-            probe.reason ?? "no native permission round-trip"
-          }`;
-        }
-      }
-    }
-  }
+  const permission = await preflightPermissionCapability(state, agent, binding, {
+    ...(options.permissionProbe ? { permissionProbe: options.permissionProbe } : {}),
+  });
+  const permissionCapabilityVerified = permission.permissionCapabilityVerified;
+  const permissionBlockReason = permission.permissionBlockReason;
 
   // 单节点运行也要登记中止控制器：attempt.stop / run.cancel 只有拿到它
   // 才能真正结束正在跑的会话（此前只给多节点图运行登记，单节点停不下来）。

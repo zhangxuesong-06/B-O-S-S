@@ -172,28 +172,49 @@ const withinScopes = (relative: string, scopes: string[]): boolean => {
   });
 };
 
-/** 从工具的原始输入里提取文件路径（edit/write/patch 都带上）。 */
+/**
+ * 从工具的原始输入里提取文件路径（edit/write/patch 都带上）。
+ *
+ * 相对路径（如 `hello.txt`）没有斜杠，旧过滤会把它丢掉，导致文件许可的
+ * 目标清单为空、越界检查从未执行——只要策略允许就被放行。这里按已知
+ * 路径键提取，不要求字符串里含分隔符；无法解析到目标时由调用方拒绝。
+ */
 const toolPaths = (toolCall: unknown): string[] => {
   const out: string[] = [];
-  const visit = (value: unknown, depth: number): void => {
-    if (depth > 4 || value === null || typeof value !== "object") return;
+  const pathKeys = new Set([
+    "filePath",
+    "file_path",
+    "path",
+    "target",
+    "targetPath",
+    "file",
+    "fileName",
+    "filename",
+  ]);
+  const add = (value: string): void => {
+    const trimmed = value.trim();
+    if (trimmed) out.push(trimmed);
+  };
+  const visit = (value: unknown, depth: number, pathContext: boolean): void => {
+    if (depth > 6 || value === null || value === undefined) return;
     if (Array.isArray(value)) {
-      for (const item of value) visit(item, depth + 1);
+      for (const item of value) {
+        if (pathContext && typeof item === "string") add(item);
+        else visit(item, depth + 1, pathContext);
+      }
       return;
     }
+    if (typeof value !== "object") return;
     for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      if (
-        typeof child === "string" &&
-        ["filePath", "file_path", "path", "target", "targetPath"].includes(key) &&
-        /[\\/]/.test(child)
-      ) {
-        out.push(child);
+      const childIsPath = pathContext || pathKeys.has(key);
+      if (childIsPath && typeof child === "string") {
+        add(child);
       } else {
-        visit(child, depth + 1);
+        visit(child, depth + 1, childIsPath);
       }
     }
   };
-  visit(toolCall, 0);
+  visit(toolCall, 0, false);
   return [...new Set(out)];
 };
 
@@ -495,9 +516,35 @@ export async function runSoloAgent(
         const rawInput = (toolCall.rawInput ?? {}) as Record<string, unknown>;
         const command =
           typeof rawInput.command === "string" ? rawInput.command : null;
+        // 逐请求授权：请求必须匹配节点的审批策略，否则直接拒绝，不交给
+        // 用户——用户没有能力批准一条策略外的请求。文件操作与命令清单分开：
+        // 文件操作要有 allowFileApproval 且非只读；命令要列在
+        // approvalOperations 里。
+        const isFileOperation = command === null || command.trim() === "";
+        const targetPaths = toolPaths(event.payload.toolCall);
+        if (isFileOperation && targetPaths.length === 0) {
+          // 文件许可必须能解析出实际目标，才能核对是否落在写范围内；
+          // 解析不出来的请求不能按"空目标=没越界"放行。
+          view = reduceView(view, {
+            type: "scope.denied",
+            paneId: pane.id,
+            nativeId: request.nativeId,
+            operation: "edit",
+            target: "(unparsed target)",
+            reason: "cannot determine the file target from the permission request",
+            time: now(),
+          });
+          await port.send(session, {
+            kind: "decision",
+            sessionId,
+            request,
+            decision: "deny",
+          });
+          continue;
+        }
         // 写范围之外的请求由宿主直接拒绝，不占用户的审批。
         const scopes = options.writeScopes ?? ["."];
-        const outside = toolPaths(event.payload.toolCall)
+        const outside = targetPaths
           .map((target) =>
             path.isAbsolute(target)
               ? path.relative(prepared.workspace, target)
@@ -541,11 +588,6 @@ export async function runSoloAgent(
           }
           continue;
         }
-        // 逐请求授权：请求必须匹配节点的审批策略，否则直接拒绝，不交给
-        // 用户——用户没有能力批准一条策略外的请求。文件操作与命令清单分开：
-        // 文件操作要有 allowFileApproval 且非只读；命令要列在
-        // approvalOperations 里。
-        const isFileOperation = command === null || command.trim() === "";
         const policyAllows = isFileOperation
           ? options.allowFileApproval === true && !readOnlyScope
           : commandApprovalAllowed(options.approvalOperations, command);
@@ -615,16 +657,26 @@ export async function runSoloAgent(
           }
           throw error;
         }
-        const delivery = await port.send(session, {
-          kind: "decision",
-          sessionId,
-          request,
-          decision,
-        });
-        // 决定写盘只是"已记录"；还要确认它真的交回了原调用。
+        let delivery: { state: string; detail?: string };
+        try {
+          delivery = await port.send(session, {
+            kind: "decision",
+            sessionId,
+            request,
+            decision,
+          });
+        } catch (error) {
+          delivery = {
+            state: "unknown",
+            detail: error instanceof Error ? error.message : String(error),
+          };
+        }
+        // 决定写盘只是"已记录"；还要确认它真的交回了原调用。投递结果
+        // unknown/未确认时只登记为"待核实"，不自动重发决定（重复投递可能让
+        // 同一个原生调用收到两次决定）。
         if (delivery.state !== "delivered") {
           entries(
-            `决定已记录，但未确认交回原调用：${delivery.state}${delivery.detail ? `（${delivery.detail}）` : ""}`,
+            `决定已记录，但未确认交回原调用（待核实）：${delivery.state}${delivery.detail ? `（${delivery.detail}）` : ""}`,
             "result",
             "host",
           );

@@ -788,3 +788,310 @@ test("agent_select_returns_the_full_selected_agent_for_the_cli", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+const b1Agent = (product = "OpenCode") => ({
+  candidateId: product === "Lead" ? "cand_b1_lead" : "cand_b1_member",
+  product,
+  executable: process.execPath,
+  argv: ["-e", "0"],
+  transport: "acp",
+  version: "test",
+  profile: "default",
+  identityHash: `hash_${product}`,
+  selectedAt: now(),
+});
+
+/** 不产生任何事件、立即完成的端口；用来计数"有没有误启动"。 */
+const b1DonePort = () => ({
+  async probe() {
+    return { configId: "cfg_b1", capabilities: {}, scope: null, remainingGaps: [] };
+  },
+  async start(context) {
+    return {
+      sessionId: context.route.sessionId,
+      route: context.route,
+      configId: "cfg_b1",
+      connectionEpoch: 1,
+      nativeSessionId: null,
+      state: "running",
+    };
+  },
+  async send() {
+    return { state: "delivered", request: null, deliveryId: "d", sentAt: now() };
+  },
+  events() {
+    return (async function* empty() {})();
+  },
+  async cancel() {
+    return { state: "delivered", request: null, deliveryId: "d", sentAt: now() };
+  },
+  async resume() {
+    throw new Error("not resumable");
+  },
+  async stop() {
+    return {
+      state: "stopped",
+      exitCode: 0,
+      signal: null,
+      descendantStops: [],
+      evidence: ["fake"],
+      stoppedAt: now(),
+    };
+  },
+  async collect() {
+    return { attemptId: "att", exitCode: 0, finalText: "", artifacts: [], verification: [], completedAt: now() };
+  },
+});
+
+test("team_without_lead_never_runs_first_node", async () => {
+  const { createService } = await import("../dist/backend/service.js");
+  const { createTask, confirmTask, preflightRun } = await import("../dist/cli/tasks.js");
+  const { loadProjectState, saveProjectState } = await import("../dist/cli/settings.js");
+  const dir = await mkdtemp(path.join(testTmpRoot(), "boss-b1-preflight-"));
+  try {
+    const root = path.join(dir, "project");
+    const dataDir = path.join(dir, "data");
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, "readme.md"), "# demo\n", "utf8");
+    const state = await loadProjectState(root, dataDir);
+    const team = await createTask(state, "change-and-verify", "实现 CSV 导出");
+    await confirmTask(state, team.graphId);
+    state.agent = b1Agent();
+    // 成员已选、没有独立 Lead：多节点团队不能让第一个节点掉进单人路径。
+    await saveProjectState(state);
+
+    let starts = 0;
+    const service = createService({
+      root,
+      dataDir,
+      now,
+      runPortFactory: () => {
+        starts += 1;
+        return b1DonePort();
+      },
+      permissionProbe: async () => ({ ok: false, reason: "not needed in preflight test" }),
+    });
+    const projectId = (await service.snapshot()).projectId;
+    const startedAt = Date.now();
+    const noLead = await service.submit({
+      commandId: "b1_team_no_lead",
+      type: "run.start",
+      projectId,
+      payload: { graphId: team.graphId, baseFrom: null },
+    });
+    assert.equal(noLead.status, "failed", noLead.detail ?? "");
+    assert.equal(starts, 0, "preflight failure must not start any port");
+    assert.match(noLead.detail, /Lead/);
+    assert.ok(Date.now() - startedAt < 1_500, "preflight failure must return promptly");
+    const afterNoLead = JSON.parse(await readFile(path.join(dataDir, "project.json"), "utf8"));
+    assert.equal(Object.keys(afterNoLead.runs).length, 0, "no run may be registered on preflight failure");
+    assert.ok(afterNoLead.graphs[team.graphId], "the confirmed graph must be preserved");
+
+    // 只选 Lead、没有成员（执行器）：同样不启动，说明缺执行器。
+    state.agent = undefined;
+    state.leadAgent = b1Agent("Lead");
+    await saveProjectState(state);
+    const leadOnly = await service.submit({
+      commandId: "b1_team_lead_only",
+      type: "run.start",
+      projectId,
+      payload: { graphId: team.graphId, baseFrom: null },
+    });
+    assert.equal(leadOnly.status, "failed");
+    assert.equal(starts, 0);
+    assert.match(leadOnly.detail, /member Agent \(executor\)/i);
+
+    // 文献图的节点不在团队执行器支持列表里：保存/确认可以，执行前明确指出不支持的节点。
+    state.agent = b1Agent();
+    state.leadAgent = b1Agent("Lead");
+    const literature = await createTask(state, "literature", "整理一份文献综述");
+    await confirmTask(state, literature.graphId);
+    await saveProjectState(state);
+    const unsupported = await service.submit({
+      commandId: "b1_literature",
+      type: "run.start",
+      projectId,
+      payload: { graphId: literature.graphId, baseFrom: null },
+    });
+    assert.equal(unsupported.status, "failed");
+    assert.equal(starts, 0);
+    assert.match(unsupported.detail, /does not support node retrieve-a/);
+    assert.ok(
+      JSON.parse(await readFile(path.join(dataDir, "project.json"), "utf8")).graphs[literature.graphId],
+      "an unsupported graph must remain saved for viewing",
+    );
+
+    // 空图：明确报没有节点。
+    state.graphs.tg_empty = {
+      ...state.graphs[team.graphId],
+      graphId: "tg_empty",
+      nodes: [],
+      edges: [],
+    };
+    await saveProjectState(state);
+    const emptyGraph = await service.submit({
+      commandId: "b1_empty_graph",
+      type: "run.start",
+      projectId,
+      payload: { graphId: "tg_empty", baseFrom: null },
+    });
+    assert.equal(emptyGraph.status, "failed");
+    assert.equal(starts, 0);
+    assert.match(emptyGraph.detail, /no nodes to run/);
+
+    // 空配置（成员和 Lead 都没选）：不启动端口，走合成引导并明确标为 synthetic，
+    // 不把演示/引导结果算作正式执行。
+    state.agent = undefined;
+    state.leadAgent = undefined;
+    await saveProjectState(state);
+    const guidance = await service.submit({
+      commandId: "b1_no_personnel",
+      type: "run.start",
+      projectId,
+      payload: { graphId: team.graphId, baseFrom: null },
+    });
+    assert.equal(guidance.status, "completed", guidance.detail ?? "");
+    assert.equal(starts, 0);
+    const guidanceSnapshot = await service.snapshot({ runId: guidance.result.runId });
+    assert.equal(guidanceSnapshot.run.mode, "synthetic");
+    assert.equal(guidanceSnapshot.run.status, "awaiting_user");
+    assert.match(guidanceSnapshot.run.reason, /尚未选择 Agent/);
+    await service.drain();
+
+    // 合法的单节点任务：仍然走单人路径，只启动一个端口。
+    state.agent = b1Agent();
+    const single = await createTask(state, "single-edit", "只改一处文档");
+    await confirmTask(state, single.graphId);
+    await saveProjectState(state);
+    let singleStarts = 0;
+    const singleService = createService({
+      root,
+      dataDir,
+      now,
+      runPortFactory: () => {
+        singleStarts += 1;
+        return b1DonePort();
+      },
+      permissionProbe: async () => ({ ok: false, reason: "test" }),
+    });
+    const singleReceipt = await singleService.submit({
+      commandId: "b1_single_ok",
+      type: "run.start",
+      projectId,
+      payload: { graphId: single.graphId, baseFrom: null },
+    });
+    assert.equal(singleReceipt.status, "completed", singleReceipt.detail ?? "");
+    await singleService.drain();
+    assert.equal(singleStarts, 1);
+
+    // 显式夹具入口：即使只选了 Lead，BOSS_TEAM_FAKE=1 时预检放行（测试入口）。
+    const fixtureState = { ...state, agent: undefined, leadAgent: b1Agent("Lead") };
+    const previousFake = process.env.BOSS_TEAM_FAKE;
+    process.env.BOSS_TEAM_FAKE = "1";
+    try {
+      assert.deepEqual(preflightRun(fixtureState, state.graphs[team.graphId]), []);
+    } finally {
+      if (previousFake === undefined) delete process.env.BOSS_TEAM_FAKE;
+      else process.env.BOSS_TEAM_FAKE = previousFake;
+    }
+    assert.ok(preflightRun(fixtureState, state.graphs[team.graphId]).length > 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run_start_failure_before_and_after_started_reports_the_new_run_only", async () => {
+  const { createService } = await import("../dist/backend/service.js");
+  const { EventStream } = await import("../dist/backend/event-stream.js");
+  const { createTask, confirmTask } = await import("../dist/cli/tasks.js");
+  const { loadProjectState, saveProjectState } = await import("../dist/cli/settings.js");
+  const dir = await mkdtemp(path.join(testTmpRoot(), "boss-b1-failure-"));
+  try {
+    const root = path.join(dir, "project");
+    const dataDir = path.join(dir, "data");
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, "readme.md"), "# demo\n", "utf8");
+    const state = await loadProjectState(root, dataDir);
+    const single = await createTask(state, "single-edit", "只改一处文档");
+    await confirmTask(state, single.graphId);
+    state.agent = b1Agent();
+    // 预先存在一条同图的旧运行：新运行失败时不得把旧运行误报成失败。
+    state.runs["run_old"] = {
+      runId: "run_old",
+      graphId: single.graphId,
+      revision: single.revision,
+      status: "failed",
+      reason: "old failure",
+      pendingRequests: [],
+      createdAt: "2020-01-01T00:00:00.000Z",
+      mode: "live",
+    };
+    await saveProjectState(state);
+
+    const events = new EventStream({ now });
+    const service = createService({
+      root,
+      dataDir,
+      now,
+      events,
+      permissionProbe: async () => ({ ok: false, reason: "test" }),
+    });
+    const projectId = (await service.snapshot()).projectId;
+
+    // onStarted 之前的异常：baseFrom 指向不存在的运行，必须立刻返回具体原因，
+    // 不能等到 5 秒兜底超时，也不能登记新运行。
+    const beforeStart = Date.now();
+    const seededFailure = await service.submit({
+      commandId: "b1_bad_base",
+      type: "run.start",
+      projectId,
+      payload: { graphId: single.graphId, baseFrom: "run_missing" },
+    });
+    assert.equal(seededFailure.status, "failed");
+    assert.match(seededFailure.detail, /has no delivery preview/);
+    assert.ok(Date.now() - beforeStart < 1_500, "pre-start failure must not wait for the timeout");
+    const diskAfterSeed = JSON.parse(await readFile(path.join(dataDir, "project.json"), "utf8"));
+    assert.deepEqual(Object.keys(diskAfterSeed.runs), ["run_old"]);
+
+    // onStarted 之后的异常：探针抛错。运行要落盘为 failed、清空待决、注销
+    // 控制器，并用这次新运行的 runId 发终态；旧运行保持原样。
+    const exploding = createService({
+      root,
+      dataDir,
+      now,
+      events,
+      permissionProbe: async () => {
+        throw new Error("probe exploded after start");
+      },
+    });
+    const receipt = await exploding.submit({
+      commandId: "b1_post_start_error",
+      type: "run.start",
+      projectId,
+      payload: { graphId: single.graphId, baseFrom: null },
+    });
+    // 已经启动过的运行：命令回执是“已启动”，后续异常走 run.finished。
+    assert.equal(receipt.status, "completed", receipt.detail ?? "");
+    await exploding.drain();
+    const disk = JSON.parse(await readFile(path.join(dataDir, "project.json"), "utf8"));
+    const failedRun = Object.values(disk.runs).find((run) => run.runId !== "run_old");
+    assert.ok(failedRun, "the new run must have been registered before failing");
+    assert.equal(failedRun.status, "failed");
+    assert.match(failedRun.reason, /probe exploded after start/);
+    assert.deepEqual(failedRun.pendingRequests, []);
+    assert.ok(
+      (failedRun.nodeResults ?? []).some((item) => item.nodeId === "edit" && item.status === "failed"),
+      "the node must be persisted as failed",
+    );
+    assert.equal(disk.runs.run_old.status, "failed");
+    assert.equal(disk.runs.run_old.reason, "old failure");
+    const finishedEvents = events
+      .snapshotBuffer()
+      .filter((event) => event.kind === "run.finished" && event.payload.reason === "probe exploded after start");
+    assert.equal(finishedEvents.length, 1);
+    assert.equal(finishedEvents[0].payload.runId, failedRun.runId);
+    assert.notEqual(finishedEvents[0].payload.runId, "run_old");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

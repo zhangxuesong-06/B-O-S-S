@@ -68,6 +68,16 @@ export async function loadEvidenceFile(
 }
 
 /**
+ * 按数据目录串行化证据写入。
+ *
+ * 两个成员/两个节点并发探测不同配置时，各自读-改-写同一个
+ * capability-evidence.json 会丢更新（后写者用旧内容覆盖先写者）。写入
+ * 必须排队，合并时还要按身份判断是否继承旧能力；否则换版本/指纹后旧证据
+ * 会被新配置继承。
+ */
+const evidenceWriteQueues = new Map<string, Promise<unknown>>();
+
+/**
  * 记录一次现场验证出的能力证据，并立即用 `assess` 得到可用的能力集。
  *
  * 同一 configId + 同一身份（version/profile/identityHash）的多次记录合并
@@ -80,36 +90,49 @@ export async function recordCapabilityEvidence(
   evidence: ProbeEvidence,
   product = "",
 ): Promise<ConfigAssessment> {
-  const file = await loadEvidenceFile(dataDir);
-  const existing = file.records[config.id];
-  const sameIdentity =
-    existing !== undefined &&
-    existing.version === config.version &&
-    existing.profile === config.profile &&
-    existing.identityHash === config.identityHash;
-  const capabilities: ProbeEvidence["capabilities"] = sameIdentity
-    ? { ...existing.evidence.capabilities }
-    : {};
-  for (const [name, claim] of Object.entries(evidence.capabilities)) {
-    if (claim) capabilities[name as keyof typeof capabilities] = claim;
+  const key = path.resolve(dataDir);
+  const previous = evidenceWriteQueues.get(key) ?? Promise.resolve();
+  const run = previous.catch(() => undefined).then(async () => {
+    const file = await loadEvidenceFile(dataDir);
+    const existing = file.records[config.id];
+    const sameIdentity =
+      existing !== undefined &&
+      existing.version === config.version &&
+      existing.profile === config.profile &&
+      existing.identityHash === config.identityHash;
+    const capabilities: ProbeEvidence["capabilities"] = sameIdentity
+      ? { ...existing.evidence.capabilities }
+      : {};
+    for (const [name, claim] of Object.entries(evidence.capabilities)) {
+      if (claim) capabilities[name as keyof typeof capabilities] = claim;
+    }
+    const mergedEvidence: ProbeEvidence = { ...evidence, capabilities };
+    file.records[config.id] = {
+      configId: config.id,
+      version: config.version,
+      profile: config.profile,
+      identityHash: config.identityHash ?? "",
+      executable: config.executable,
+      product: product || existing?.product || "",
+      evidence: mergedEvidence,
+      recordedAt: new Date().toISOString(),
+    };
+    await mkdir(dataDir, { recursive: true });
+    const target = capabilityEvidencePath(dataDir);
+    const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(temp, `${JSON.stringify(file, null, 2)}\n`, "utf8");
+    await rename(temp, target);
+    return assess(config, mergedEvidence);
+  });
+  const tracked = run.catch(() => undefined);
+  evidenceWriteQueues.set(key, tracked);
+  try {
+    return await run;
+  } finally {
+    if (evidenceWriteQueues.get(key) === tracked) {
+      evidenceWriteQueues.delete(key);
+    }
   }
-  const mergedEvidence: ProbeEvidence = { ...evidence, capabilities };
-  file.records[config.id] = {
-    configId: config.id,
-    version: config.version,
-    profile: config.profile,
-    identityHash: config.identityHash ?? "",
-    executable: config.executable,
-    product: product || existing?.product || "",
-    evidence: mergedEvidence,
-    recordedAt: new Date().toISOString(),
-  };
-  await mkdir(dataDir, { recursive: true });
-  const target = capabilityEvidencePath(dataDir);
-  const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temp, `${JSON.stringify(file, null, 2)}\n`, "utf8");
-  await rename(temp, target);
-  return assess(config, mergedEvidence);
 }
 
 /**
@@ -133,6 +156,22 @@ export async function loadCapabilityAssessments(
     byConfigId.set(config.id, assess(config, record.evidence));
   }
   return [...byConfigId.values()];
+}
+
+/** 按配置身份直接查某条能力是否仍为 verified（不依赖 state 里选中的是哪个 Agent）。 */
+export async function hasVerifiedCapabilityFor(
+  config: LaunchConfig,
+  capability: string,
+  dataDir: string,
+): Promise<boolean> {
+  const file = await loadEvidenceFile(dataDir);
+  const record = file.records[config.id];
+  if (!record) return false;
+  const assessment = assess(config, record.evidence);
+  const stateValue =
+    assessment.capabilities[capability as keyof CapabilitySet["capabilities"]]
+      ?.state;
+  return stateValue === "verified";
 }
 
 /** 查某个配置当前是否已有一条 verified 的能力（重评估之后）。 */

@@ -39,6 +39,7 @@ import {
   createTask,
   decideRun,
   deliverRun,
+  preflightRun,
   runTask,
 } from "../cli/tasks.js";
 import { addManualAgent, importPreferences, writePreferences } from "../cli/preferences.js";
@@ -206,6 +207,10 @@ export interface ServiceOptions extends Partial<ServiceDeps> {
   runPortFactory?: (config: LaunchConfig) => RuntimePort;
   /** 测试注入的候选发现（缺省走真实 `discoverAgents()`）。 */
   discoverCandidates?: () => Promise<Candidate[]>;
+  /** 测试注入的许可往返探测；与 `RunTaskOptions.permissionProbe` 同义。 */
+  permissionProbe?: import("../cli/tasks.js").RunTaskOptions["permissionProbe"];
+  /** 测试注入的写边界探测；与 `RunTaskOptions.scopeProbe` 同义。 */
+  scopeProbe?: import("../cli/tasks.js").RunTaskOptions["scopeProbe"];
 }
 
 /**
@@ -226,6 +231,8 @@ export class BackendService {
   readonly #terminalHost: TerminalHost | undefined;
   readonly #runPortFactory: ServiceOptions["runPortFactory"];
   readonly #discoverCandidates: ServiceOptions["discoverCandidates"];
+  readonly #permissionProbe: ServiceOptions["permissionProbe"];
+  readonly #scopeProbe: ServiceOptions["scopeProbe"];
   /** 派发是串行的：同一时刻只执行一条命令，避免两个决定交错写状态文件。 */
   #queue: Promise<unknown> = Promise.resolve();
   /**
@@ -284,6 +291,8 @@ export class BackendService {
     this.#terminalHost = options.terminalHost;
     this.#runPortFactory = options.runPortFactory;
     this.#discoverCandidates = options.discoverCandidates;
+    this.#permissionProbe = options.permissionProbe;
+    this.#scopeProbe = options.scopeProbe;
   }
 
   /** 把一条已登记的回执写盘（没有保存目录时什么也不做）。 */
@@ -650,27 +659,46 @@ export class BackendService {
         if (graph.state !== "confirmed") {
           throw new Error("task graph must be confirmed before run");
         }
+        // 启动预检失败要立刻返回具体原因（缺 Lead、缺执行器、不支持的节点），
+        // 不登记运行、不启动端口，也不进入后台等待超时。
+        const preflightIssues = preflightRun(state, graph);
+        if (preflightIssues.length > 0) {
+          throw new Error(
+            `run preflight failed: ${preflightIssues
+              .map((issue) => issue.message)
+              .join("; ")}`,
+          );
+        }
         // `runTask` 是阻塞调用：它要等整个运行结束才返回。客户端需要的是
         // "运行已启动、这是 runId"，所以这里把它放到后台，等 `onStarted`
         // 交出 runId 就先回执，运行继续在后台跑。
         //
-        // `onStarted` 在四个运行入口里都发生在**登记运行之后、第一个 Agent
-        // 进程启动之前**，所以它给出的 runId 一定属于这次运行，而且此时
-        // 快照里已经能看到它了。
-        // 先声明再建 promise：`runTask` 可能同步触发 `onStarted`，那时
-        // resolveRunId 必须已经赋值，否则是 TDZ 错误（"Cannot access
-        // before initialization"）。
-        let resolveRunId: (runId: string) => void = () => undefined;
-        const runIdPromise = new Promise<string>((resolve) => {
-          resolveRunId = resolve;
+        // 启动信号要区分两种结果：`onStarted` 前就失败（例如预检外的参数
+        // 错误、baseFrom 不存在）必须立刻返回那个具体原因，不能干等 5 秒；
+        // `onStarted` 后的异常则要先把这次运行的终态落盘、清掉待决与中止
+        // 控制器，再用这次运行自己的 runId 发 `run.finished`。
+        type StartSignal =
+          | { kind: "started"; runId: string }
+          | { kind: "failed"; error: Error };
+        let settleStart: (signal: StartSignal) => void = () => undefined;
+        const startSignal = new Promise<StartSignal>((resolve) => {
+          settleStart = resolve;
         });
-        // 回调里拿不到运行编号（`runTask` 内部生成），但 `onAbort` 需要它做
-        // 索引的一部分。`onStarted` 一定先于任何节点启动，所以这里赋的值在
-        // 节点跑起来时已经有效。
+        let startSettled = false;
+        const signalStart = (signal: StartSignal): void => {
+          if (startSettled) return;
+          startSettled = true;
+          settleStart(signal);
+        };
+        // 回调里拿不到运行编号（`runTask` 内部生成），但 `onAbort` / `onNode`
+        // 需要它做索引与事件归属。`onStarted` 一定先于任何节点启动，所以这里
+        // 赋的值在节点跑起来时已经有效。
         const runIdRef: { value: string | null } = { value: null };
         const background = runTask(state, graphId, {
           ...(typeof payload.baseFrom === "string" ? { baseFrom: payload.baseFrom } : {}),
           ...(this.#runPortFactory ? { portFactory: this.#runPortFactory } : {}),
+          ...(this.#permissionProbe ? { permissionProbe: this.#permissionProbe } : {}),
+          ...(this.#scopeProbe ? { scopeProbe: this.#scopeProbe } : {}),
           onStarted: (run) => {
             events?.appendOne(
               runEvent("run.started", projectId, {
@@ -681,12 +709,12 @@ export class BackendService {
               }),
             );
             runIdRef.value = run.runId;
-            resolveRunId(run.runId);
+            signalStart({ kind: "started", runId: run.runId });
           },
           onNode: (nodeId, status) => {
             events?.appendOne(
               runEvent("node.status", projectId, {
-                runId: this.#runIdOf(state, graphId),
+                runId: runIdRef.value ?? this.#runIdOf(state, graphId),
                 nodeId,
                 status,
               }),
@@ -734,33 +762,98 @@ export class BackendService {
             );
             return finished;
           })
-          .catch((error: unknown) => {
+          .catch(async (error: unknown) => {
             // 后台失败不能变成未处理的 rejection——那会杀掉进程。
-            const message = error instanceof Error ? error.message : String(error);
-            events?.appendOne(
-              runEvent("run.finished", projectId, {
-                runId: this.#runIdOf(state, graphId),
-                status: "failed",
-                reason: message,
-              }),
-            );
+            const message =
+              error instanceof Error ? error.message : String(error);
+            const capturedRunId = runIdRef.value;
+            if (capturedRunId) {
+              // 已登记的运行要把终态落盘：只标内存里的 state 不够——服务
+              // 命令每次从 project.json 重读；同时失效待决、注销控制器，并
+              // 用**这次**运行的 runId 发终态（不能用"同图最近一次运行"，
+              // 否则旧运行会被误报失败）。
+              try {
+                const latest = await this.#deps.loadState(
+                  this.#root,
+                  this.#dataDir,
+                );
+                const target = latest.runs[capturedRunId];
+                if (target) {
+                  if (
+                    target.status === "running" ||
+                    target.status === "awaiting_user"
+                  ) {
+                    target.status = "failed";
+                    target.reason = message;
+                  }
+                  target.pendingRequests = [];
+                  const targetGraph = latest.graphs[target.graphId];
+                  if (targetGraph) {
+                    const results = new Map(
+                      (target.nodeResults ?? []).map((item) => [
+                        item.nodeId,
+                        { ...item },
+                      ]),
+                    );
+                    for (const node of targetGraph.nodes) {
+                      const current = results.get(node.id);
+                      if (
+                        !current ||
+                        current.status === "running" ||
+                        current.status === "waiting" ||
+                        current.status === "pending"
+                      ) {
+                        results.set(node.id, {
+                          nodeId: node.id,
+                          status: "failed",
+                          reason: message,
+                        });
+                      }
+                    }
+                    target.nodeResults = [...results.values()];
+                  }
+                  await this.#deps.saveState(latest);
+                }
+              } catch {
+                // 落盘失败不改变本次终态事件；内存状态仍会反映失败。
+                const fallback = state.runs[capturedRunId];
+                if (fallback) {
+                  fallback.status = "failed";
+                  fallback.reason = message;
+                  fallback.pendingRequests = [];
+                }
+              }
+              for (const key of [...this.#aborts.keys()]) {
+                if (key.startsWith(`${capturedRunId}:`)) this.#aborts.delete(key);
+              }
+              events?.appendOne(
+                runEvent("run.finished", projectId, {
+                  runId: capturedRunId,
+                  status: "failed",
+                  reason: message,
+                }),
+              );
+            }
+            signalStart({ kind: "failed", error: new Error(message) });
           });
         // 不 await：让它在后台跑。但记下来，服务关闭时可以等它。
         this.#background.add(background);
         void background.finally(() => this.#background.delete(background));
 
-        // 等 runId 交出来，但设上限：若运行在校验阶段就失败（图未确认等），
-        // `onStarted` 不会触发，这时要如实回报失败而不是一直挂着。
-        const runId = await Promise.race([
-          runIdPromise,
+        // 等启动信号；超时只作为最后的兜底（正常失败会立即给出原因）。
+        const outcome = await Promise.race([
+          startSignal,
           new Promise<null>((resolve) => setTimeout(() => resolve(null), 5_000)),
         ]);
-        if (runId === null) {
-          throw new Error("run did not start: the graph may not be confirmed, or no agent is selected");
+        if (outcome === null) {
+          throw new Error(
+            "run did not start: the graph may not be confirmed, or no agent is selected",
+          );
         }
+        if (outcome.kind === "failed") throw outcome.error;
         return {
           result: {
-            runId,
+            runId: outcome.runId,
             graphId,
             status: "running",
             /** 运行在后台继续；客户端从 runId 之后订阅事件。 */
@@ -1243,6 +1336,10 @@ export const createService = (options: {
   runPortFactory?: (config: LaunchConfig) => RuntimePort;
   /** 测试/集成注入的候选发现；生产不传（真实扫描本机）。 */
   discoverCandidates?: () => Promise<Candidate[]>;
+  /** 测试/集成注入的许可往返探测；生产不传（真实探测）。 */
+  permissionProbe?: import("../cli/tasks.js").RunTaskOptions["permissionProbe"];
+  /** 测试/集成注入的写边界探测；生产不传（真实探测）。 */
+  scopeProbe?: import("../cli/tasks.js").RunTaskOptions["scopeProbe"];
   now?: () => string;
 }): BackendService => {
   const events =
@@ -1272,6 +1369,8 @@ export const createService = (options: {
     terminalHost,
     ...(options.runPortFactory ? { runPortFactory: options.runPortFactory } : {}),
     ...(options.discoverCandidates ? { discoverCandidates: options.discoverCandidates } : {}),
+    ...(options.permissionProbe ? { permissionProbe: options.permissionProbe } : {}),
+    ...(options.scopeProbe ? { scopeProbe: options.scopeProbe } : {}),
     snapshot: snapshotSource({
       root: options.root,
       dataDir,
