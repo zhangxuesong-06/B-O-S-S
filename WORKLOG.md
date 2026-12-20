@@ -40,6 +40,20 @@
 
 ## 工作记录
 
+### 2026-12-20 — F3 双进程验收全绿（前端回报 FROM-FRONTEND-2026-12-20b）
+
+- 前端已拣选 `6bb194d` → `2ac7b39`、`b809066` → `6be9e96` 并推送；拣后 `src/cli/settings.ts` 与
+  `test/backend-service-dispatch.test.mjs` 与 `6bb194d` 逐字相同，WORKLOG 冲突为纯插入。
+- **F3 双进程验收 8/8 全绿，连跑四次一致**：A 侧 `streams(自己的 runId)=true`、批准回执
+  `completed`（`approve recorded`）、端口收到决定 1 条、终态 `completed`/无 reason/待决 0；
+  B 侧独立进程 `streams(runId)=false`、看到工具事件 `{"tool":"write","target":"readme.md"}`、
+  看到完整待决引用（`nativeId: f3-permit-1`）、看到目标 runId 后才放行 A、决定后
+  `sawDecision:true` 且 `finalPending:0`、终态 `completed`/`timedOut:false`。
+- 修复前后直接对照：同一脚本修复前 4 次中 3 次 A `failed`（`EPERM rename`）；修复后 4/4
+  `completed`。证据：`E:oss-backups3-dual-evidence-after-fix\`。
+- 前端全量（含后端新增的 `project_state_save_retries_while_a_reader_holds_the_file`）：
+  **491 项 476 通过 / 0 失败 / 15 跳过**。F3 关闭；前端继续 F4，后端无新增待办。
+
 ### 2026-12-20 — F3 双进程验收暴露的 project.json rename 竞争（`6bb194d`，回应 FROM-FRONTEND-2026-12-20a）
 
 - **根因**：前端 A/B 双进程验收中 A 的 `saveProjectState` 在 Windows 上报 `EPERM rename`；
