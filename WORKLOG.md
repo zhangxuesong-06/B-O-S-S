@@ -40,6 +40,38 @@
 
 ## 工作记录
 
+### 2026-12-20 — B5 多成员并发前的请求隔离、重试身份与决定锁（`c7b4956`，附 `b4ce060`）
+
+- **重试与版本身份（`c7b4956`）**：`solo-run` 接收并在 Assignment/Route/`start.plan` 中使用真实确认图引用
+  `{ graphId, revision, hash }`、节点输入 `inputArtifactIds`、权限档、独立 `tempDir`（缺省保留独立场景
+  夹具身份）；`graph-team` 导出 `attemptRouteFor(revision,nodeId,ordinal)`，首次执行保留确定性身份
+  `att_<node>_<rev>` / `sess_<node>_<rev>`，同一节点重试获得新尝试号/会话号。`runGraphTask` 与
+  `runGraphTeam` 共用该分配器；重试前通过 `onAttemptRoute` 更新并持久化绑定（`bindings[nodeId]`），
+  `attemptHistory` 保留历史尝试；读模型 fallback 优先使用绑定的真实身份，`node.attemptIds` 并入历史。
+  `graph-team` 在 `finally` 中按尝试号注销中止控制器，异常不遗留句柄。
+- **按尝试维护待决**：新增 `AttemptPendingTracker`，按 `route.attemptId` 分别保存待决、空数组只清该尝试、
+  聚合所有活跃尝试；`runGraphTask` 不再在 `onNode(running)` 清空整个 `pendingRequests`，运行状态按
+  聚合结果决定 `awaiting_user/running`。`runGraphTeam.onPending` 支持新 `(route,pending)` 形式并按函数
+  参数个数兼容旧 `(pending)` 单节点回调；尝试结束（含异常/中止）只清理自己的待决。
+- **跨进程决定与冲突（`c7b4956`）**：`recordSoloPermit/Answer`、`appendSoloDecision` 在同一文件锁
+  （`<file>.lock`，独占创建+过期清理+等待上限）内读改写，并改同目录唯一临时文件原子替换；
+  `decideRun/answerRun` 每条按请求寻址的决定先通过 SQLite `openStore`（运行目录 `requests.db`）
+  `reserveRequest + decideOnce` 登记占用：相同答案重放返回原结果且不重复投递，相异答案报冲突，
+  已关闭/过期拒绝；写决定文件前 `markOutboxSent`、成功后 `markOutboxConfirmed`，中途失败保留 sent
+  供恢复按待核实处理。
+- **停止句柄按尝试定位**：服务 `#aborts` 键改为 `runId:nodeId:attemptId`，`attempt.stop` 精确查找；
+  旧尝试号被拒绝（`late stop refused` / 过期尝试），不落同节点新尝试；运行属主是其他存活进程时
+  明确返回跨进程控制通道不可用，属主已退出时单独报告；`run.cancel` 仍按运行前缀停止全部尝试。
+- **附带修复（`b4ce060`）**：视图写入器在 Windows 上对目标文件短暂被占用时的 rename 偶发
+  EPERM/EBUSY/EACCES 做短重试，避免把好视图误记为写入失败。
+- **测试与反证**：B5 验收套件（run-identity / request-addressing / attempt-stop / run-control /
+  scope-quota-runtime / team-decisions / T08）共 **31 项全通过**；新增 `revision_two_and_retry_get_new_routes`、
+  `clearing_b_keeps_a_pending`、`cross_process_decision_writes_do_not_lose_updates`、
+  `decide_run_registers_conflicts_and_returns_the_original_same_answer`、`late_stop_cannot_target_new_attempt`。
+  回归 `backend-service/dispatch/capability-evidence/T14` 106 项（105 通过/1 跳过）、`T24+scope-gate` 17 项全通过。
+  反证：将重试 ordinal 固定为 1、`attempt.stop` 退回按 `runId:nodeId` 找键后，两项目标测试均变红；
+  恢复后 `sha256sum -c` 一致并重编译。
+
 ### 2026-12-20 — B3 配置一次保存与 B4 运行持续观察（`da7c3c1`、`7ce5465`）
 
 - **B3 `project.configure`（`da7c3c1`）**：新增契约 `AgentChoice { candidateId, model: string | null }` 与命令
