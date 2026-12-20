@@ -493,13 +493,43 @@ const assertGraph = (value: unknown, path: string): TaskGraphSnapshot | null => 
     nodes: requiredArray(record.nodes, `${path}.nodes`).map((item, index) => {
       const at = `${path}.nodes[${index}]`;
       const node = requiredRecord(item, at);
-      return {
+      const out: GraphNodeSnapshot = {
         nodeId: stringField(node, "nodeId", at),
         title: stringField(node, "title", at),
         role: stringField(node, "role", at),
         readScopes: stringList(node.readScopes, `${at}.readScopes`),
         writeScopes: stringList(node.writeScopes, `${at}.writeScopes`),
       };
+      if (node.inputs !== undefined) out.inputs = stringList(node.inputs, `${at}.inputs`);
+      if (node.outputs !== undefined) out.outputs = stringList(node.outputs, `${at}.outputs`);
+      if (node.acceptance !== undefined) out.acceptance = stringList(node.acceptance, `${at}.acceptance`);
+      if (node.approvalOperations !== undefined) {
+        out.approvalOperations = stringList(node.approvalOperations, `${at}.approvalOperations`);
+      }
+      if (node.allowFileApproval !== undefined) {
+        out.allowFileApproval = requiredBoolean(node.allowFileApproval, `${at}.allowFileApproval`);
+      }
+      if (node.permissionProfile !== undefined) {
+        out.permissionProfile = stringField(node, "permissionProfile", at);
+      }
+      if (node.workspacePolicy !== undefined) {
+        out.workspacePolicy = stringField(node, "workspacePolicy", at);
+      }
+      if (node.tempDir !== undefined) out.tempDir = stringField(node, "tempDir", at);
+      if (node.owner !== undefined) out.owner = nullableString(node.owner, `${at}.owner`);
+      if (node.suggestedConfig !== undefined) {
+        if (node.suggestedConfig === null) out.suggestedConfig = null;
+        else {
+          const cfg = requiredRecord(node.suggestedConfig, `${at}.suggestedConfig`);
+          out.suggestedConfig = {
+            configId: stringField(cfg, "configId", `${at}.suggestedConfig`),
+            agentId: stringField(cfg, "agentId", `${at}.suggestedConfig`),
+            product: stringField(cfg, "product", `${at}.suggestedConfig`),
+            model: nullableString(cfg.model, `${at}.suggestedConfig.model`),
+          };
+        }
+      }
+      return out;
     }),
     edges: requiredArray(record.edges, `${path}.edges`).map((item, index) => {
       const at = `${path}.edges[${index}]`;
@@ -517,6 +547,43 @@ const assertGraph = (value: unknown, path: string): TaskGraphSnapshot | null => 
       assertGraphIssue(item, `${path}.issues[${index}]`),
     ),
   };
+  if (record.preview !== undefined) {
+    const preview = requiredRecord(record.preview, `${path}.preview`);
+    const at = `${path}.preview`;
+    graph.preview = {
+      mode: stringField(preview, "mode", at),
+      nodeCount: requiredInteger(preview.nodeCount, `${at}.nodeCount`, 0),
+      reasons: stringList(preview.reasons, `${at}.reasons`),
+      requiresConfirmation: requiredBoolean(preview.requiresConfirmation, `${at}.requiresConfirmation`),
+      clarifications: stringList(preview.clarifications, `${at}.clarifications`),
+    };
+  }
+  if (record.delegation !== undefined) {
+    const delegation = requiredRecord(record.delegation, `${path}.delegation`);
+    const at = `${path}.delegation`;
+    graph.delegation = {
+      mode: oneOf(delegation.mode, `${at}.mode`, "ERR_TYPE", ["auto", "required", "lead-only"] as const),
+      minimumWorkers: requiredInteger(delegation.minimumWorkers, `${at}.minimumWorkers`, 0),
+      workerNodes: stringList(delegation.workerNodes, `${at}.workerNodes`),
+      distinctOwners: requiredArray(delegation.distinctOwners, `${at}.distinctOwners`).map((item, index) =>
+        stringList(item, `${at}.distinctOwners[${index}]`),
+      ),
+    };
+  }
+  if (record.finalAcceptance !== undefined) {
+    const finalAcceptance = requiredRecord(record.finalAcceptance, `${path}.finalAcceptance`);
+    const at = `${path}.finalAcceptance`;
+    graph.finalAcceptance = {
+      mode: oneOf(finalAcceptance.mode, `${at}.mode`, "ERR_TYPE", ["user", "auto"] as const),
+      requiredEvidence: stringList(finalAcceptance.requiredEvidence, `${at}.requiredEvidence`),
+    };
+  }
+  if (record.requiresIndependentReview !== undefined) {
+    graph.requiresIndependentReview = requiredBoolean(
+      record.requiresIndependentReview,
+      `${path}.requiresIndependentReview`,
+    );
+  }
   // 关系图必须能画出来：节点编号唯一，每条边的两端都是图里真实存在的节点。
   const seen = new Set<string>();
   graph.nodes.forEach((node, index) => {
@@ -2006,18 +2073,63 @@ const checkAgentAdd: PayloadCheck<"agent.add"> = (payload) => ({
 const checkAgentModels: PayloadCheck<"agent.models"> = (payload) => ({
   candidateId: nonEmpty(payload.candidateId, "payload.candidateId"),
 });
-const checkTaskCreate: PayloadCheck<"task.create"> = (payload) => ({
-  template: oneOf(payload.template, "payload.template", "ERR_TYPE", [
-    "single-edit",
-    "literature",
-    "change-and-verify",
-  ] as const),
-  goal: nonEmpty(payload.goal, "payload.goal"),
-});
-const checkGraphRevision: SharedPayloadCheck<"task.update" | "task.confirm"> = (payload) => ({
+const checkTaskCreate: PayloadCheck<"task.create"> = (payload) => {
+  const out: BackendPayloads["task.create"] = {
+    template: oneOf(payload.template, "payload.template", "ERR_TYPE", [
+      "single-edit",
+      "literature",
+      "change-and-verify",
+      "auto",
+    ] as const),
+    goal: nonEmpty(payload.goal, "payload.goal"),
+  };
+  if (payload.delegation !== undefined) {
+    out.delegation = oneOf(payload.delegation, "payload.delegation", "ERR_TYPE", [
+      "auto",
+      "required",
+      "lead-only",
+    ] as const);
+  }
+  return out;
+};
+const checkGraphRevision: SharedPayloadCheck<"task.confirm"> = (payload) => ({
   graphId: nonEmpty(payload.graphId, "payload.graphId"),
   revision: requiredInteger(payload.revision, "payload.revision", 1),
 });
+const checkTaskUpdate: PayloadCheck<"task.update"> = (payload) => {
+  const out: BackendPayloads["task.update"] = {
+    graphId: nonEmpty(payload.graphId, "payload.graphId"),
+    revision: requiredInteger(payload.revision, "payload.revision", 1),
+  };
+  if (payload.goal !== undefined) out.goal = nonEmpty(payload.goal, "payload.goal");
+  if (payload.delegation !== undefined) {
+    out.delegation = oneOf(payload.delegation, "payload.delegation", "ERR_TYPE", [
+      "auto",
+      "required",
+      "lead-only",
+    ] as const);
+  }
+  if (payload.changes !== undefined) {
+    out.changes = requiredArray(payload.changes, "payload.changes").map((item, index) => {
+      const at = `payload.changes[${index}]`;
+      const change = requiredRecord(item, at);
+      const result: NonNullable<BackendPayloads["task.update"]["changes"]>[number] = {
+        nodeId: nonEmpty(change.nodeId, `${at}.nodeId`),
+      };
+      if (change.readScopes !== undefined) {
+        result.readScopes = stringList(change.readScopes, `${at}.readScopes`);
+      }
+      if (change.writeScopes !== undefined) {
+        result.writeScopes = stringList(change.writeScopes, `${at}.writeScopes`);
+      }
+      if (change.acceptance !== undefined) {
+        result.acceptance = stringList(change.acceptance, `${at}.acceptance`);
+      }
+      return result;
+    });
+  }
+  return out;
+};
 const checkRunStart: PayloadCheck<"run.start"> = (payload) => {
   const out: BackendPayloads["run.start"] = {
     graphId: nonEmpty(payload.graphId, "payload.graphId"),
@@ -2059,7 +2171,7 @@ const PAYLOAD_CHECKS: { [K in BackendCommandName]: PayloadCheck<K> } = {
   "agent.add": checkAgentAdd,
   "agent.models": checkAgentModels,
   "task.create": checkTaskCreate,
-  "task.update": checkGraphRevision,
+  "task.update": checkTaskUpdate,
   "task.confirm": checkGraphRevision,
   "run.start": checkRunStart,
   "run.pause": checkRunTarget,

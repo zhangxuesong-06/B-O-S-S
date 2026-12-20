@@ -105,7 +105,6 @@ test("every_command_name_is_either_implemented_or_explicitly_not", () => {
   // 成员会话/运行句柄，要么所需的输入还没被运行记录下来。列在这里是为了
   // 让"未实现"是明确的清单，而不是意外。
   assert.deepEqual(unimplemented, [
-    "task.update",
     "run.pause",
     "run.resume",
     "run.retry",
@@ -1398,6 +1397,141 @@ test("load_project_state_keeps_corrupt_file_and_reports_the_diagnostic", async (
       ).projectId,
       good.projectId,
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("confirm_rejects_old_graph_revision", async () => {
+  const { createService } = await import("../dist/backend/service.js");
+  const { assertBackendSnapshot } = await import("../dist/backend/contracts.js");
+  const dir = await mkdtemp(path.join(testTmpRoot(), "boss-b6-revision-"));
+  try {
+    const root = path.join(dir, "project");
+    const dataDir = path.join(dir, "data");
+    await mkdir(root, { recursive: true });
+    const service = createService({ root, dataDir, now });
+    const projectId = (await service.snapshot()).projectId;
+
+    const created = await service.submit({
+      commandId: "b6_create",
+      type: "task.create",
+      projectId,
+      payload: { template: "auto", goal: "为 lib/ 增加转换函数并独立验收" },
+    });
+    assert.equal(created.status, "completed", created.detail ?? "");
+    const graphId = created.result.task.graphId;
+    assert.equal(created.result.task.revision, 1);
+    assert.equal(created.result.task.state, "draft");
+    assert.equal(created.result.task.preview.nodeCount, 4);
+    assert.ok(created.result.task.preview.reasons.length > 0);
+
+    const before = await service.snapshot({ graphId });
+    assertBackendSnapshot(before);
+    assert.equal(before.graph.graphId, graphId);
+    assert.equal(before.graph.preview.mode, created.result.task.preview.mode);
+    assert.equal(before.graph.delegation.mode, "required");
+    assert.equal(before.graph.requiresIndependentReview, true);
+    const implement = before.graph.nodes.find((node) => node.nodeId === "implement");
+    assert.ok(implement);
+    assert.deepEqual(implement.inputs, ["spec.format.md"]);
+    assert.deepEqual(implement.writeScopes, ["src/export/"]);
+    assert.equal(implement.allowFileApproval, true);
+    assert.ok(implement.acceptance.length > 0);
+    assert.ok(Array.isArray(implement.approvalOperations));
+    assert.equal(implement.suggestedConfig, null);
+
+    // 草稿修订：生成版本 2，旧哈希清空，仍是 draft。
+    const updated = await service.submit({
+      commandId: "b6_update_1",
+      type: "task.update",
+      projectId,
+      payload: {
+        graphId,
+        revision: 1,
+        goal: "为 lib/ 增加转换函数并独立验收（调整范围）",
+        changes: [
+          {
+            nodeId: "implement",
+            writeScopes: ["src/export/", "lib/"],
+            acceptance: ["转换函数通过示例"],
+          },
+        ],
+      },
+    });
+    assert.equal(updated.status, "completed", updated.detail ?? "");
+    assert.equal(updated.result.task.revision, 2);
+    assert.equal(updated.result.task.state, "draft");
+    const disk = JSON.parse(await readFile(path.join(dataDir, "project.json"), "utf8"));
+    assert.equal(disk.graphs[graphId].revision, 2);
+    assert.equal(disk.graphs[graphId].hash, null);
+    assert.equal(disk.graphs[graphId].state, "draft");
+
+    // 用旧版本确认：明确报 revision 冲突，图仍是草稿。
+    const stale = await service.submit({
+      commandId: "b6_confirm_old",
+      type: "task.confirm",
+      projectId,
+      payload: { graphId, revision: 1 },
+    });
+    assert.equal(stale.status, "failed");
+    assert.match(stale.detail, /revision/i);
+    const stillDraft = JSON.parse(
+      await readFile(path.join(dataDir, "project.json"), "utf8"),
+    ).graphs[graphId];
+    assert.equal(stillDraft.state, "draft");
+    assert.equal(stillDraft.revision, 2);
+
+    // 空更新、未知节点、越界路径、缺验收、跨项目图都明确拒绝且不产生新版本。
+    const cases = [
+      [{ graphId, revision: 2 }, /at least one change/],
+      [{ graphId, revision: 2, changes: [{ nodeId: "missing", acceptance: ["x"] }] }, /unknown node/],
+      [{ graphId, revision: 2, changes: [{ nodeId: "implement", writeScopes: ["../outside"] }] }, /MALFORMED_SCOPE/],
+      [{ graphId, revision: 2, changes: [{ nodeId: "implement", acceptance: [] }] }, /MISSING_ACCEPTANCE/],
+      [{ graphId: "tg_other_project", revision: 1, goal: "x" }, /unknown graph/],
+      [{ graphId, revision: 2, delegation: "lead-only" }, /independent review|INDEPENDENT_REVIEW_CONFLICT/],
+      [{ graphId, revision: 1, goal: "过期版本" }, /revision/i],
+    ];
+    for (const [index, [payload, pattern]] of cases.entries()) {
+      const receipt = await service.submit({
+        commandId: `b6_bad_update_${index}`,
+        type: "task.update",
+        projectId,
+        payload,
+      });
+      assert.equal(receipt.status, "failed", `${index}: ${receipt.detail}`);
+      assert.match(receipt.detail, pattern);
+    }
+    const unchanged = JSON.parse(
+      await readFile(path.join(dataDir, "project.json"), "utf8"),
+    ).graphs[graphId];
+    assert.equal(unchanged.revision, 2);
+    assert.equal(unchanged.state, "draft");
+
+    // 当前版本确认成功并冻结哈希。
+    const confirmed = await service.submit({
+      commandId: "b6_confirm_2",
+      type: "task.confirm",
+      projectId,
+      payload: { graphId, revision: 2 },
+    });
+    assert.equal(confirmed.status, "completed", confirmed.detail ?? "");
+    assert.equal(confirmed.result.plan.revision, 2);
+    assert.equal(typeof confirmed.result.plan.hash, "string");
+    assert.equal(confirmed.result.plan.hash.length, 64);
+    const finalDisk = JSON.parse(
+      await readFile(path.join(dataDir, "project.json"), "utf8"),
+    ).graphs[graphId];
+    assert.equal(finalDisk.state, "confirmed");
+    // 已确认的图不可原地改写，旧运行引用保持不可变。
+    const frozen = await service.submit({
+      commandId: "b6_update_confirmed",
+      type: "task.update",
+      projectId,
+      payload: { graphId, revision: 2, goal: "不应改写" },
+    });
+    assert.equal(frozen.status, "failed");
+    assert.match(frozen.detail, /confirmed|immutable/i);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

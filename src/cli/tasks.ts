@@ -116,8 +116,10 @@ export interface TaskSummary {
   validation: Issue[];
   preview: {
     mode: string;
+    nodeCount: number;
     requiresConfirmation: boolean;
     clarifications: string[];
+    reasons: string[];
   };
 }
 
@@ -127,28 +129,35 @@ const graphFor = (state: ProjectState, graphId: string): TaskGraph => {
   return graph;
 };
 
-const summaryOf = (graph: TaskGraph): TaskSummary => ({
-  graphId: graph.graphId,
-  revision: graph.revision,
-  state: graph.state,
-  objective: graph.objective,
-  nodeCount: graph.nodes.length,
-  // `issues` 保持原含义（blockers），不改变既有调用方的行为。
-  issues: graph.blockers ?? [],
-  blockers: graph.blockers ?? [],
-  // 校验结果现算：它是"这张图有没有问题"的唯一诚实来源。
-  validation: validateGraph(graph),
-  preview: {
-    mode: graph.workspace.mode,
-    requiresConfirmation: graph.state !== "confirmed",
-    clarifications: [],
-  },
-});
+const summaryOf = (graph: TaskGraph): TaskSummary => {
+  const savedPreview = graph.preview;
+  return {
+    graphId: graph.graphId,
+    revision: graph.revision,
+    state: graph.state,
+    objective: graph.objective,
+    nodeCount: graph.nodes.length,
+    // `issues` 保持原含义（blockers），不改变既有调用方的行为。
+    issues: graph.blockers ?? [],
+    blockers: graph.blockers ?? [],
+    // 校验结果现算：它是"这张图有没有问题"的唯一诚实来源。
+    validation: validateGraph(graph),
+    preview: {
+      mode: savedPreview?.mode ?? graph.workspace.mode,
+      nodeCount: savedPreview?.nodeCount ?? graph.nodes.length,
+      requiresConfirmation:
+        savedPreview?.requiresConfirmation ?? graph.state !== "confirmed",
+      clarifications: [...(savedPreview?.clarifications ?? [])],
+      reasons: [...(savedPreview?.reasons ?? [])],
+    },
+  };
+};
 
 export async function createTask(
   state: ProjectState,
-  template: "single-edit" | "literature" | "change-and-verify",
+  template: "single-edit" | "literature" | "change-and-verify" | "auto",
   goal: string,
+  options: { delegation?: "auto" | "required" | "lead-only" } = {},
 ): Promise<TaskSummary> {
   const facts = await inspectWorkspace(state.root, {
     gitCandidates: detectGitCandidates(),
@@ -158,7 +167,7 @@ export async function createTask(
     facts,
     {
       filePolicy: state.settings.filePolicy,
-      delegation: state.settings.delegation,
+      delegation: options.delegation ?? state.settings.delegation,
     },
   );
   state.graphs[draft.graph.graphId] = draft.graph;
@@ -168,8 +177,10 @@ export async function createTask(
     issues: draft.issues,
     preview: {
       mode: draft.preview.mode,
+      nodeCount: draft.preview.nodeCount,
       requiresConfirmation: draft.preview.requiresConfirmation,
       clarifications: draft.preview.clarifications,
+      reasons: draft.preview.reasons,
     },
   };
 }
@@ -185,11 +196,165 @@ export function validateTask(state: ProjectState, graphId: string): Issue[] {
 export async function confirmTask(
   state: ProjectState,
   graphId: string,
+  expectedRevision?: number,
 ): Promise<{ graphId: string; revision: number; hash: string }> {
   const graph = graphFor(state, graphId);
-  const plan = confirm(graph, graph.revision);
+  // 调用者看到的是哪个版本，就必须在那个版本上确认。旧版本确认不能悄悄
+  // 确认更新的图：用户看过的内容与他按下的"确认"必须指向同一份草稿。
+  const revision = expectedRevision ?? graph.revision;
+  if (graph.revision !== revision) {
+    throw new Error(
+      `task graph revision mismatch: caller expected revision ${revision}, current revision is ${graph.revision}; refresh the graph before confirming`,
+    );
+  }
+  const plan = confirm(graph, revision);
   await saveProjectState(state);
   return plan;
+}
+
+export interface DraftEditInput {
+  graphId: string;
+  revision: number;
+  goal?: string;
+  delegation?: "auto" | "required" | "lead-only";
+  changes?: Array<{
+    nodeId: string;
+    readScopes?: string[];
+    writeScopes?: string[];
+    acceptance?: string[];
+  }>;
+}
+
+/**
+ * 修订草稿并生成新版本（B6）。
+ *
+ * 只有草稿可以改；版本号必须匹配调用者看到的草稿，成功后版本号加一、清掉
+ * 旧确认哈希与确认状态，回到 draft 等用户重新确认。任何不合法的修改
+ * （未知节点、越界范围、空验收、空更新、与独立复核冲突的 lead-only）都在
+ * 落盘前拒绝，旧草稿保持不变。
+ */
+export async function updateTask(
+  state: ProjectState,
+  edit: DraftEditInput,
+): Promise<TaskSummary> {
+  const graph = graphFor(state, edit.graphId);
+  if (graph.revision !== edit.revision) {
+    throw new Error(
+      `task graph revision mismatch: caller expected revision ${edit.revision}, current revision is ${graph.revision}; refresh before editing`,
+    );
+  }
+  if (graph.state !== "draft") {
+    throw new Error(
+      `task graph ${graph.graphId} is confirmed and immutable; create a new draft to revise it`,
+    );
+  }
+  const changes = edit.changes ?? [];
+  if (edit.goal === undefined && edit.delegation === undefined && changes.length === 0) {
+    throw new Error("task.update requires at least one change (goal, delegation or changes)");
+  }
+  const next = JSON.parse(JSON.stringify(graph)) as TaskGraph;
+  if (edit.goal !== undefined) {
+    next.objective = edit.goal.trim();
+    if (!next.objective) throw new Error("task.update goal must be non-empty");
+    if (!/整理下载/.test(next.objective)) {
+      next.blockers = (next.blockers ?? []).filter(
+        (issue) => issue.code !== "NEEDS_USER_DECISION",
+      );
+      if (next.preview) {
+        next.preview.clarifications = next.preview.clarifications.filter(
+          (line) => !line.includes("整理下载") && !line.includes("预览"),
+        );
+      }
+    }
+  }
+  if (edit.delegation !== undefined) {
+    if (edit.delegation === "lead-only") {
+      if (next.requiresIndependentReview) {
+        throw new Error(
+          "task.update rejected: lead-only conflicts with the independent review required by this task; keep a distinct author and verifier (INDEPENDENT_REVIEW_CONFLICT)",
+        );
+      }
+      next.delegation = {
+        ...next.delegation,
+        mode: "lead-only",
+        minimumWorkers: 0,
+        workerNodes: [],
+        distinctOwners: [],
+      };
+      next.blockers = (next.blockers ?? []).filter(
+        (issue) => issue.code !== "LEAD_SOLO_CONFLICT" && issue.code !== "INDEPENDENT_REVIEW_CONFLICT",
+      );
+    } else if (edit.delegation === "required") {
+      const nonLead = next.nodes.filter((node) => node.role !== "lead").map((node) => node.id);
+      const workerNodes =
+        next.delegation.workerNodes.length > 0
+          ? next.delegation.workerNodes.filter((id) => next.nodes.some((node) => node.id === id && node.role !== "lead"))
+          : nonLead;
+      next.delegation = {
+        ...next.delegation,
+        mode: "required",
+        workerNodes,
+        minimumWorkers: Math.max(1, Math.min(next.delegation.minimumWorkers || 1, workerNodes.length || 1)),
+      };
+      next.blockers = (next.blockers ?? []).filter(
+        (issue) => !["LEAD_SOLO_CONFLICT", "INDEPENDENT_REVIEW_CONFLICT", "MISSING_INDEPENDENT_REVIEW"].includes(issue.code),
+      );
+    } else {
+      next.delegation = {
+        ...next.delegation,
+        mode: next.requiresIndependentReview ? "required" : "auto",
+      };
+    }
+  }
+  for (const change of changes) {
+    const node = next.nodes.find((item) => item.id === change.nodeId);
+    if (!node) throw new Error(`task.update rejected: unknown node ${change.nodeId}`);
+    if (change.readScopes !== undefined) node.readScopes = [...change.readScopes];
+    if (change.writeScopes !== undefined) node.writeScopes = [...change.writeScopes];
+    if (change.acceptance !== undefined) node.acceptance = [...change.acceptance];
+  }
+  const validation = validateGraph(next);
+  const errors = validation.filter((issue) => issue.severity === "error");
+  if (errors.length > 0) {
+    throw new Error(
+      `task.update rejected: ${errors
+        .map((issue) => `${issue.code}: ${issue.message}`)
+        .join("; ")}`,
+    );
+  }
+  if (next.requiresIndependentReview && next.delegation.mode === "lead-only") {
+    throw new Error(
+      "task.update rejected: lead-only conflicts with independent review (INDEPENDENT_REVIEW_CONFLICT)",
+    );
+  }
+  next.revision = graph.revision + 1;
+  next.state = "draft";
+  next.hash = null;
+  next.blockers = (next.blockers ?? []).filter(
+    (issue) =>
+      ![
+        "MISSING_ACCEPTANCE",
+        "MALFORMED_SCOPE",
+        "UNSCOPED_WRITE",
+        "MISSING_APPROVAL_OPERATIONS",
+        "READ_ONLY_HAS_WRITE_SCOPE",
+        "MISSING_WORKERS",
+        "MISSING_REQUIRED_WORKER",
+      ].includes(issue.code),
+  );
+  next.preview = {
+    mode: graph.preview?.mode ?? graph.workspace.mode,
+    nodeCount: next.nodes.length,
+    reasons: [
+      ...(graph.preview?.reasons ?? []),
+      `草稿修订到版本 ${next.revision}`,
+    ],
+    requiresConfirmation: true,
+    clarifications: [...(graph.preview?.clarifications ?? [])],
+  };
+  state.graphs[edit.graphId] = next;
+  await saveProjectState(state);
+  return summaryOf(next);
 }
 
 export interface RunTaskOptions {

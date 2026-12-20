@@ -49,6 +49,7 @@ import {
   deliverRun,
   preflightRun,
   runTask,
+  updateTask,
 } from "../cli/tasks.js";
 import { addManualAgent, importPreferences, writePreferences } from "../cli/preferences.js";
 import { agentFromChoice, selectAgent } from "../cli/agents.js";
@@ -898,8 +899,20 @@ export class BackendService {
       case "task.create": {
         const summary = await createTask(
           state,
-          payload.template as "single-edit" | "literature" | "change-and-verify",
+          payload.template as
+            | "single-edit"
+            | "literature"
+            | "change-and-verify"
+            | "auto",
           text("goal"),
+          typeof payload.delegation === "string"
+            ? {
+                delegation: payload.delegation as
+                  | "auto"
+                  | "required"
+                  | "lead-only",
+              }
+            : {},
         );
         return {
           // 客户端读 `result.task.graphId` / `.revision` / `.state`（向导）
@@ -910,7 +923,11 @@ export class BackendService {
         };
       }
       case "task.confirm": {
-        const confirmed = await confirmTask(state, text("graphId"));
+        const confirmed = await confirmTask(
+          state,
+          text("graphId"),
+          Number(payload.revision),
+        );
         // 客户端读 `result.plan`。
         return {
           result: { plan: confirmed, daemonCount: 1 },
@@ -918,14 +935,33 @@ export class BackendService {
         };
       }
       case "task.update": {
-        // 名字是"更新"，但当前没有可调用的改图入口：任务图的修订由
-        // planning 模块产生，凭空改 revision 会让确认哈希失去意义。
-        // 所以这里**如实说没做**，而不是回读一个版本号冒充"已更新"。
-        const graph = state.graphs[text("graphId")];
-        if (!graph) throw new Error(`unknown graph: ${text("graphId")}`);
-        throw new Error(
-          "task.update is not implemented: the graph is produced by the planning module and has no edit entry point yet",
-        );
+        const updated = await updateTask(state, {
+          graphId: text("graphId"),
+          revision: Number(payload.revision),
+          ...(typeof payload.goal === "string" ? { goal: payload.goal } : {}),
+          ...(typeof payload.delegation === "string"
+            ? {
+                delegation: payload.delegation as
+                  | "auto"
+                  | "required"
+                  | "lead-only",
+              }
+            : {}),
+          ...(Array.isArray(payload.changes)
+            ? {
+                changes: payload.changes as Array<{
+                  nodeId: string;
+                  readScopes?: string[];
+                  writeScopes?: string[];
+                  acceptance?: string[];
+                }>,
+              }
+            : {}),
+        });
+        return {
+          result: { task: updated, daemonCount: 1 },
+          detail: `task graph updated to revision ${updated.revision}`,
+        };
       }
       case "run.start": {
         const projectId = state.projectId;
@@ -1641,6 +1677,7 @@ export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "agent.add",
   "agent.models",
   "task.create",
+  "task.update",
   "task.confirm",
   "run.start",
   "run.cancel",

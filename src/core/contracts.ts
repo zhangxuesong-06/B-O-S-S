@@ -551,6 +551,38 @@ export interface GraphNodeSnapshot {
   readScopes: string[];
   /** 可写入的工作区相对范围；只读节点为空。 */
   writeScopes: string[];
+  /** 以下为 B6 供确认页展示的节点详情（旧快照可缺省）。 */
+  inputs?: string[];
+  outputs?: string[];
+  acceptance?: string[];
+  approvalOperations?: string[];
+  allowFileApproval?: boolean;
+  permissionProfile?: string;
+  workspacePolicy?: string;
+  tempDir?: string;
+  owner?: string | null;
+  /** 建议的执行配置（只含公开标识，不含凭据/环境）。 */
+  suggestedConfig?: {
+    configId: string;
+    agentId: string;
+    product: string;
+    model: string | null;
+  } | null;
+}
+
+export interface TaskGraphPreviewSnapshot {
+  mode: string;
+  nodeCount: number;
+  reasons: string[];
+  requiresConfirmation: boolean;
+  clarifications: string[];
+}
+
+export interface TaskGraphDelegationSnapshot {
+  mode: "auto" | "required" | "lead-only";
+  minimumWorkers: number;
+  workerNodes: string[];
+  distinctOwners: string[][];
 }
 
 /** 任务图的依赖边。depends_on：后者等待前者；provides：前者向后供给产物。 */
@@ -598,6 +630,11 @@ export interface TaskGraphSnapshot {
   blockers: GraphIssueSnapshot[];
   /** 后端对当前图的校验结果；没有问题时为空数组。 */
   issues: GraphIssueSnapshot[];
+  /** 以下为 B6 供确认页展示的规划解释与约束（旧快照可缺省）。 */
+  preview?: TaskGraphPreviewSnapshot;
+  delegation?: TaskGraphDelegationSnapshot;
+  finalAcceptance?: { mode: "user" | "auto"; requiredEvidence: string[] };
+  requiresIndependentReview?: boolean;
 }
 
 /** 全部运行列表里的一项，供客户端切换运行；细节在选中后由快照给出。 */
@@ -1035,8 +1072,23 @@ export interface BackendPayloads {
   "agent.select": { candidateId: string; model: string | null; role: "member" | "lead" };
   "agent.add": { executable: string; product: string | null; model: string | null; role: "member" | "lead" };
   "agent.models": { candidateId: string };
-  "task.create": { template: "single-edit" | "literature" | "change-and-verify"; goal: string };
-  "task.update": { graphId: string; revision: number };
+  "task.create": {
+    template: "single-edit" | "literature" | "change-and-verify" | "auto";
+    goal: string;
+    delegation?: "auto" | "required" | "lead-only";
+  };
+  "task.update": {
+    graphId: string;
+    revision: number;
+    goal?: string;
+    delegation?: "auto" | "required" | "lead-only";
+    changes?: Array<{
+      nodeId: string;
+      readScopes?: string[];
+      writeScopes?: string[];
+      acceptance?: string[];
+    }>;
+  };
   "task.confirm": { graphId: string; revision: number };
   "run.start": { graphId: string; baseFrom: string | null; awaitDecisions?: boolean };
   "run.pause": { runId: string };
