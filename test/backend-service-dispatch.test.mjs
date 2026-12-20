@@ -1536,3 +1536,35 @@ test("confirm_rejects_old_graph_revision", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("project_state_save_retries_while_a_reader_holds_the_file", async () => {
+  const { open } = await import("node:fs/promises");
+  const { loadProjectState, saveProjectState } = await import("../dist/cli/settings.js");
+  const dir = await mkdtemp(path.join(testTmpRoot(), "boss-f3-state-"));
+  try {
+    const root = path.join(dir, "project");
+    const dataDir = path.join(dir, "data");
+    await mkdir(root, { recursive: true });
+    const state = await loadProjectState(root, dataDir);
+    const file = path.join(dataDir, "project.json");
+    const reader = await open(file, "r");
+    let settled = false;
+    const saving = saveProjectState(state).then(() => {
+      settled = true;
+    });
+    // 模拟独立观察进程短暂持有 project.json：Windows 上 rename 会 EPERM，
+    // 保存必须等读者释放后重试成功，而不是把正在运行的进程判成失败。
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(settled, false);
+    await reader.close();
+    await saving;
+    const disk = JSON.parse(await readFile(file, "utf8"));
+    assert.equal(disk.projectId, state.projectId);
+    const leftovers = (await (await import("node:fs/promises")).readdir(dataDir)).filter((name) =>
+      name.endsWith(".tmp"),
+    );
+    assert.deepEqual(leftovers, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

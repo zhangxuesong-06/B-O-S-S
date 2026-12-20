@@ -1,7 +1,7 @@
 /** 项目设置与持久状态（T14）。 */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { TaskGraph } from "../planning/graph.js";
@@ -169,6 +169,59 @@ export function projectIdFor(root: string): string {
   return `proj_${createHash("sha256").update(path.resolve(root)).digest("hex").slice(0, 12)}`;
 }
 
+/**
+ * Windows 上 rename 覆盖目标文件时，若读者（独立观察进程的 100ms 轮询/
+ * 杀毒/索引器）短暂持有目标文件，会偶发 EPERM/EACCES/EBUSY。项目状态与
+ * 最近目录都走这里做短重试，避免一次瞬时占用把正在运行的进程误判为失败。
+ */
+const renameWithRetry = async (temp: string, target: string): Promise<void> => {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    try {
+      await rename(temp, target);
+      return;
+    } catch (error) {
+      lastError = error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        code !== "EPERM" &&
+        code !== "EACCES" &&
+        code !== "EBUSY" &&
+        code !== "ENOENT"
+      ) {
+        throw error;
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(80, 5 * (attempt + 1))),
+      );
+    }
+  }
+  throw lastError;
+};
+
+/** 读状态时的瞬时占用重试（与写侧的 rename 重试配套）。 */
+const readFileWithRetry = async (file: string): Promise<string> => {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      return await readFile(file, "utf8");
+    } catch (error) {
+      lastError = error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") {
+        throw error;
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(50, 3 * (attempt + 1))),
+      );
+    }
+  }
+  throw lastError;
+};
+
+/** 同一进程内对同一 project.json 的保存串行化（跨进程靠 rename 重试）。 */
+const saveQueues = new Map<string, Promise<void>>();
+
 /** 最近使用的用户工作区（桌面快捷方式从安装目录启动，不能靠 cwd 找项目）。 */
 const lastWorkspaceFile = (): string => {
   const base = process.env.LOCALAPPDATA ?? process.env.APPDATA ?? process.cwd();
@@ -186,7 +239,12 @@ export async function rememberWorkspace(root: string): Promise<void> {
     `${JSON.stringify({ root: path.resolve(root), updatedAt: new Date().toISOString() }, null, 2)}\n`,
     "utf8",
   );
-  await rename(temp, file);
+  try {
+    await renameWithRetry(temp, file);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function lastWorkspace(): Promise<string | null> {
@@ -239,7 +297,7 @@ export async function loadProjectState(
   const file = stateFile(dataDir);
   let text: string | null = null;
   try {
-    text = await readFile(file, "utf8");
+    text = await readFileWithRetry(file);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     // 只有“文件确实不存在”才初始化新状态；权限被拒/磁盘错误必须保留原
@@ -316,11 +374,30 @@ export async function loadProjectState(
  * 也就是**整个项目的图和运行凭空消失**。
  */
 export async function saveProjectState(state: ProjectState): Promise<void> {
-  await mkdir(state.dataDir, { recursive: true });
   const target = stateFile(state.dataDir);
-  const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, "utf8");
-  await rename(temp, target);
+  const previous = saveQueues.get(target);
+  const run = (previous ?? Promise.resolve())
+    .catch(() => undefined)
+    .then(async () => {
+      await mkdir(state.dataDir, { recursive: true });
+      // 唯一临时文件：同一毫秒内多个保存不能共用同一个名字互相覆盖。
+      const temp = `${target}.${process.pid}.${Date.now()}.${Math.random()
+        .toString(36)
+        .slice(2, 10)}.tmp`;
+      await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+      try {
+        await renameWithRetry(temp, target);
+      } catch (error) {
+        await rm(temp, { force: true }).catch(() => undefined);
+        throw error;
+      }
+    });
+  saveQueues.set(target, run);
+  try {
+    await run;
+  } finally {
+    if (saveQueues.get(target) === run) saveQueues.delete(target);
+  }
 }
 
 export async function ensureDaemon(state: ProjectState): Promise<{
