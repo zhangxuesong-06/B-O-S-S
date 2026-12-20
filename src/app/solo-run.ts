@@ -31,6 +31,7 @@ import {
 import { previewSoloChanges } from "../workspace/solo-delivery.js";
 import { fenceAttemptWorkspace } from "./team-run.js";
 import { DEFAULT_SCOPE_QUOTA, type ScopeQuota } from "../messaging/scope-guard.js";
+import { viewWriterFor } from "./view-writer.js";
 
 export interface SelectedAgent {
   candidateId: string;
@@ -1101,12 +1102,17 @@ export async function waitForSoloDecision(
   throw new Error("permission decision timed out");
 }
 
-/** 把视图快照写入运行目录，供 `run watch` 重开。 */
+/**
+ * 把视图快照写入运行目录，供 `run watch` 重开。
+ *
+ * 走串行原子发布器（B4）：同一文件的多帧不会并发乱写，也不会出现旧帧
+ * 覆盖终态；写入失败保留上一份好视图。
+ */
 export async function saveSoloView(runRoot: string, view: ViewState): Promise<void> {
-  await mkdir(runRoot, { recursive: true });
-  await writeFile(
-    path.join(runRoot, "view.json"),
-    `${JSON.stringify(view, null, 2)}\n`,
-    "utf8",
-  );
+  await viewWriterFor(path.join(runRoot, "view.json")).publish(view);
+}
+
+/** 等某个运行目录的视图写队列排空（测试/收尾用）。 */
+export async function drainSoloView(runRoot: string): Promise<void> {
+  await viewWriterFor(path.join(runRoot, "view.json")).drain();
 }

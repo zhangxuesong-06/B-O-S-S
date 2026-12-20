@@ -28,6 +28,7 @@ import {
   previewSoloChanges,
   type SoloPreview,
 } from "../workspace/solo-delivery.js";
+import { viewWriterFor } from "./view-writer.js";
 
 export interface GraphTeamOptions {
   root: string;
@@ -41,6 +42,8 @@ export interface GraphTeamOptions {
   runId?: string;
   onPending?: (pending: SoloPending[]) => void | Promise<void>;
   onNode?: (nodeId: string, status: string) => void | Promise<void>;
+  /** 每次视图帧写入后回调（B4：供服务端发布窗格/条目事件）。 */
+  onView?: (view: ViewState) => void | Promise<void>;
   /**
    * 登记某个节点的中止控制器。
    *
@@ -169,16 +172,20 @@ export async function runGraphTeam(
   }));
   let viewRevision = 1;
   const viewFile = path.join(options.runRoot, "view.json");
+  const viewWriter = viewWriterFor(viewFile);
   const writeView = async (): Promise<void> => {
-    const view: ViewState = {
-      panes,
-      activePaneId: panes[0]?.id ?? "",
-      focus: "transcript",
-      revision: ++viewRevision,
-    };
-    await mkdir(options.runRoot, { recursive: true });
-    await writeFile(viewFile, `${JSON.stringify(view, null, 2)}
-`, "utf8");
+    // 先冻结这一帧（深拷贝），再交给串行队列发布；之后 panes 继续变化不会
+    // 改写已经排队的旧帧或本帧的回调参数。
+    const view: ViewState = JSON.parse(
+      JSON.stringify({
+        panes,
+        activePaneId: panes[0]?.id ?? "",
+        focus: "transcript",
+        revision: ++viewRevision,
+      }),
+    ) as ViewState;
+    await viewWriter.publish(view);
+    await options.onView?.(view);
   };
   await writeView();
 
@@ -274,7 +281,12 @@ export async function runGraphTeam(
           requestKey(pending.request),
           controller.signal,
         ),
-      onPending: options.onPending,
+      onPending: async (pending) => {
+        // 先把当前视图帧（含刚产生的条目）落盘，再对外登记待决请求：
+        // 第二个观察者看到待决时，快照里已经有对应的进展。
+        await writeView();
+        await options.onPending?.(pending);
+      },
       // 每个成员的事件一产生就写进它自己的窗格，运行中即可 watch。
       onView: (nodeView) => {
         const live = nodeView.panes[0];
@@ -340,35 +352,40 @@ export async function runGraphTeam(
     return nodeResult;
   };
 
-  const failNode = (result: GraphTeamNodeResult | null): GraphTeamResult => ({
-    status: "failed",
-    reason: `${result?.nodeId ?? "node"} failed: ${result?.status ?? "unknown"}${
-      result?.reason ? ` (${result.reason})` : ""
-    }`,
-    nodes: results,
-    preview: null,
-    fenceEvidence,
-    view: {
-      panes,
-      activePaneId: panes[0]?.id ?? "",
-      focus: "transcript",
-      revision: viewRevision,
-    },
-    verification: {
-      command: null,
-      exitCode: null,
-      stdout: "",
-      stderr: "",
-      attempts: 0,
-    },
-  });
+  const failNode = async (
+    result: GraphTeamNodeResult | null,
+  ): Promise<GraphTeamResult> => {
+    await viewWriter.drain();
+    return {
+      status: "failed",
+      reason: `${result?.nodeId ?? "node"} failed: ${result?.status ?? "unknown"}${
+        result?.reason ? ` (${result.reason})` : ""
+      }`,
+      nodes: results,
+      preview: null,
+      fenceEvidence,
+      view: {
+        panes,
+        activePaneId: panes[0]?.id ?? "",
+        focus: "transcript",
+        revision: viewRevision,
+      },
+      verification: {
+        command: null,
+        exitCode: null,
+        stdout: "",
+        stderr: "",
+        attempts: 0,
+      },
+    };
+  };
 
   const spec = await runNode(
     "spec",
     `${options.graph.objective}\n\n${nodes.find((n) => n.id === "spec")?.instruction ?? ""}`,
     "spec",
   );
-  if (!spec || spec.status !== "completed") return failNode(spec);
+  if (!spec || spec.status !== "completed") return await failNode(spec);
   const specText = spec.finalText;
 
   const scopeLine = (nodeId: string): string => {
@@ -393,7 +410,7 @@ export async function runGraphTeam(
 
   let implementation = await runNode("implement", implementPrompt(), "implement");
   if (!implementation || implementation.status !== "completed") {
-    return failNode(implementation);
+    return await failNode(implementation);
   }
   const cases = await runNode(
     "cases",
@@ -409,7 +426,7 @@ export async function runGraphTeam(
       .join("\n\n"),
     "cases",
   );
-  if (!cases || cases.status !== "completed") return failNode(cases);
+  if (!cases || cases.status !== "completed") return await failNode(cases);
 
   const verifyRoot = path.join(options.runRoot, "verify");
   let testCommand: string | null = null;
@@ -474,6 +491,7 @@ export async function runGraphTeam(
   };
 
   if (!passed) {
+    await viewWriter.drain();
     return {
       status: "failed",
       reason: testCommand
@@ -493,6 +511,7 @@ export async function runGraphTeam(
     workspace: verifyRoot,
     userRoot: options.root,
   });
+  await viewWriter.drain();
   return {
     status: "completed",
     nodes: results,

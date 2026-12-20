@@ -200,6 +200,8 @@ export interface RunTaskOptions {
    * `onPending` 与运行自身的 status。后端据此发出 `node.status` 事件。
    */
   onNode?: (nodeId: string, status: string) => void | Promise<void>;
+  /** 每次视图帧产生时回调（B4：服务据此发布窗格/条目事件）。 */
+  onView?: (view: ViewState) => void | Promise<void>;
   /**
    * 登记某个节点的中止控制器。
    *
@@ -1003,6 +1005,7 @@ async function runGraphTask(
     ...(options.onAbort ? { onAbort: options.onAbort } : {}),
     ...(options.portFactory ? { portFactory: options.portFactory } : {}),
     ...(options.scopeProbe ? { scopeProbe: options.scopeProbe } : {}),
+    ...(options.onView ? { onView: options.onView } : {}),
     permissionPreflight: async (node, agent) => {
       const binding = bindings[node.id];
       if (!binding) {
@@ -1154,6 +1157,7 @@ async function runSelectedAgent(
   // 才能真正结束正在跑的会话（此前只给多节点图运行登记，单节点停不下来）。
   const controller = new AbortController();
   options.onAbort?.(node.id, controller);
+  let latestView: ViewState | null = null;
   let result: Awaited<ReturnType<typeof runSoloAgent>>;
   try {
     result = await runSoloAgent({
@@ -1191,9 +1195,14 @@ async function runSelectedAgent(
           controller.signal,
         ),
       onView: (view) => {
+        latestView = view;
         saveSoloView(runRoot, view).catch(() => {});
+        void options.onView?.(view);
       },
       onPending: async (pending) => {
+        // 待决状态对外可见前，先把当前视图帧写实：第二个观察者看到请求时，
+        // 同一时刻的快照里已经有刚产生的条目与状态。
+        if (latestView) await saveSoloView(runRoot, latestView);
         run.pendingRequests = pending.map((item) => ({
           request: item.request,
           text: item.text,

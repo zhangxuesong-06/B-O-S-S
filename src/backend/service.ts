@@ -27,10 +27,13 @@ import type {
   BackendEvent,
   BackendSnapshot,
   Candidate,
+  CapabilitySet,
   LaunchConfig,
+  RequestRef,
   RuntimePort,
   SnapshotQuery,
 } from "../core/contracts.js";
+import { requestKey } from "../core/validate.js";
 import type { ProjectState } from "../cli/settings.js";
 import {
   dataDirFor,
@@ -73,6 +76,7 @@ import { ReceiptStore } from "./receipt-store.js";
 import { processAlive, reconcileRuns } from "./recovery.js";
 import { loadCapabilityAssessments } from "./capability-evidence.js";
 import type { TerminalHost, TerminalPaneRecord } from "../terminal/contracts.js";
+import type { ViewState } from "../ui/transcript.js";
 import { ConPtyTerminalHost } from "../terminal/host.js";
 import { PosixTerminalHost } from "../terminal/pty.js";
 
@@ -172,7 +176,13 @@ export const snapshotSource =
     revision += 1;
     return buildSnapshot({
       state,
-      ...(latest ? { runId: latest.runId } : {}),
+      // 点名未知运行时要原样传下去，让读模型给出 `run: null`；若省略就
+      // 会退回"最近一次运行"，把另一次运行的数据当成被查询的那次返回。
+      ...(query?.runId
+        ? { runId: query.runId }
+        : latest
+          ? { runId: latest.runId }
+          : {}),
       ...(query?.graphId ? { graphId: query.graphId } : {}),
       view,
       configs,
@@ -216,6 +226,8 @@ export interface ServiceOptions extends Partial<ServiceDeps> {
   permissionProbe?: import("../cli/tasks.js").RunTaskOptions["permissionProbe"];
   /** 测试注入的写边界探测；与 `RunTaskOptions.scopeProbe` 同义。 */
   scopeProbe?: import("../cli/tasks.js").RunTaskOptions["scopeProbe"];
+  /** 能力评估；缺省从项目数据目录读取能力证据。 */
+  configs?: () => Promise<CapabilitySet[]>;
 }
 
 /**
@@ -238,6 +250,24 @@ export class BackendService {
   readonly #discoverCandidates: ServiceOptions["discoverCandidates"];
   readonly #permissionProbe: ServiceOptions["permissionProbe"];
   readonly #scopeProbe: ServiceOptions["scopeProbe"];
+  readonly #configs: ServiceOptions["configs"];
+  /**
+   * 本通道实际启动过、且事件会持续推给订阅者的运行编号。
+   *
+   * `streams(runId)` 只看 `#events` 存在与否会在独立观察者那里说谎：它
+   * 没有发起运行的进程的事件连接，指定一个别处启动的运行也应返回 false，
+   * 让客户端退回快照轮询。
+   */
+  #eventRuns = new Set<string>();
+  /** 每个运行已发布过的窗格：paneId → 状态和已发过的条目 id。 */
+  #paneState = new Map<
+    string,
+    Map<string, { status: string; entries: Set<string> }>
+  >();
+  /** 每个运行已发过 `request.created` 的待决请求：requestKey → 引用与窗格。 */
+  #pendingState = new Map<string, Map<string, { ref: RequestRef; paneId: string }>>();
+  /** 已通过命令决定、接下来只差发布 `request.decided` 的请求键。 */
+  #decidedRequests = new Set<string>();
   /** 派发是串行的：同一时刻只执行一条命令，避免两个决定交错写状态文件。 */
   #queue: Promise<unknown> = Promise.resolve();
   /**
@@ -298,6 +328,7 @@ export class BackendService {
     this.#discoverCandidates = options.discoverCandidates;
     this.#permissionProbe = options.permissionProbe;
     this.#scopeProbe = options.scopeProbe;
+    this.#configs = options.configs;
   }
 
   /** 把一条已登记的回执写盘（没有保存目录时什么也不做）。 */
@@ -387,9 +418,176 @@ export class BackendService {
     return this.#events.subscribe(afterSeq, runId);
   }
 
-  /** 能否提供增量事件；`false` 时客户端应退回轮询。 */
-  streams(): boolean {
-    return this.#events !== undefined;
+  /**
+   * 能否提供增量事件；`false` 时客户端应退回轮询。
+   *
+   * 未指定运行时报告"本进程有事件通道"。指定运行时只有在本次运行确实
+   * 在本通道启动过（事件会继续推给订阅者）时才返回 true——独立观察进程
+   * 没有发起运行的进程的事件连接，必须如实返回 false 并靠快照跟随。
+   */
+  streams(runId?: string): boolean {
+    if (!this.#events) return false;
+    if (runId === undefined) return true;
+    return this.#eventRuns.has(runId);
+  }
+
+  /** 当前可用的能力评估；读取失败时退回空数组（不阻断事件发布）。 */
+  async #paneConfigs(state: ProjectState): Promise<CapabilitySet[]> {
+    try {
+      return this.#configs ? await this.#configs() : await loadCapabilityAssessments(state);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * 按运行视图发布窗格差量事件（B4）。
+   *
+   * 视图每一帧都由串行写入器落盘；这里把新帧与上一次发布过的窗格状态比较，
+   * 只在窗格第一次出现（pane.joined，带完整 PaneSnapshot）、条目新增
+   * （pane.entry）或状态变化（pane.status）时发事件，不重复发送整段历史。
+   * 发出去之前用读模型构造 PaneSnapshot，保证事件和快照看到的是同一个
+   * 对象（状态、能力、绑定一致），而不是手抄一份字段。
+   */
+  #emitPaneDiff(
+    projectId: string,
+    runId: string,
+    state: ProjectState,
+    view: ViewState,
+    configs: CapabilitySet[],
+  ): void {
+    if (!this.#events) return;
+    const run = state.runs[runId];
+    if (!run) return;
+    const snapshot = buildSnapshot({
+      state,
+      runId,
+      view,
+      configs,
+      now: this.#deps.now,
+      ...(this.#events ? { lastSeq: this.#events.lastSeq } : {}),
+    });
+    let tracked = this.#paneState.get(runId);
+    if (!tracked) {
+      tracked = new Map();
+      this.#paneState.set(runId, tracked);
+    }
+    const routeFor = (pane: BackendSnapshot["panes"][number]) => ({
+      projectId,
+      runId,
+      revision: run.revision ?? 1,
+      nodeId: pane.nodeId,
+      attemptId: pane.attemptId,
+      sessionId: pane.sessionId,
+    });
+    for (const pane of snapshot.panes) {
+      const route = routeFor(pane);
+      const prior = tracked.get(pane.paneId);
+      if (!prior) {
+        const entryIds = new Set(pane.entries.map((entry) => entry.id));
+        tracked.set(pane.paneId, { status: pane.status, entries: entryIds });
+        this.#events.appendOne(
+          paneEvent("pane.joined", route, pane.paneId, { pane }, { source: pane.source }),
+        );
+        continue;
+      }
+      if (prior.status !== pane.status) {
+        prior.status = pane.status;
+        this.#events.appendOne(
+          paneEvent("pane.status", route, pane.paneId, { status: pane.status }, { source: pane.source }),
+        );
+      }
+      for (const entry of pane.entries) {
+        if (prior.entries.has(entry.id)) continue;
+        prior.entries.add(entry.id);
+        this.#events.appendOne(
+          paneEvent("pane.entry", route, pane.paneId, { entry }, { source: pane.source }),
+        );
+      }
+    }
+  }
+
+  /**
+   * 按待决请求列表发布新增/关闭差量（B4）。
+   *
+   * 新增键发 `request.created`；从列表消失的旧键若不是刚刚由命令决定
+   * （已发 `request.decided`），发 `request.closed` 说明它已不再待决。
+   * `decided` 由决定命令自己发出并登记，避免同一请求同时出现 decided 和
+   * closed 两种终结事件。
+   */
+  #emitPendingDiff(
+    projectId: string,
+    runId: string,
+    state: ProjectState,
+    pending: readonly { request: RequestRef; text?: string; command?: string | null }[],
+  ): void {
+    if (!this.#events) return;
+    const run = state.runs[runId];
+    const previous = this.#pendingState.get(runId) ?? new Map<string, { ref: RequestRef; paneId: string }>();
+    const current = new Map<string, { ref: RequestRef; paneId: string }>();
+    for (const item of pending) {
+      const key = requestKey(item.request);
+      if (current.has(key)) continue;
+      const paneId =
+        run?.bindings?.[item.request.nodeId]?.paneId ??
+        previous.get(key)?.paneId ??
+        `pane_${item.request.nodeId}`;
+      current.set(key, { ref: item.request, paneId });
+      if (!previous.has(key)) {
+        this.#events.appendOne(
+          requestEvent(
+            "request.created",
+            item.request,
+            {
+              kind: item.request.kind,
+              text: item.text ?? "",
+              command: item.command ?? null,
+            },
+            { paneId },
+          ),
+        );
+      }
+    }
+    for (const [key, prior] of previous) {
+      if (current.has(key)) continue;
+      if (this.#decidedRequests.has(key)) {
+        this.#decidedRequests.delete(key);
+        continue;
+      }
+      this.#events.appendOne(
+        requestEvent(
+          "request.closed",
+          prior.ref,
+          { reason: "request is no longer pending" },
+          { paneId: prior.paneId, origin: "scheduler" },
+        ),
+      );
+    }
+    this.#pendingState.set(runId, current);
+  }
+
+  /** 决定命令成功后发布 request.decided（按原请求引用）。 */
+  #emitRequestDecided(
+    projectId: string,
+    runId: string,
+    state: ProjectState,
+    ref: RequestRef,
+    decision: "approve" | "deny" | "answer",
+    extra: Record<string, unknown> = {},
+  ): void {
+    if (!this.#events) return;
+    const run = state.runs[runId];
+    const paneId =
+      run?.bindings?.[ref.nodeId]?.paneId ?? `pane_${ref.nodeId}`;
+    this.#decidedRequests.add(requestKey(ref));
+    this.#events.appendOne(
+      requestEvent(
+        "request.decided",
+        ref,
+        { decision, ...extra },
+        { paneId, origin: "user" },
+      ),
+    );
   }
 
   /**
@@ -776,6 +974,7 @@ export class BackendService {
         // 需要它做索引与事件归属。`onStarted` 一定先于任何节点启动，所以这里
         // 赋的值在节点跑起来时已经有效。
         const runIdRef: { value: string | null } = { value: null };
+        const paneConfigs = events ? await this.#paneConfigs(state) : [];
         const background = runTask(state, graphId, {
           ...(typeof payload.baseFrom === "string" ? { baseFrom: payload.baseFrom } : {}),
           ...(this.#runPortFactory ? { portFactory: this.#runPortFactory } : {}),
@@ -790,8 +989,14 @@ export class BackendService {
                 status: run.status,
               }),
             );
+            this.#eventRuns.add(run.runId);
             runIdRef.value = run.runId;
             signalStart({ kind: "started", runId: run.runId });
+          },
+          onView: (view) => {
+            const runId = runIdRef.value;
+            if (!runId) return;
+            this.#emitPaneDiff(projectId, runId, state, view, paneConfigs);
           },
           onNode: (nodeId, status) => {
             events?.appendOne(
@@ -803,27 +1008,8 @@ export class BackendService {
             );
           },
           onPending: (pending) => {
-            // 窗格 id 从运行绑定取：单会话的窗格是 pane_lead，不是
-            // pane_<nodeId>；事件里的 paneId 必须指向真实窗格。
-            const currentRun = runIdRef.value
-              ? state.runs[runIdRef.value]
-              : undefined;
-            for (const item of pending) {
-              const boundPane =
-                currentRun?.bindings?.[item.request.nodeId]?.paneId;
-              events?.appendOne(
-                requestEvent(
-                  "request.created",
-                  item.request,
-                  {
-                    kind: item.request.kind,
-                    text: item.text,
-                    command: item.command,
-                  },
-                  { paneId: boundPane ?? `pane_${item.request.nodeId}` },
-                ),
-              );
-            }
+            const runId = runIdRef.value;
+            if (runId) this.#emitPendingDiff(projectId, runId, state, pending);
           },
           // 登记/注销中止控制器，`attempt.stop` 据此找到要停的节点。
           // 键带上运行编号：两个运行可能有同名节点。
@@ -833,7 +1019,27 @@ export class BackendService {
             else this.#aborts.delete(key);
           },
         })
-          .then((finished) => {
+          .then(async (finished) => {
+            // 终态事件之前先把最终视图与待决差量补齐：运行已经落盘，这里
+            // 从磁盘读最后一次视图，确保独立观察者收到的最后一帧与快照一致。
+            let finalState = state;
+            try {
+              finalState = await this.#deps.loadState(this.#root, this.#dataDir);
+            } catch {
+              // 读不到就退回内存状态；事件仍然按已知状态发布。
+            }
+            const finalRun = finalState.runs[finished.runId];
+            if (finalRun) {
+              try {
+                const view = await readRunView(finalRun);
+                if (view) {
+                  this.#emitPaneDiff(projectId, finished.runId, finalState, view, paneConfigs);
+                }
+              } catch {
+                // 最终视图读不出来不影响终态事件。
+              }
+              this.#emitPendingDiff(projectId, finished.runId, finalState, []);
+            }
             // 运行结束：发 run.finished，让客户端知道不用再等。
             events?.appendOne(
               runEvent("run.finished", projectId, {
@@ -908,6 +1114,12 @@ export class BackendService {
               for (const key of [...this.#aborts.keys()]) {
                 if (key.startsWith(`${capturedRunId}:`)) this.#aborts.delete(key);
               }
+              try {
+                const failedState = await this.#deps.loadState(this.#root, this.#dataDir);
+                this.#emitPendingDiff(projectId, capturedRunId, failedState, []);
+              } catch {
+                this.#emitPendingDiff(projectId, capturedRunId, state, []);
+              }
               events?.appendOne(
                 runEvent("run.finished", projectId, {
                   runId: capturedRunId,
@@ -923,10 +1135,14 @@ export class BackendService {
         void background.finally(() => this.#background.delete(background));
 
         // 等启动信号；超时只作为最后的兜底（正常失败会立即给出原因）。
+        let startTimer: ReturnType<typeof setTimeout> | undefined;
         const outcome = await Promise.race([
           startSignal,
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 5_000)),
+          new Promise<null>((resolve) => {
+            startTimer = setTimeout(() => resolve(null), 5_000);
+          }),
         ]);
+        if (startTimer !== undefined) clearTimeout(startTimer);
         if (outcome === null) {
           throw new Error(
             "run did not start: the graph may not be confirmed, or no agent is selected",
@@ -999,11 +1215,20 @@ export class BackendService {
         throw new Error(`${type} needs a live member session handle, not available yet`);
       }
       case "request.answer": {
+        const requestRef = payload.request as RequestRef;
         const decided = await answerRun(
           state,
           text("runId"),
           text("text"),
-          payload.request as Parameters<typeof answerRun>[3],
+          requestRef,
+        );
+        this.#emitRequestDecided(
+          state.projectId,
+          text("runId"),
+          state,
+          requestRef,
+          "answer",
+          { text: text("text") },
         );
         // **扁平**：与 `request.approve` / `request.deny` 同形，客户端不必为
         // 两条决定命令记两套形状。曾经包了一层 `{ result: ... }`，而 approve
@@ -1016,11 +1241,19 @@ export class BackendService {
       }
       case "request.approve":
       case "request.deny": {
+        const requestRef = payload.request as RequestRef;
         const decided = await decideRun(
           state,
           text("runId"),
           type === "request.approve" ? "approve" : "deny",
-          payload.request as Parameters<typeof decideRun>[3],
+          requestRef,
+        );
+        this.#emitRequestDecided(
+          state.projectId,
+          text("runId"),
+          state,
+          requestRef,
+          type === "request.approve" ? "approve" : "deny",
         );
         return {
           result: { runId: decided.runId, decision: decided.decision, file: decided.file },
@@ -1464,6 +1697,7 @@ export const createService = (options: {
     ...(options.discoverCandidates ? { discoverCandidates: options.discoverCandidates } : {}),
     ...(options.permissionProbe ? { permissionProbe: options.permissionProbe } : {}),
     ...(options.scopeProbe ? { scopeProbe: options.scopeProbe } : {}),
+    ...(options.configs ? { configs: options.configs } : {}),
     snapshot: snapshotSource({
       root: options.root,
       dataDir,
