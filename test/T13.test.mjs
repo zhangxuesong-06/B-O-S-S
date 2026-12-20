@@ -4735,3 +4735,59 @@ test("a_terminal_state_stays_per_run_until_it_is_taken", async () => {
   });
   await client.close();
 });
+
+test("tui_arrow_keys_do_not_quit_the_observer", async () => {
+  // 方向键的字节序列以 ESC 开头（`\u001b[A` / `\u001b[B`）。旧实现按
+  // `text.includes(ESC)` 判断退出，于是每按一次方向键观察器就退出——同屏界面
+  // 要用方向键翻阅，这条不修就没法用。
+  const { watchTui } = await import("../dist/cli/watch-tui.js");
+  const input = process.stdin;
+  const out = process.stdout;
+  const original = {
+    inTTY: input.isTTY, outTTY: out.isTTY,
+    columns: out.columns, rows: out.rows,
+    setRawMode: input.setRawMode, write: out.write,
+  };
+  try {
+    input.isTTY = true; out.isTTY = true;
+    out.columns = 60; out.rows = 16;
+    input.setRawMode = () => input;
+    out.write = () => true;
+    input.resume();
+
+    let reads = 0;
+    const view = {
+      async start() {},
+      async read() { reads += 1; return null; },
+      close() {},
+    };
+    const running = watchTui(view);
+    // 方向键、PageUp/PageDown、Home/End 都不该让它退出。
+    for (const sequence of ["\u001b[A", "\u001b[B", "\u001b[C", "\u001b[D", "\u001b[5~", "\u001b[H"]) {
+      input.emit("data", Buffer.from(sequence));
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+    // 六个序列各等 120ms，已跨过多轮绘制：仍在运行说明方向键没有触发退出。
+    const stillRunning = reads > 1;
+
+    // 真正的退出键：`q`。
+    input.emit("data", Buffer.from("q"));
+    await running;
+
+    assert.deepEqual(
+      {
+        // 方向键之后仍在循环里：跨过了不止一轮绘制。
+        stillRunningAfterArrows: stillRunning,
+        readsMoreThanOne: reads > 1,
+      },
+      { stillRunningAfterArrows: true, readsMoreThanOne: true },
+    );
+  } finally {
+    input.isTTY = original.inTTY; out.isTTY = original.outTTY;
+    out.columns = original.columns; out.rows = original.rows;
+    if (original.setRawMode) input.setRawMode = original.setRawMode;
+    else delete input.setRawMode;
+    out.write = original.write;
+    input.pause();
+  }
+});

@@ -224,9 +224,16 @@ export async function watchTui(source: string | ViewSource): Promise<void> {
   };
   const onKey = (chunk: Buffer | string): void => {
     const text = chunk.toString();
-    if (text.includes("q") || text.includes("\u0003") || text.includes("\u001b")) {
+    // 按完整序列判断，不能用 `includes`：
+    // - 方向键、功能键的序列都以 ESC 开头（`\u001b[A`、`\u001b[5~`），
+    //   `includes(ESC)` 会让每按一次方向键就退出，同屏界面没法翻阅；
+    // - `includes("q")` 会让任何含 q 的序列退出。
+    // 退出只认三种：单独的 `q`、Ctrl+C、单独的 Esc。
+    if (text === "q" || text === "\u0003" || text === "\u001b") {
       stop();
+      return;
     }
+    // 文本输入阶段由输入控制器接管；这里只负责退出键。
   };
   input.setRawMode?.(true);
   input.resume();
