@@ -26,6 +26,13 @@ export interface ViewSource {
   start(): Promise<void>;
   read(): Promise<ViewState | null>;
   close(): void;
+  /**
+   * 要显示给用户的一行状态：未知运行、上一帧已过期。
+   *
+   * `read()` 只能表达"有没有画面"，表达不了"为什么没有"——把"这个运行不
+   * 存在"画成"等待窗格"会让用户一直等一个永远不会来的东西。
+   */
+  notice?(): string | null;
 }
 
 /** 文件来源：读不到（运行尚未写出第一帧）时返回 null。 */
@@ -68,13 +75,111 @@ export function clientViewSource(client: FrontendClient, runId: string): ViewSou
 }
 
 /**
+ * 独立观察器：按运行串行轮询后端快照。
+ *
+ * 另一个进程发起的运行没有事件通道可订阅（`streams(runId)` 为 false），
+ * 只能反复取快照。`client.reload` 每次整份重建视图，焦点、搜索、展开和滚动
+ * 位置都会归零——所以这里自己留一份，跨帧恢复。
+ *
+ * 同一时刻只允许一个未完成的读取：重叠的 `reload` 会互相覆盖视图，后到的
+ * 旧结果还可能盖掉新结果。短暂失败保留上一帧并标过期，恢复时核对运行身份，
+ * 避免把另一条运行的内容画到这条运行的窗口里。
+ */
+export function snapshotViewSource(client: FrontendClient, runId: string): ViewSource {
+  let started = false;
+  let closed = false;
+  let pending: Promise<void> | null = null;
+  let last: ViewState | null = null;
+  let stale = false;
+  let missing = false;
+  // 本地浏览状态：reload 会重建视图，这些键必须自己带回去。
+  const local = new Map<string, { scrollOffset: number; search: string; expanded: boolean }>();
+  let focus: ViewState["focus"] = "transcript";
+  let activePaneId = "";
+
+  const apply = (view: ViewState): ViewState => {
+    for (const pane of view.panes) {
+      const kept = local.get(pane.id);
+      if (kept) {
+        pane.scrollOffset = kept.scrollOffset;
+        pane.search = kept.search;
+        pane.expanded = kept.expanded;
+      }
+    }
+    if (activePaneId && view.panes.some((pane) => pane.id === activePaneId)) {
+      view.activePaneId = activePaneId;
+    }
+    view.focus = focus;
+    return view;
+  };
+
+  const capture = (view: ViewState): void => {
+    for (const pane of view.panes) {
+      local.set(pane.id, {
+        scrollOffset: pane.scrollOffset,
+        search: pane.search,
+        expanded: pane.expanded,
+      });
+    }
+    activePaneId = view.activePaneId;
+    focus = view.focus;
+  };
+
+  return {
+    async start(): Promise<void> {
+      if (started) return;
+      started = true;
+      await client.reload({ runId });
+    },
+    async read(): Promise<ViewState | null> {
+      // 观察器自己也会读 client.view：先记下当前浏览状态，重载后恢复。
+      if (last) capture(last);
+      if (pending) await pending;
+      pending = (async () => {
+        try {
+          const snapshot = await client.reload({ runId });
+          if (closed) return;
+          // 未知运行：后端给 run: null 且不退回最近一次。必须明说，
+          // 否则用户看到的是"还没开始"，而实际是"这个运行不存在"。
+          if (snapshot.run === null || snapshot.run.runId !== runId) {
+            missing = true;
+            stale = false;
+            last = null;
+            return;
+          }
+          missing = false;
+          stale = false;
+          last = apply(client.view);
+        } catch {
+          // 短暂失败保留上一帧；下一轮再试。
+          stale = true;
+        } finally {
+          pending = null;
+        }
+      })();
+      await pending;
+      return last;
+    },
+    close(): void {
+      closed = true;
+    },
+    notice(): string | null {
+      if (missing) return `运行 ${runId} 不存在（后端没有这次运行的记录）`;
+      if (stale) return "上一次读取失败，显示的是旧画面";
+      return null;
+    },
+  };
+}
+
+/**
  * 为 `--tui` 选视图来源。
  *
  * **有事件源就用事件源**，即使这次运行还没有 `view.json`：运行刚启动时
  * 节点还没写视图文件，那时恰恰最需要看进展。原先先要求 `viewPath` 再判断
  * 能否订阅，等于在最需要观察的时刻把用户挡在外面。
  *
- * 只有没有事件源时才退回文件来源；两者都没有才报错。
+ * 没有事件源时用快照轮询——它不需要 `view.json`，所以首帧未写出时也看得到
+ * 进展。两者都没有才报错。
  */
 export function chooseViewSource(
   client: FrontendClient,
@@ -82,8 +187,8 @@ export function chooseViewSource(
   options: { streams: boolean; viewPath: string | null | undefined },
 ): ViewSource {
   if (options.streams) return clientViewSource(client, runId);
-  if (options.viewPath) return fileViewSource(options.viewPath);
-  throw new Error(`run ${runId} has no view to render`);
+  // 快照来源不依赖 viewPath：独立观察者正是要靠它跟上别的进程发起的运行。
+  return snapshotViewSource(client, runId);
 }
 
 /**
@@ -134,11 +239,12 @@ export async function watchTui(source: string | ViewSource): Promise<void> {
       const state = await view.read();
       const columns = Math.max(40, out.columns ?? 120);
       const rows = Math.max(10, out.rows ?? 32);
+      const notice = view.notice?.() ?? null;
       const frame = state
         ? renderView(state, { columns, rows })
         : {
             lines: [
-              "B-O-S-S  等待窗格…",
+              notice ?? "B-O-S-S  等待窗格…",
               ...Array.from({ length: rows - 1 }, () => ""),
             ],
           };

@@ -2633,6 +2633,9 @@ test("view_sources_follow_a_run", async () => {
 test("the_tui_prefers_events_even_before_a_view_file_exists", async () => {
   // 运行刚启动时节点还没写 view.json——那恰恰是最需要看进展的时刻。原先
   // 先要求 viewPath 再判断能否订阅，有事件源也会被挡在外面。
+  //
+  // 没有事件源时现在用快照轮询而不是文件来源：独立观察者要跟的是别的进程
+  // 发起的运行，它那边连 view.json 都可能还没写出来。
   const { chooseViewSource } = await import("../dist/cli/watch-tui.js");
   const transport = fakeTransport(snapshotFixture({ lastSeq: 0 }), []);
   const client = new FrontendClient(transport);
@@ -2644,31 +2647,39 @@ test("the_tui_prefers_events_even_before_a_view_file_exists", async () => {
   // 事件源优先：没有 viewPath 也照样能用。
   const eventsNoFile = source(true, null);
   const eventsWithFile = source(true, "D:\\runs\\run_1\\view.json");
-  // 没有事件源才退回文件。
-  const fileOnly = source(false, "D:\\runs\\run_1\\view.json");
-  // 两者都没有才报错。
-  let refused = null;
-  try {
-    source(false, null);
-  } catch (error) {
-    refused = error instanceof Error ? error.message : String(error);
-  }
+  // 没有事件源：退回快照轮询。
+  const polled = source(false, "D:\\runs\\run_1\\view.json");
+  const polledNoFile = source(false, null);
+
+  const snapshotsBefore = transport.calls.snapshots.length;
+  // 事件来源读的是当时的客户端视图；轮询会重取快照换掉它，所以先留引用。
+  const viewBefore = client.view;
+  const eventsNoFileRead = await eventsNoFile.read();
+  const eventsWithFileRead = await eventsWithFile.read();
+  const afterEvents = transport.calls.snapshots.length;
+  const polledRead = await polled.read();
+  const polledNoFileRead = await polledNoFile.read();
+  const afterPolled = transport.calls.snapshots.length;
   await client.close();
 
   assert.deepEqual(
     {
-      // 事件来源不读盘：read() 直接给客户端视图。
-      eventsNoFile: (await eventsNoFile.read()) === client.view,
-      eventsWithFile: (await eventsWithFile.read()) === client.view,
-      fileOnly: await fileOnly.read(),
-      refused,
+      // 事件来源不读盘：read() 直接给客户端视图，也不重取快照。
+      eventsNoFile: eventsNoFileRead === viewBefore,
+      eventsWithFile: eventsWithFileRead === viewBefore,
+      eventsTookNoSnapshot: afterEvents === snapshotsBefore,
+      // 快照轮询确实重取快照，且不依赖 view.json：两者都给得回画面。
+      polledReads: polledRead !== null,
+      polledNoFileReads: polledNoFileRead !== null,
+      polledTookSnapshots: afterPolled > afterEvents,
     },
     {
       eventsNoFile: true,
       eventsWithFile: true,
-      // 文件不存在时文件来源返回 null，不抛错。
-      fileOnly: null,
-      refused: "run run_1 has no view to render",
+      eventsTookNoSnapshot: true,
+      polledReads: true,
+      polledNoFileReads: true,
+      polledTookSnapshots: true,
     },
   );
 });
@@ -3413,8 +3424,12 @@ test("the_real_service_drives_the_client_through_service_transport", async () =>
     template: "single-edit",
     goal: "修正一个错字",
   });
-  // 事件源可用：传了 events 给 createService，streams() 为真。
-  const streams = transport.streams?.("run_1") === true;
+  // 事件源可用：传了 events 给 createService，不带参的 streams() 为真。
+  // 这条只建了任务、没启动运行，所以点名 run_1 必须为 false——它不是本通道
+  // 发起过的运行，订阅它只会拿到空流。运行级的判断见
+  // streams_is_scoped_to_runs_this_channel_started。
+  const streams = transport.streams?.() === true;
+  const streamsForUnstartedRun = transport.streams?.("run_1") === true;
   // 适配层不得改形状：回执仍是契约的形状，result 是对象或 null。
   await client.close();
 
@@ -3427,9 +3442,16 @@ test("the_real_service_drives_the_client_through_service_transport", async () =>
         typeof created.result?.graphId === "string" ||
         typeof created.result?.task?.graphId === "string",
       streams,
+      streamsForUnstartedRun,
       projectBound: typeof projectId === "string" && projectId.length > 0,
     },
-    { created: "completed", hasGraph: true, streams: true, projectBound: true },
+    {
+      created: "completed",
+      hasGraph: true,
+      streams: true,
+      streamsForUnstartedRun: false,
+      projectBound: true,
+    },
   );
 });
 
@@ -4351,4 +4373,127 @@ test("home_last_delivery_reports_business_status", async () => {
   for (const key of ["rejected", "failed", "unknown"]) {
     assert.doesNotMatch(actual[key], /交付：/);
   }
+});
+
+test("streams_is_scoped_to_runs_this_channel_started", async () => {
+  // `streams(runId)` 只看事件通道存在与否会在独立观察者那里说谎：它没有
+  // 发起运行的进程的事件连接，订阅一个别处启动的运行只会得到空流，而
+  // `clientViewSource.read()` 反复返回本进程的视图——画面永远不动。
+  const { serviceTransport } = await import("../dist/frontend/service-transport.js");
+  const { createService } = await import("../dist/backend/service.js");
+  const { EventStream } = await import("../dist/backend/event-stream.js");
+  const { mkdir, writeFile } = await import("node:fs/promises");
+  const dir = await withTempDir("boss-t13-streams-");
+  const root = path.join(dir, "proj");
+  const dataDir = path.join(dir, "data");
+  await mkdir(root, { recursive: true });
+  await writeFile(path.join(root, "readme.md"), "# demo\n", "utf8");
+
+  const service = createService({ root, dataDir, events: new EventStream() });
+  const transport = serviceTransport(service);
+
+  const actual = {
+    // 不传参：本进程有事件通道。
+    noArgument: transport.streams?.() === true,
+    // 点名一个本通道从未启动过的运行：必须为 false，观察者退回轮询。
+    neverStarted: transport.streams?.("run_1") === true,
+    // 没有事件通道的服务：无论传不传都是 false。
+    noChannel: serviceTransport(createService({ root, dataDir })).streams?.() === true,
+  };
+
+  assert.deepEqual(actual, {
+    noArgument: true,
+    neverStarted: false,
+    noChannel: false,
+  });
+  service.close();
+});
+
+test("the_snapshot_observer_keeps_local_browsing_state_across_reloads", async () => {
+  // `client.reload` 每次整份重建视图，焦点、搜索、展开和滚动位置都会归零。
+  // 独立观察器每 250ms 重取一次——不保留的话，用户翻到的位置会被刷掉。
+  const { snapshotViewSource } = await import("../dist/cli/watch-tui.js");
+  const first = snapshotFixture({
+    panes: [
+      paneSnapshot({
+        entries: [
+          { id: "e1", kind: "message", text: "第一条", time: "10:00", source: "member", progress: true },
+          { id: "e2", kind: "tool", text: "第二条", time: "10:01", source: "member", progress: true },
+          { id: "e3", kind: "result", text: "第三条", time: "10:02", source: "member", progress: true },
+        ],
+      }),
+    ],
+  });
+  const transport = fakeTransport(first, []);
+  const client = new FrontendClient(transport);
+  await client.open();
+
+  const source = snapshotViewSource(client, "run_1");
+  await source.start();
+  const before = await source.read();
+  // 用户翻阅：滚动到第二条、展开工具条目、搜索某个词。
+  before.panes[0].scrollOffset = 1;
+  before.panes[0].expanded = true;
+  before.panes[0].search = "第二条";
+  before.activePaneId = before.panes[0].id;
+
+  // 下一帧：后端多了一条结果，其余不变。
+  transport.snapshots = [
+    {
+      ...first,
+      panes: [
+        {
+          ...first.panes[0],
+          entries: [
+            ...first.panes[0].entries,
+            { id: "e4", kind: "result", text: "第四条", time: "10:03", source: "member", progress: true },
+          ],
+        },
+      ],
+    },
+  ];
+  const after = await source.read();
+
+  assert.deepEqual(
+    {
+      keptScroll: after.panes[0].scrollOffset,
+      keptExpanded: after.panes[0].expanded,
+      keptSearch: after.panes[0].search,
+      keptActive: after.activePaneId,
+      // 后端的新内容照样看得到。
+      sawNewEntry: after.panes[0].entries.at(-1).text,
+      entryCount: after.panes[0].entries.length,
+    },
+    {
+      keptScroll: 1,
+      keptExpanded: true,
+      keptSearch: "第二条",
+      keptActive: before.panes[0].id,
+      sawNewEntry: "第四条",
+      entryCount: 4,
+    },
+  );
+  source.close();
+  await client.close();
+});
+
+test("the_snapshot_observer_reports_an_unknown_run_instead_of_waiting", async () => {
+  // 后端对未知运行给 run: null 且不退回最近一次。把它画成"等待窗格"会让
+  // 用户一直等一个永远不会来的运行。
+  const { snapshotViewSource } = await import("../dist/cli/watch-tui.js");
+  const transport = fakeTransport(snapshotFixture(), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+
+  // 问一条不存在的运行。
+  const source = snapshotViewSource(client, "run_missing");
+  await source.start();
+  const state = await source.read();
+
+  assert.deepEqual(
+    { state, notice: source.notice?.() ?? null },
+    { state: null, notice: "运行 run_missing 不存在（后端没有这次运行的记录）" },
+  );
+  source.close();
+  await client.close();
 });
