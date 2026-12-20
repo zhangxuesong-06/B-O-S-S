@@ -665,10 +665,10 @@ const unverifiedAuthorisation = (nodeId: string): NodeAuthorisation => ({
  * 编号要等运行把 attemptId 写进状态（Task 5 的范围）。
  */
 const attemptIdOf = (nodeId: string, run: ProjectRunState): string =>
-  `att_${nodeId}_${run.revision}`;
+  run.bindings?.[nodeId]?.attemptId ?? `att_${nodeId}_${run.revision}`;
 
 const sessionIdOf = (nodeId: string, run: ProjectRunState): string =>
-  `sess_${nodeId}_${run.revision}`;
+  run.bindings?.[nodeId]?.sessionId ?? `sess_${nodeId}_${run.revision}`;
 
 const nodesOf = (
   graph: TaskGraphSnapshot | null,
@@ -716,6 +716,9 @@ const attemptIdsOf = (
   const ids = new Set<string>(nodePanes.map((pane) => pane.attemptId));
   for (const item of run.pendingRequests) {
     if (item.request.nodeId === nodeId) ids.add(item.request.attemptId);
+  }
+  for (const attempt of run.attemptHistory ?? []) {
+    if (attempt.nodeId === nodeId) ids.add(attempt.attemptId);
   }
   if (ids.size === 0 && nodePanes.length > 0) ids.add(attemptIdOf(nodeId, run));
   return [...ids];

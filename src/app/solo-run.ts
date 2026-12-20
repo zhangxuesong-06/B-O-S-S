@@ -8,7 +8,16 @@
  * 仍走 T19/T21，本模块不直接改用户目录。
  */
 
-import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  cp,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 
 import { acpPort } from "../adapters/acp.js";
@@ -83,6 +92,20 @@ export interface SoloRunOptions {
    */
   attemptId?: string;
   sessionId?: string;
+  /**
+   * 确认图的版本 / 图引用（B5）。
+   *
+   * 正式路径必须传真实确认图、版本与哈希；缺省保留独立场景的夹具身份
+   * （`tg_solo` / `hash-solo` / 版本 1）。
+   */
+  revision?: number;
+  plan?: { graphId: string; revision: number; hash: string };
+  /** 本次尝试的独立私有临时目录（相对尝试根）；缺省 `tmp/solo`。 */
+  tempDir?: string;
+  /** 本次尝试的输入产物标识（来自图节点 inputs）。 */
+  inputArtifactIds?: string[];
+  /** 本次尝试的权限档（readonly / workspace-write）。 */
+  permissionProfile?: string;
   /** 范围内仍需逐次审批的命令（来自确认后的节点策略）。 */
   approvalOperations?: string[];
   /** 允许在写范围内申请逐次审批的文件操作（来自确认后的节点策略）。 */
@@ -323,23 +346,26 @@ export async function runSoloAgent(
   const runId = options.runId ?? path.basename(options.runRoot);
   const projectId = options.projectId ?? "proj_solo";
   const readOnlyScope = (options.writeScopes ?? ["."]).length === 0;
+  const revision = options.plan?.revision ?? options.revision ?? 1;
+  const permissionProfile =
+    options.permissionProfile ?? (readOnlyScope ? "readonly" : "workspace-write");
   const prepared = await prepareAttemptWorkspace({
     baseRoot,
     attemptRoot,
     assignment: {
       runId,
-      revision: 1,
+      revision,
       nodeId: options.nodeId,
       attemptId,
       configId: `cfg_${options.agent.candidateId}`,
       role: options.role,
-      inputArtifactIds: [],
-      permissionProfile: readOnlyScope ? "readonly" : "workspace-write",
+      inputArtifactIds: [...(options.inputArtifactIds ?? [])],
+      permissionProfile,
       readScopes: options.readScopes ?? ["."],
       writeScopes: options.writeScopes ?? ["."],
       approvalOperations: [...(options.approvalOperations ?? [])],
       allowFileApproval: options.allowFileApproval === true,
-      tempDir: "tmp/solo",
+      tempDir: options.tempDir ?? "tmp/solo",
     },
   });
   // OpenCode 用项目级配置围栏；DSH 由供应商沙箱模式约束，不改它的配置。
@@ -362,7 +388,7 @@ export async function runSoloAgent(
   const route = {
     projectId,
     runId,
-    revision: 1,
+    revision,
     nodeId: options.nodeId,
     attemptId,
     sessionId,
@@ -410,11 +436,11 @@ export async function runSoloAgent(
   const quota = options.scopeQuota ?? DEFAULT_SCOPE_QUOTA;
   let session: RuntimeSession;
   const startContext = {
-    plan: { graphId: "tg_solo", revision: 1, hash: "hash-solo" },
+    plan: options.plan ?? { graphId: "tg_solo", revision, hash: "hash-solo" },
     route,
     config,
     cwd: prepared.workspace,
-    permissionProfile: "workspace-write",
+    permissionProfile,
     authorizedRoots: [prepared.workspace],
     // 供应商围栏负责进程边界，BOSS 不声称宿主已验证。
     scopeProof: null,
@@ -869,23 +895,11 @@ export async function appendSoloDecision(
   file: string,
   decision: "approve" | "deny",
 ): Promise<string> {
-  await mkdir(path.dirname(file), { recursive: true });
-  let current: { permitQueue?: Array<"approve" | "deny"> } = {};
-  try {
-    current = JSON.parse(await readFile(file, "utf8")) as typeof current;
-  } catch {
-    // 首次决定。
-  }
-  const queue = Array.isArray(current.permitQueue) ? current.permitQueue : [];
-  await writeFile(
-    file,
-    `${JSON.stringify(
-      { ...current, permitQueue: [...queue, decision], updatedAt: new Date().toISOString() },
-      null,
-      2,
-    )}\n`,
-    "utf8",
-  );
+  await withDecisionLock(file, async () => {
+    const current = await readDecisionFile(file);
+    const queue = Array.isArray(current.permitQueue) ? current.permitQueue : [];
+    await writeDecisionFile(file, { ...current, permitQueue: [...queue, decision] });
+  });
   return file;
 }
 
@@ -919,11 +933,14 @@ const writeDecisionFile = async (
   next: DecisionFile,
 ): Promise<void> => {
   await mkdir(path.dirname(file), { recursive: true });
+  // 同目录唯一临时文件 + 原子替换：其他进程轮询时不会读到半截 JSON。
+  const temp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   await writeFile(
-    file,
+    temp,
     `${JSON.stringify({ ...next, updatedAt: new Date().toISOString() }, null, 2)}\n`,
     "utf8",
   );
+  await rename(temp, file);
 };
 
 /**
@@ -939,13 +956,66 @@ const writeDecisionFile = async (
  */
 const decisionLocks = new Map<string, Promise<unknown>>();
 
+/**
+ * 跨进程文件锁（B5）。
+ *
+ * 进程内的 `decisionLocks` 只能串行同一进程的读-改-写；两个 CLI 进程同时
+ * 决定时仍会各自读到旧文件再各自写回，后写的覆盖先写的。这里用同目录
+ * `<file>.lock` 的独占创建（`wx`）做互斥，拿到锁才进 body，结束删除。
+ * 锁文件超过 30 秒视为崩溃残留并清理；等待超过 10 秒如实报错。
+ */
+const withCrossProcessLock = async <T>(
+  file: string,
+  body: () => Promise<T>,
+): Promise<T> => {
+  await mkdir(path.dirname(file), { recursive: true });
+  const lock = `${file}.lock`;
+  const startedAt = Date.now();
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  while (handle === null) {
+    try {
+      handle = await open(lock, "wx");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") throw error;
+      try {
+        const info = await stat(lock);
+        if (Date.now() - info.mtimeMs > 30_000) {
+          await rm(lock, { force: true });
+          continue;
+        }
+      } catch {
+        // 锁刚被释放：立刻重试。
+        continue;
+      }
+      if (Date.now() - startedAt > 10_000) {
+        throw new Error(`timed out waiting for decision lock ${lock}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10 + Math.floor(Math.random() * 20)));
+    }
+  }
+  try {
+    return await body();
+  } finally {
+    try {
+      await handle.close();
+    } catch {
+      // ignore
+    }
+    await rm(lock, { force: true }).catch(() => undefined);
+  }
+};
+
 const withDecisionLock = async <T>(
   file: string,
   body: () => Promise<T>,
 ): Promise<T> => {
   const previous = decisionLocks.get(file) ?? Promise.resolve();
-  // 排队：前一个做完（成功或失败）再做下一个。
-  const next = previous.catch(() => undefined).then(body);
+  // 排队：前一个做完（成功或失败）再做下一个。进程内排队后仍要拿跨进程
+  // 文件锁，保证另一个进程的读-改-写不会与本进程交错。
+  const next = previous
+    .catch(() => undefined)
+    .then(() => withCrossProcessLock(file, body));
   decisionLocks.set(file, next.catch(() => undefined));
   try {
     return await next;

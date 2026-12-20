@@ -168,3 +168,144 @@ test("concurrent_keyed_decisions_do_not_overwrite_each_other", async () => {
     assert.equal(await takeSoloDecision(file, requestKey(beta)), "deny");
   });
 });
+
+test("cross_process_decision_writes_do_not_lose_updates", async () => {
+  const { spawn } = await import("node:child_process");
+  const { readFile, writeFile } = await import("node:fs/promises");
+  const { pathToFileURL } = await import("node:url");
+  await withDir(async (dir) => {
+    const file = path.join(dir, "decisions.json");
+    const moduleUrl = pathToFileURL(path.resolve("dist/app/solo-run.js")).href;
+    const worker = path.join(dir, "decision-worker.mjs");
+    await writeFile(
+      worker,
+      [
+        `import { recordSoloPermit } from ${JSON.stringify(moduleUrl)};`,
+        "const [file, prefix] = process.argv.slice(2);",
+        "await Promise.all(Array.from({ length: 10 }, (_, index) => recordSoloPermit(file, `${prefix}-${index}`, index % 2 === 0 ? 'approve' : 'deny')));",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const runWorker = (prefix) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [worker, file, prefix], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stderr = "";
+        child.stderr.on("data", (chunk) => {
+          stderr += String(chunk);
+        });
+        child.on("error", reject);
+        child.on("exit", (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`worker ${prefix} exited ${code}: ${stderr}`));
+        });
+      });
+    await Promise.all([runWorker("workerA"), runWorker("workerB")]);
+    const data = JSON.parse(await readFile(file, "utf8"));
+    const permits = data.permits ?? {};
+    for (const prefix of ["workerA", "workerB"]) {
+      for (let index = 0; index < 10; index += 1) {
+        assert.equal(
+          permits[`${prefix}-${index}`],
+          index % 2 === 0 ? "approve" : "deny",
+          `lost or overwritten decision ${prefix}-${index}`,
+        );
+      }
+    }
+    assert.equal(Object.keys(permits).length, 20);
+  });
+});
+
+test("decide_run_registers_conflicts_and_returns_the_original_same_answer", async () => {
+  const { decideRun, answerRun } = await import("../dist/cli/tasks.js");
+  const { openStore } = await import("../dist/store/sqlite.js");
+  const { existsSync } = await import("node:fs");
+  await withDir(async (dir) => {
+    const state = {
+      dataDir: dir,
+      root: dir,
+      runs: {
+        run_1: {
+          runId: "run_1",
+          graphId: "tg_1",
+          revision: 1,
+          status: "awaiting_user",
+          pendingRequests: [],
+          createdAt: new Date().toISOString(),
+        },
+      },
+    };
+    const permit = ref({ nodeId: "alpha", attemptId: "att_alpha_1", sessionId: "sess_alpha", nativeId: "0" });
+    const first = await decideRun(state, "run_1", "approve", permit);
+    assert.equal(first.ok, true);
+    assert.equal(first.decision, "approve");
+    assert.equal(existsSync(first.file), true);
+    const same = await decideRun(state, "run_1", "approve", permit);
+    assert.equal(same.ok, true);
+    assert.equal(same.decision, "approve");
+    assert.equal(same.file, first.file);
+    await assert.rejects(
+      () => decideRun(state, "run_1", "deny", permit),
+      /conflicting decision/,
+    );
+    // 存储里仍然只有一条决定，且已经走完 sent → confirmed。
+    const store = openStore(path.join(path.dirname(first.file), "requests.db"));
+    try {
+      assert.equal(store.countDecisions(permit), 1);
+      assert.equal(store.countOutbox(), 1);
+      assert.equal(store.getRequestState(permit), "delivered");
+    } finally {
+      store.close();
+    }
+
+    const ask = ref({ kind: "ask", nodeId: "beta", attemptId: "att_beta_1", sessionId: "sess_beta", nativeId: "0" });
+    const answered = await answerRun(state, "run_1", "用 CSV", ask);
+    assert.equal(answered.ok, true);
+    const repeat = await answerRun(state, "run_1", "用 CSV", ask);
+    assert.equal(repeat.ok, true);
+    await assert.rejects(
+      () => answerRun(state, "run_1", "用 TSV", ask),
+      /conflicting decision/,
+    );
+  });
+});
+
+test("clearing_b_keeps_a_pending", async () => {
+  const { AttemptPendingTracker } = await import("../dist/app/pending-attempts.js");
+  const routeA = {
+    projectId: "proj_1",
+    runId: "run_1",
+    revision: 1,
+    nodeId: "alpha",
+    attemptId: "att_alpha_1",
+    sessionId: "sess_alpha",
+  };
+  const routeB = {
+    projectId: "proj_1",
+    runId: "run_1",
+    revision: 1,
+    nodeId: "beta",
+    attemptId: "att_beta_1",
+    sessionId: "sess_beta",
+  };
+  // 两个成员的原生编号都是 0：只能靠完整路由（尝试/会话）区分。
+  const A = { ...routeA, kind: "permit", connectionEpoch: 1, nativeId: "0" };
+  const B = { ...routeB, kind: "permit", connectionEpoch: 1, nativeId: "0" };
+  assert.notEqual(requestKey(A), requestKey(B));
+  const tracker = new AttemptPendingTracker();
+  tracker.set(routeA, [{ request: A, text: "A 的许可", command: null }]);
+  tracker.set(routeB, [{ request: B, text: "B 的许可", command: null }]);
+  assert.equal(tracker.aggregate().length, 2);
+  // 先决定 B：只清 B 那一份，A 的待决必须保留。
+  tracker.set(routeB, []);
+  const afterB = tracker.aggregate();
+  assert.deepEqual(afterB.map((item) => requestKey(item.request)), [requestKey(A)]);
+  assert.equal(tracker.pending, true);
+  assert.deepEqual(tracker.forAttempt("att_beta_1"), []);
+  // 再决定 A：全部为零。
+  tracker.set(routeA, []);
+  assert.deepEqual(tracker.aggregate(), []);
+  assert.equal(tracker.pending, false);
+});

@@ -101,6 +101,19 @@ export interface ProjectRunState {
   /** 每个节点本次运行实际绑定的配置与策略；缺省时读模型按图节点回退。 */
   bindings?: Record<string, RunNodeBinding>;
   /**
+   * 本运行分配过的全部尝试身份（B5）。
+   *
+   * 重试会替换 `bindings[nodeId]` 为当前身份，但旧尝试的身份要保留下来：
+   * 快照和定位校验知道它曾经属于这次运行，迟到的停止/答复才能按"旧尝试"
+   * 被明确拒绝，而不是误落到新尝试上。
+   */
+  attemptHistory?: Array<{
+    nodeId: string;
+    attemptId: string;
+    sessionId: string;
+    configId: string;
+  }>;
+  /**
    * 跑这次运行的进程（Task 9）。
    *
    * 重启对账靠它判断"运行中"是真是假：属主进程还活着就还在跑，不在了就

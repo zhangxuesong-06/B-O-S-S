@@ -4,10 +4,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import type { RequestRef } from "../core/contracts.js";
+import type { RequestRef, Route } from "../core/contracts.js";
 import { requestKey } from "../core/validate.js";
 import { LiveBudget, loadLiveProfiles } from "../app/live-budget.js";
-import { runGraphTeam } from "../app/graph-team.js";
+import { attemptRouteFor, runGraphTeam } from "../app/graph-team.js";
+import { AttemptPendingTracker } from "../app/pending-attempts.js";
 import {
   configFor,
   runSoloAgent,
@@ -34,6 +35,7 @@ import {
   type TeamRunPending,
   type TeamRunResult,
 } from "../app/team-run.js";
+import { openStore } from "../store/sqlite.js";
 import { detectGitCandidates } from "../workspace/git-client.js";
 import { inspectWorkspace } from "../workspace/inspect.js";
 import {
@@ -192,14 +194,14 @@ export async function confirmTask(
 
 export interface RunTaskOptions {
   onStarted?: (run: ProjectRunState) => void | Promise<void>;
-  onPending?: (pending: SoloPending[]) => void | Promise<void>;
+  onPending?: (pending: SoloPending[], route?: Route) => void | Promise<void>;
   /**
    * 节点状态变化。
    *
    * 只在多节点图运行时发生；单会话运行只有一个窗格，它的状态变化走
    * `onPending` 与运行自身的 status。后端据此发出 `node.status` 事件。
    */
-  onNode?: (nodeId: string, status: string) => void | Promise<void>;
+  onNode?: (nodeId: string, status: string, attemptId?: string) => void | Promise<void>;
   /** 每次视图帧产生时回调（B4：服务据此发布窗格/条目事件）。 */
   onView?: (view: ViewState) => void | Promise<void>;
   /**
@@ -208,7 +210,11 @@ export interface RunTaskOptions {
    * `attempt.stop` 通过它让正在跑的那个节点收尾；`null` 表示该节点已结束。
    * 节点串行执行，所以任一时刻最多一个有效控制器。
    */
-  onAbort?: (nodeId: string, controller: AbortController | null) => void;
+  onAbort?: (
+    nodeId: string,
+    controller: AbortController | null,
+    attemptId?: string,
+  ) => void;
   baseFrom?: string;
   seed?: {
     seedFiles: Array<{ relativePath: string; sourcePath: string }>;
@@ -941,12 +947,13 @@ async function runGraphTask(
       node.role === "analysis" ||
       node.role === "verification";
     const agentForNode = readOnlyRole ? lead : member;
+    const initialRoute = attemptRouteFor(graph.revision, node.id, 1);
     bindings[node.id] = bindNode(
       node,
       `pane_${node.id}`,
       `cfg_${agentForNode.candidateId}`,
-      `att_${node.id}_${graph.revision}`,
-      `sess_${node.id}_${graph.revision}`,
+      initialRoute.attemptId,
+      initialRoute.sessionId,
     );
   }
   const run: ProjectRunState = {
@@ -958,6 +965,12 @@ async function runGraphTask(
     createdAt: new Date().toISOString(),
     mode: "live",
     bindings,
+    attemptHistory: Object.values(bindings).map((binding) => ({
+      nodeId: binding.nodeId,
+      attemptId: binding.attemptId,
+      sessionId: binding.sessionId,
+      configId: binding.configId,
+    })),
     // 重启对账靠它判活：这个进程不在了，这次运行就没人跑了。
     ownerPid: process.pid,
     // 运行中也能 watch：graph-team 会把窗格实时写进这个文件。
@@ -968,6 +981,31 @@ async function runGraphTask(
   state.runs[runId] = run;
   await saveProjectState(state);
   await options.onStarted?.(run);
+
+  // 每个尝试的待决请求单独维护，再聚合到 run.pendingRequests（B5）：
+  // 清理 B 的请求只删除 B 那一份，不能把 A 的待决一起覆盖掉。
+  const pendingTracker = new AttemptPendingTracker();
+  const applyPending = async (route: Route | undefined, pending: SoloPending[]): Promise<void> => {
+    const aggregate = pendingTracker.set(
+      route ?? {
+        projectId: state.projectId,
+        runId,
+        revision: graph.revision,
+        nodeId: "legacy",
+        attemptId: "legacy",
+        sessionId: "legacy",
+      },
+      pending,
+    );
+    run.pendingRequests = aggregate.map((item) => ({
+      request: item.request,
+      text: item.text,
+      command: item.command,
+    }));
+    run.status = aggregate.length > 0 ? "awaiting_user" : "running";
+    await saveProjectState(state);
+    await options.onPending?.(aggregate, route);
+  };
 
   const result = await runGraphTeam({
     root: state.root,
@@ -981,26 +1019,43 @@ async function runGraphTask(
     runId,
     timeoutMs: 240_000,
     seedFiles: options.seed?.seedFiles,
-    onPending: async (pending) => {
-      run.pendingRequests = pending.map((item) => ({
-        request: item.request,
-        text: item.text,
-        command: item.command,
-      }));
-      // 决定后队列会变空：此时不该继续显示“等待用户”。
-      run.status = pending.length > 0 ? "awaiting_user" : "running";
-      await saveProjectState(state);
-      await options.onPending?.(pending);
+    onPending: async (route, pending) => {
+      await applyPending(route, pending);
     },
-    onNode: async (nodeId, status) => {
-      if (status.startsWith("running")) {
+    onAttemptRoute: async (nodeId, identity) => {
+      const existing = bindings[nodeId];
+      if (!existing) return;
+      if (
+        existing.attemptId === identity.attemptId &&
+        existing.sessionId === identity.sessionId
+      ) {
+        return;
+      }
+      // 重试先换绑定再启动：迟到的旧尝试停止/决定按旧路由会被拒绝，新尝试
+      // 的快照与授权使用新身份；历史尝试目录仍保留在 nodes/ 下。
+      bindings[nodeId] = { ...existing, ...identity };
+      run.attemptHistory = [
+        ...(run.attemptHistory ?? []).filter(
+          (entry) =>
+            entry.nodeId !== nodeId || entry.attemptId !== identity.attemptId,
+        ),
+        {
+          nodeId,
+          attemptId: identity.attemptId,
+          sessionId: identity.sessionId,
+          configId: existing.configId,
+        },
+      ];
+      await saveProjectState(state);
+    },
+    onNode: async (nodeId, status, attemptId) => {
+      if (status.startsWith("running") && !pendingTracker.pending) {
         run.status = "running";
-        run.pendingRequests = [];
         await saveProjectState(state);
       }
       // 状态变化本身要传出去：后端据此发 node.status 事件，客户端才不用
       // 轮询快照才知道某个节点动了。
-      await options.onNode?.(nodeId, status);
+      await options.onNode?.(nodeId, status, attemptId);
     },
     ...(options.onAbort ? { onAbort: options.onAbort } : {}),
     ...(options.portFactory ? { portFactory: options.portFactory } : {}),
@@ -1156,7 +1211,7 @@ async function runSelectedAgent(
   // 单节点运行也要登记中止控制器：attempt.stop / run.cancel 只有拿到它
   // 才能真正结束正在跑的会话（此前只给多节点图运行登记，单节点停不下来）。
   const controller = new AbortController();
-  options.onAbort?.(node.id, controller);
+  options.onAbort?.(node.id, controller, attemptId);
   let latestView: ViewState | null = null;
   let result: Awaited<ReturnType<typeof runSoloAgent>>;
   try {
@@ -1184,6 +1239,16 @@ async function runSelectedAgent(
       // 校验器会拒整份快照（真实 OpenCode 单会话运行实测）。
       attemptId,
       sessionId,
+      // 正式路径传真实确认图、哈希/版本、输入、权限档与独立目录（B5）。
+      revision: graph.revision,
+      plan: {
+        graphId: graph.graphId,
+        revision: graph.revision,
+        hash: graph.hash ?? "",
+      },
+      ...(node.inputs ? { inputArtifactIds: node.inputs } : {}),
+      permissionProfile: binding.permissionProfile,
+      tempDir: node.tempDir ?? `tmp/${node.id}`,
       // 按请求寻址：正式路径把决定写在 permits[requestKey] 里（`decideRun` 带
       // 引用时），这里必须拿同一条请求的键去取——不传键只会读旧的 permitQueue，
       // 永远等不到服务写下的那条决定（真实 OpenCode 单节点运行实测 180s 超时）。
@@ -1217,7 +1282,7 @@ async function runSelectedAgent(
       ...(options.portFactory ? { portFactory: options.portFactory } : {}),
     });
   } finally {
-    options.onAbort?.(node.id, null);
+    options.onAbort?.(node.id, null, attemptId);
   }
 
   await saveSoloView(runRoot, result.view);
@@ -1280,6 +1345,63 @@ async function runSelectedAgent(
  * 请求不会被顺手放行。省略时退化为旧行为（队列表 + 单一 permit 槽），
  * 供尚未携带请求引用的调用方与既有测试使用。
  */
+/**
+ * 用 SQLite 事务登记并占用一条按请求寻址的决定（B5）。
+ *
+ * `reserveRequest` + `decideOnce` 保证同一运行的同一请求只有一条决定
+ * 消费路径：另一个进程先决定时，相同答案按原结果返回（不重复写/投递），
+ * 相异答案报冲突，已关闭/过期的请求拒绝。写入决定文件前先 markOutboxSent，
+ * 成功后 markOutboxConfirmed；中途失败留下 sent 条目，恢复时按"待核实"
+ * 保留，不盲目重发。
+ */
+async function commitDecision(
+  state: ProjectState,
+  runId: string,
+  ref: RequestRef,
+  input: { decision: "approve" | "deny" | "answer"; text?: string },
+  write: () => Promise<string>,
+): Promise<{ file: string; created: boolean; storedDecision: string }> {
+  const file = decisionFile(state.dataDir, runId);
+  await mkdir(path.dirname(file), { recursive: true });
+  const store = openStore(path.join(path.dirname(file), "requests.db"));
+  try {
+    store.reserveRequest(ref);
+    let outcome: {
+      created: boolean;
+      decision: "approve" | "deny" | "answer";
+      outboxId: number;
+      mismatch: boolean;
+    };
+    try {
+      outcome = store.decideOnce(ref, input);
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      const message = error instanceof Error ? error.message : String(error);
+      if (code === "ERR_REQUEST_CLOSED") {
+        throw new Error(`request ${requestKey(ref)} is closed or expired: ${message}`);
+      }
+      throw error;
+    }
+    if (outcome.mismatch) {
+      throw new Error(
+        `conflicting decision for request ${requestKey(ref)}: already ${outcome.decision}`,
+      );
+    }
+    if (!outcome.created) {
+      // 相同答案重放：返回原结果，不再写文件或重复投递。
+      return { file, created: false, storedDecision: outcome.decision };
+    }
+    // 外部动作是写决定文件：先标记已发送（崩溃后转待核实，不自动重发），
+    // 写成功再确认；失败时保持 sent 状态并保留错误。
+    store.markOutboxSent(outcome.outboxId);
+    const written = await write();
+    store.markOutboxConfirmed(outcome.outboxId);
+    return { file: written, created: true, storedDecision: outcome.decision };
+  } finally {
+    store.close();
+  }
+}
+
 export async function decideRun(
   state: ProjectState,
   runId: string,
@@ -1290,12 +1412,24 @@ export async function decideRun(
   if (!run) throw new Error(`unknown run: ${runId}`);
   if (requestRef) {
     const { recordSoloPermit } = await import("../app/solo-run.js");
-    const file = await recordSoloPermit(
-      decisionFile(state.dataDir, runId),
-      requestKey(requestRef),
-      decision,
+    const committed = await commitDecision(
+      state,
+      runId,
+      requestRef,
+      { decision },
+      () =>
+        recordSoloPermit(
+          decisionFile(state.dataDir, runId),
+          requestKey(requestRef),
+          decision,
+        ),
     );
-    return { ok: true, runId, decision, file };
+    return {
+      ok: true,
+      runId,
+      decision: committed.storedDecision,
+      file: committed.file,
+    };
   }
   // 单会话运行逐次消费许可：队列里追加一条，第二次请求必须再决定。
   if (run.mode === "live") {
@@ -1325,12 +1459,19 @@ export async function answerRun(
   if (!state.runs[runId]) throw new Error(`unknown run: ${runId}`);
   if (requestRef) {
     const { recordSoloAnswer } = await import("../app/solo-run.js");
-    const file = await recordSoloAnswer(
-      decisionFile(state.dataDir, runId),
-      requestKey(requestRef),
-      text,
+    const committed = await commitDecision(
+      state,
+      runId,
+      requestRef,
+      { decision: "answer", text },
+      () =>
+        recordSoloAnswer(
+          decisionFile(state.dataDir, runId),
+          requestKey(requestRef),
+          text,
+        ),
     );
-    return { ok: true, runId, answer: text, file };
+    return { ok: true, runId, answer: text, file: committed.file };
   }
   const file = await patchDecisionFile(state.dataDir, runId, { answer: text });
   return { ok: true, runId, answer: text, file };

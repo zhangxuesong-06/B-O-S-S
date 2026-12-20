@@ -1013,10 +1013,19 @@ export class BackendService {
           },
           // 登记/注销中止控制器，`attempt.stop` 据此找到要停的节点。
           // 键带上运行编号：两个运行可能有同名节点。
-          onAbort: (nodeId, controller) => {
-            const key = `${runIdRef.value ?? ""}:${nodeId}`;
-            if (controller) this.#aborts.set(key, controller);
-            else this.#aborts.delete(key);
+          onAbort: (nodeId, controller, attemptId) => {
+            // 键必须带尝试号：只按 runId:nodeId 时，同一节点重试后旧尝试
+            // 的注销会删掉新尝试的控制器，迟到的停止也会停错对象。
+            const runId = runIdRef.value ?? "";
+            if (controller) {
+              this.#aborts.set(`${runId}:${nodeId}:${attemptId ?? ""}`, controller);
+            } else if (attemptId !== undefined) {
+              this.#aborts.delete(`${runId}:${nodeId}:${attemptId}`);
+            } else {
+              for (const key of [...this.#aborts.keys()]) {
+                if (key.startsWith(`${runId}:${nodeId}:`)) this.#aborts.delete(key);
+              }
+            }
           },
         })
           .then(async (finished) => {
@@ -1189,20 +1198,40 @@ export class BackendService {
         throw new Error(`${type} is not implemented by the current run orchestrator`);
       }
       case "attempt.stop": {
-        // 只停这一个节点的尝试。运行本身继续：其他节点照常跑，用户可以在
-        // 管理区继续处理别的请求。
+        // 只停这一个节点的**这一次尝试**。运行本身继续：其他节点照常跑，
+        // 用户可以在管理区继续处理别的请求。迟到/过期尝试号绝不能落到
+        // 同节点的新尝试上——因此按 runId:nodeId:attemptId 精确寻址。
         const nodeId = text("nodeId");
         const runId = text("runId");
-        const controller = this.#aborts.get(`${runId}:${nodeId}`);
+        const attemptId = text("attemptId");
+        const controller = this.#aborts.get(`${runId}:${nodeId}:${attemptId}`);
         if (!controller) {
+          const run = state.runs[runId];
+          if (run?.ownerPid !== undefined && run.ownerPid !== process.pid) {
+            // 没有属主控制通道时如实说不可用，不能假装已经请求停止。
+            if (processAlive(run.ownerPid)) {
+              throw new Error(
+                `attempt.stop is unavailable: run ${runId} is owned by process ${run.ownerPid} and there is no cross-process control channel`,
+              );
+            }
+            throw new Error(
+              `attempt.stop is unavailable: owner process ${run.ownerPid} of run ${runId} has exited; the attempt cannot be stopped`,
+            );
+          }
+          const bound = run?.bindings?.[nodeId]?.attemptId;
+          if (bound && bound !== attemptId) {
+            throw new Error(
+              `attempt ${attemptId} is no longer current for node ${nodeId} in run ${runId} (current attempt ${bound}); late stop refused`,
+            );
+          }
           throw new Error(
-            `no running attempt for node ${nodeId} in run ${runId}; it may have finished already`,
+            `no running attempt for node ${nodeId} in run ${runId} (attempt ${attemptId}); it may have finished already`,
           );
         }
         controller.abort();
         return {
-          result: { runId: text("runId"), nodeId, attemptId: text("attemptId") },
-          detail: `stopping ${nodeId}`,
+          result: { runId, nodeId, attemptId },
+          detail: `stopping ${nodeId} attempt ${attemptId}`,
         };
       }
       case "attempt.retry":

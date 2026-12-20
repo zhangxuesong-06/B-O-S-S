@@ -12,6 +12,7 @@ import path from "node:path";
 
 import type { GraphNode, TaskGraph } from "../planning/graph.js";
 import type { PaneStatus, UiPane, ViewState } from "../ui/transcript.js";
+import type { Route } from "../core/contracts.js";
 import type { SelectedAgent } from "./solo-run.js";
 import {
   configFor,
@@ -40,8 +41,21 @@ export interface GraphTeamOptions {
   /** 真实项目与运行标识；缺省时各节点沿用运行目录名。 */
   projectId?: string;
   runId?: string;
-  onPending?: (pending: SoloPending[]) => void | Promise<void>;
-  onNode?: (nodeId: string, status: string) => void | Promise<void>;
+  /**
+   * 待决请求变化。新回调为 `(route, pending)`，明确空数组只清理该尝试；
+   * 旧的单参数 `(pending)` 回调仍按原样调用（兼容既有单节点调用方）。
+   */
+  onPending?: (route: Route, pending: SoloPending[]) => void | Promise<void>;
+  onNode?: (nodeId: string, status: string, attemptId?: string) => void | Promise<void>;
+  /**
+   * 重试/重新启动节点前通知新尝试身份（B5）。
+   *
+   * 调用方据此先更新运行绑定再启动，旧尝试保留历史目录与身份。
+   */
+  onAttemptRoute?: (
+    nodeId: string,
+    route: { attemptId: string; sessionId: string },
+  ) => void | Promise<void>;
   /** 每次视图帧写入后回调（B4：供服务端发布窗格/条目事件）。 */
   onView?: (view: ViewState) => void | Promise<void>;
   /**
@@ -51,7 +65,7 @@ export interface GraphTeamOptions {
    * 收尾。节点是串行跑的，所以任一时刻最多一个控制器有效；传 null 表示
    * 该节点已结束、不必再登记。
    */
-  onAbort?: (nodeId: string, controller: AbortController | null) => void;
+  onAbort?: (nodeId: string, controller: AbortController | null, attemptId?: string) => void;
   timeoutMs?: number;
   portFactory?: Parameters<typeof runSoloAgent>[0]["portFactory"];
   /** 写边界探测；缺省用 `qualifyScope`。测试可以注入失败证明以验证门槛。 */
@@ -140,6 +154,26 @@ const compose = async (
   }
 };
 
+/**
+ * 节点的尝试身份（B5）。
+ *
+ * 首次执行沿用 `att_<node>_<graphRevision>` / `sess_<node>_<graphRevision>`
+ * （读模型与既有测试的确定性身份）；同一节点重试（ordinal > 1）必须换一组
+ * 新身份，否则迟到的停止、决定和旧事件会落到新尝试上。
+ */
+export const attemptRouteFor = (
+  graphRevision: number,
+  nodeId: string,
+  ordinal = 1,
+): { attemptId: string; sessionId: string } => {
+  const suffix =
+    ordinal > 1 ? `${nodeId}_${graphRevision}_${ordinal}` : `${nodeId}_${graphRevision}`;
+  return {
+    attemptId: `att_${suffix}`,
+    sessionId: `sess_${suffix}`,
+  };
+};
+
 export async function runGraphTeam(
   options: GraphTeamOptions,
 ): Promise<GraphTeamResult> {
@@ -173,6 +207,22 @@ export async function runGraphTeam(
   let viewRevision = 1;
   const viewFile = path.join(options.runRoot, "view.json");
   const viewWriter = viewWriterFor(viewFile);
+  const routeCounters = new Map<string, number>();
+  const notifyPending = async (
+    route: Route,
+    pending: SoloPending[],
+  ): Promise<void> => {
+    const handler = options.onPending;
+    if (!handler) return;
+    if (handler.length >= 2) {
+      await (handler as (route: Route, pending: SoloPending[]) => void | Promise<void>)(
+        route,
+        pending,
+      );
+    } else {
+      await (handler as unknown as (pending: SoloPending[]) => void | Promise<void>)(pending);
+    }
+  };
   const writeView = async (): Promise<void> => {
     // 先冻结这一帧（深拷贝），再交给串行队列发布；之后 panes 继续变化不会
     // 改写已经排队的旧帧或本帧的回调参数。
@@ -247,62 +297,95 @@ export async function runGraphTeam(
     const permission = options.permissionPreflight
       ? await options.permissionPreflight(node, agent, readOnly)
       : { permissionCapabilityVerified: true };
-    // 登记中止控制器：这是 attempt.stop 能找到"正在跑的那个节点"的唯一
-    // 途径。节点结束后立刻注销，避免停到一个已经结束的尝试。
-    const controller = new AbortController();
-    options.onAbort?.(node.id, controller);
-    const result = await runSoloAgent({
-      root: baseRoot,
-      runRoot: path.join(options.runRoot, "nodes", runId),
-      ...(options.projectId ? { projectId: options.projectId } : {}),
-      ...(options.runId ? { runId: options.runId } : {}),
-      agent,
-      goal: options.graph.objective,
-      instruction: prompt,
+    // 同一节点重试必须获得新的尝试/会话身份；先登记新绑定再启动（B5）。
+    const ordinal = (routeCounters.get(node.id) ?? 0) + 1;
+    routeCounters.set(node.id, ordinal);
+    const identity = attemptRouteFor(options.graph.revision, node.id, ordinal);
+    const nodeRunRoot = path.join(options.runRoot, "nodes", runId);
+    const effectiveRunId = options.runId ?? path.basename(nodeRunRoot);
+    const route: Route = {
+      projectId: options.projectId ?? "proj_solo",
+      runId: effectiveRunId,
+      revision: options.graph.revision,
       nodeId: node.id,
-      role: node.role,
-      // 与读模型的窗格身份一致：每个节点一组独立标识，不能都叫 att_solo。
-      attemptId: `att_${node.id}_${options.graph.revision}`,
-      sessionId: `sess_${node.id}_${options.graph.revision}`,
-      writeScopes: node.writeScopes ?? ["."],
-      readScopes: node.readScopes ?? ["."],
-      approvalOperations: node.approvalOperations ?? [],
-      allowFileApproval: node.allowFileApproval === true,
-      permissionCapabilityVerified: permission.permissionCapabilityVerified,
-      ...(permission.permissionBlockReason
-        ? { permissionBlockReason: permission.permissionBlockReason }
-        : {}),
-      // 按请求寻址：多成员同时等许可时，用户批准的是哪一条就只能唤醒哪一条。
-      // 用共享队列会按醒来顺序发放，用户批准乙、甲却拿到批准。
-      decide: (pending) =>
-        waitForSoloDecision(
-          options.decideFile,
-          options.timeoutMs ?? 180_000,
-          requestKey(pending.request),
-          controller.signal,
-        ),
-      onPending: async (pending) => {
-        // 先把当前视图帧（含刚产生的条目）落盘，再对外登记待决请求：
-        // 第二个观察者看到待决时，快照里已经有对应的进展。
-        await writeView();
-        await options.onPending?.(pending);
-      },
-      // 每个成员的事件一产生就写进它自己的窗格，运行中即可 watch。
-      onView: (nodeView) => {
-        const live = nodeView.panes[0];
-        if (!live || !pane) return;
-        pane.entries = [...live.entries];
-        pane.status = live.status;
-        pane.pendingApprovals = [...live.pendingApprovals];
-        pane.lastProgressAt = live.lastProgressAt;
-        void writeView().catch(() => undefined);
-      },
-      timeoutMs: options.timeoutMs,
-      portFactory: options.portFactory,
-      abort: controller.signal,
-    });
-    options.onAbort?.(node.id, null);
-    await saveSoloView(path.join(options.runRoot, "nodes", runId), result.view);
+      attemptId: identity.attemptId,
+      sessionId: identity.sessionId,
+    };
+    await options.onAttemptRoute?.(node.id, identity);
+    // 登记中止控制器：这是 attempt.stop 能找到"正在跑的那个节点"的唯一
+    // 途径。节点结束后立刻注销，避免停到一个已经结束的尝试；异常也走
+    // finally 注销，不能留下可被迟到命令命中的句柄。
+    const controller = new AbortController();
+    options.onAbort?.(node.id, controller, identity.attemptId);
+    let result: Awaited<ReturnType<typeof runSoloAgent>>;
+    try {
+      result = await runSoloAgent({
+        root: baseRoot,
+        runRoot: nodeRunRoot,
+        ...(options.projectId ? { projectId: options.projectId } : {}),
+        ...(options.runId ? { runId: options.runId } : {}),
+        agent,
+        goal: options.graph.objective,
+        instruction: prompt,
+        nodeId: node.id,
+        role: node.role,
+        // 与读模型的窗格身份一致：每个节点/尝试一组独立标识，不能都叫 att_solo。
+        attemptId: identity.attemptId,
+        sessionId: identity.sessionId,
+        // 正式路径传真实确认图、哈希、版本、输入、权限档和独立目录（B5）。
+        revision: options.graph.revision,
+        plan: {
+          graphId: options.graph.graphId,
+          revision: options.graph.revision,
+          hash: options.graph.hash ?? "",
+        },
+        ...(node.inputs ? { inputArtifactIds: node.inputs } : {}),
+        ...(node.permissionProfile ? { permissionProfile: node.permissionProfile } : {}),
+        tempDir: node.tempDir ?? `tmp/${node.id}`,
+        writeScopes: node.writeScopes ?? ["."],
+        readScopes: node.readScopes ?? ["."],
+        approvalOperations: node.approvalOperations ?? [],
+        allowFileApproval: node.allowFileApproval === true,
+        permissionCapabilityVerified: permission.permissionCapabilityVerified,
+        ...(permission.permissionBlockReason
+          ? { permissionBlockReason: permission.permissionBlockReason }
+          : {}),
+        // 按请求寻址：多成员同时等许可时，用户批准的是哪一条就只能唤醒哪一条。
+        // 用共享队列会按醒来顺序发放，用户批准乙、甲却拿到批准。
+        decide: (pending) =>
+          waitForSoloDecision(
+            options.decideFile,
+            options.timeoutMs ?? 180_000,
+            requestKey(pending.request),
+            controller.signal,
+          ),
+        onPending: async (pending) => {
+          // 先把当前视图帧（含刚产生的条目）落盘，再对外登记待决请求：
+          // 第二个观察者看到待决时，快照里已经有对应的进展。
+          await writeView();
+          await notifyPending(route, pending);
+        },
+        // 每个成员的事件一产生就写进它自己的窗格，运行中即可 watch。
+        onView: (nodeView) => {
+          const live = nodeView.panes[0];
+          if (!live || !pane) return;
+          pane.entries = [...live.entries];
+          pane.status = live.status;
+          pane.pendingApprovals = [...live.pendingApprovals];
+          pane.lastProgressAt = live.lastProgressAt;
+          void writeView().catch(() => undefined);
+        },
+        timeoutMs: options.timeoutMs,
+        portFactory: options.portFactory,
+        abort: controller.signal,
+      });
+    } finally {
+      options.onAbort?.(node.id, null, identity.attemptId);
+      // 尝试结束（含异常与中止）：清掉这一次尝试遗留的待决；只清自己的键，
+      // 不能影响仍在等待的其他成员。
+      await notifyPending(route, []).catch(() => undefined);
+    }
+    await saveSoloView(nodeRunRoot, result.view);
     const preview = await previewSoloChanges({
       baseRoot,
       workspace: result.workspace,
