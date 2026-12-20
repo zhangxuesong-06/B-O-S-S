@@ -4791,3 +4791,158 @@ test("tui_arrow_keys_do_not_quit_the_observer", async () => {
     input.pause();
   }
 });
+
+test("dashboard_distinguishes_what_each_pane_is_waiting_for", async () => {
+  // 等依赖、运行、等许可、等答复、待验收、失败、阻塞、结束是八件不同的事。
+  // 笼统说"等待中"会让用户不知道该不该动手。
+  const { stageOf, stageLabel } = await import("../dist/ui/dashboard.js");
+  const node = (over = {}) => ({
+    nodeId: "implement",
+    title: "实现",
+    role: "implementation",
+    status: "running",
+    dependsOn: [],
+    attemptIds: [],
+    artifactIds: [],
+    paneIds: [],
+    readScopes: [],
+    writeScopes: [],
+    ...over,
+  });
+  const paneWith = (over = {}) => ({
+    ...pane("pane_impl", "implementation"),
+    ...over,
+  });
+
+  const actual = {
+    // 节点还没轮到它跑。
+    waitingDependency: stageOf(paneWith({ status: "waiting" }), node({ status: "pending", dependsOn: ["spec"] })),
+    // 窗格自己在等许可。
+    awaitingPermission: stageOf(paneWith({ status: "awaiting_permission" }), node()),
+    // 等的是澄清：只能靠回答处理。
+    awaitingAnswer: stageOf(
+      paneWith({ status: "awaiting_user", pendingApprovals: [{ ref: requestRef({ kind: "ask" }), title: "要不要保留换行" }] }),
+      node(),
+    ),
+    // awaiting_user 但待决的是许可：仍按等许可说。
+    awaitingPermissionViaUser: stageOf(
+      paneWith({ status: "awaiting_user", pendingApprovals: [{ ref: requestRef({ kind: "permit" }), title: "写入" }] }),
+      node(),
+    ),
+    running: stageOf(paneWith({ status: "running" }), node()),
+    awaitingVerification: stageOf(paneWith({ status: "waiting" }), node({ status: "running" })),
+    failed: stageOf(paneWith({ status: "failed" }), node()),
+    blocked: stageOf(paneWith({ status: "blocked" }), node()),
+    finished: stageOf(paneWith({ status: "done" }), node({ status: "done" })),
+  };
+
+  assert.deepEqual(actual, {
+    waitingDependency: "waiting-dependency",
+    awaitingPermission: "awaiting-permission",
+    awaitingAnswer: "awaiting-answer",
+    awaitingPermissionViaUser: "awaiting-permission",
+    running: "running",
+    awaitingVerification: "awaiting-verification",
+    failed: "failed",
+    blocked: "blocked",
+    finished: "finished",
+  });
+  // 八种说法两两不同。
+  const labels = Object.values(actual).map(stageLabel);
+  assert.equal(new Set(labels).size, 8, `labels must be distinct: ${labels.join(",")}`);
+  assert.deepEqual(labels, ["等依赖", "等许可", "等答复", "等许可", "运行", "待验收", "失败", "阻塞", "结束"]);
+});
+
+test("dashboard_pane_title_never_invents_an_identity", async () => {
+  const { paneTitle, currentAction } = await import("../dist/ui/dashboard.js");
+  const node = {
+    nodeId: "implement", title: "实现导出", role: "implementation", status: "running",
+    dependsOn: [], attemptIds: [], artifactIds: [], paneIds: [], readScopes: [], writeScopes: [],
+  };
+  const base = { ...pane("pane_impl", "implementation"), product: "OpenCode" };
+
+  const actual = {
+    // 模型没报告就写"模型未报告"，不拿配置值顶替。
+    noModel: paneTitle(base, node, "running", null),
+    withModel: paneTitle(base, node, "running", "magpie/m"),
+    // 没登记的岗位/产品写"未知"，不补一个看起来合理的值。
+    unknownIdentity: paneTitle(
+      { ...base, role: "", product: "", nodeId: "" },
+      undefined,
+      "running",
+      null,
+    ),
+    // 当前动作取最近一条工具或结果。
+    toolAction: currentAction({
+      ...base,
+      entries: [
+        { id: "e1", kind: "message", text: "开始", time: "10:00", source: "member", progress: true },
+        { id: "e2", kind: "tool", text: "修改 lib/convert.js", time: "10:01", source: "member", progress: true },
+      ],
+    }),
+    emptyAction: currentAction({ ...base, entries: [] }),
+  };
+
+  assert.deepEqual(actual, {
+    noModel: "implementation · OpenCode · 模型未报告 · implement · 实现导出 · 运行",
+    withModel: "implementation · OpenCode · magpie/m · implement · 实现导出 · 运行",
+    unknownIdentity: "未知岗位 · 未知产品 · 模型未报告 · 未知节点 · 运行",
+    toolAction: "工具  修改 lib/convert.js",
+    emptyAction: "暂无动作",
+  });
+});
+
+test("dashboard_management_area_shows_origin_node_scope_and_operation", async () => {
+  // 待办区要能让用户确认"我批的是哪一条"：来源、原节点、范围、操作齐全，
+  // 选中项按完整引用标出，不按标题或序号。
+  const { renderManagementArea } = await import("../dist/ui/dashboard.js");
+  const permit = requestRef({ nodeId: "implement", attemptId: "att_impl_1", sessionId: "sess_impl", nativeId: "0" });
+  const ask = requestRef({ nodeId: "cases", attemptId: "att_cases_1", sessionId: "sess_cases", nativeId: "0", kind: "ask" });
+  const view = createViewState(
+    [
+      {
+        ...pane("pane_impl", "implementation"),
+        pendingApprovals: [{ ref: permit, title: "写入 lib/convert.js", command: "edit", scope: "lib/" }],
+      },
+      {
+        ...pane("pane_cases", "test-author"),
+        pendingApprovals: [{ ref: ask, title: "要保留末尾换行吗", command: null, scope: null }],
+      },
+    ],
+    runHeader({ status: "awaiting_user", unresolvedRequests: 2 }),
+  );
+
+  const none = renderManagementArea(view, null);
+  const selected = renderManagementArea(view, listApprovals(view)[0]);
+
+  assert.deepEqual(
+    {
+      header: none[0],
+      counts: none.length,
+      showsPermitKind: none.some((line) => line.includes("许可 · 写入 lib/convert.js")),
+      showsAskKind: none.some((line) => line.includes("澄清 · 要保留末尾换行吗")),
+      showsOrigin: none.some((line) => line.includes("来源 implementation（pane_impl）")),
+      showsNode: none.some((line) => line.includes("节点 implement")),
+      showsScope: none.some((line) => line.includes("范围 lib/")),
+      showsOperation: none.some((line) => line.includes("操作 edit")),
+      // 没声明范围就明说，不写成空串。
+      undeclaredScope: none.some((line) => line.includes("范围 未声明范围")),
+      showsRequestRef: none.some((line) => line.includes("请求 run_1 / att_impl_1 / 0")),
+      // 选中项标出。
+      selectedMarked: selected.filter((line) => line.startsWith("▶")).length,
+    },
+    {
+      header: "管理区  2 个待决请求",
+      counts: 8,
+      showsPermitKind: true,
+      showsAskKind: true,
+      showsOrigin: true,
+      showsNode: true,
+      showsScope: true,
+      showsOperation: true,
+      undeclaredScope: true,
+      showsRequestRef: true,
+      selectedMarked: 1,
+    },
+  );
+});
