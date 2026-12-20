@@ -48,6 +48,18 @@
 
 ### 2026-12-20 — F4：停止与取消的入口与反馈
 
+- 前端已拣选 `6bb194d` → `2ac7b39`、`b809066` → `6be9e96` 并推送；拣后 `src/cli/settings.ts` 与
+  `test/backend-service-dispatch.test.mjs` 与 `6bb194d` 逐字相同，WORKLOG 冲突为纯插入。
+- **F3 双进程验收 8/8 全绿，连跑四次一致**：A 侧 `streams(自己的 runId)=true`、批准回执
+  `completed`（`approve recorded`）、端口收到决定 1 条、终态 `completed`/无 reason/待决 0；
+  B 侧独立进程 `streams(runId)=false`、看到工具事件 `{"tool":"write","target":"readme.md"}`、
+  看到完整待决引用（`nativeId: f3-permit-1`）、看到目标 runId 后才放行 A、决定后
+  `sawDecision:true` 且 `finalPending:0`、终态 `completed`/`timedOut:false`。
+- 修复前后直接对照：同一脚本修复前 4 次中 3 次 A `failed`（`EPERM rename`）；修复后 4/4
+  `completed`。证据：`E:\boss-backups\f3-dual-evidence-after-fix\`。
+- 前端全量（含后端新增的 `project_state_save_retries_while_a_reader_holds_the_file`）：
+  **491 项 476 通过 / 0 失败 / 15 跳过**。F3 关闭；前端继续 F4，后端无新增待办。
+
 - **新增 `src/ui/stop-feedback.ts`**：两个动作粒度不同——`attempt.stop` 只停一个节点的这一次尝试、运行继续；`run.cancel` 取消整次运行。
 - **入口按能力开放，能否触达由回执说**：窗格有 `stop` 能力才给入口；没登记能力时按未登记处理，不替后端判断。**快照不带 `ownerPid`**，前端无法预先区分“本进程可停”与“跨进程不可停”，只能提交后看回执——后端对跨进程属主如实报 `unavailable`，界面照实说并提示去发起它的窗口停止，不假装已请求。
 - **已请求 ≠ 已停**：中止是异步的，编排层收尾后运行才变成 `blocked` + “stopped by user”；文案明说收尾后显示为“阻塞（用户停止）”而不是失败。
