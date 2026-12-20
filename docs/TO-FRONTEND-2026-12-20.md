@@ -84,3 +84,13 @@ type ConfigureResult = {
 - `task.update`：`{ graphId, revision, goal?, delegation?, changes?: [{ nodeId, readScopes?, writeScopes?, acceptance? }] }`；成功返回 `{ task: TaskSummary, daemonCount: 1 }`（新 revision+1、state draft、hash null），detail 含新版本号。版本不匹配/空更新/越界范围/缺验收/未知节点/未知图/lead-only 冲突/已确认图均 failed 且不改图。
 - `task.confirm` 必须带用户看到的 `revision`；旧版本确认 failed，detail 含 `revision`，图仍保留最新草稿。
 - `snapshot({ graphId })` 的 `graph` 增加 `preview`、`delegation`、`finalAcceptance`、`requiresIndependentReview`；节点增加 `inputs/outputs/acceptance/approvalOperations/allowFileApproval/permissionProfile/workspacePolicy/tempDir/owner/suggestedConfig`（`suggestedConfig` 只含 configId/agentId/product/model，无凭据）。
+
+
+## B7 完成（后续提交）
+
+| 顺序 | 提交 | 父提交 | 内容 |
+| --- | --- | --- | --- |
+| 9 | `e47ebba` | `879641f` | B7 执行器按确认图角色/范围运行，支持非 CSV 任意路径与测试文件名，重试替换旧组合产物 |
+
+- 前端 F5/F6 无需新接口形状；确认图的节点名不再需要固定为 spec/implement/cases，角色齐全即可执行。
+- 测试文件目录从 tests/ 扩展为 test/tests/checks 或 *.test.* / *.spec.*；T24 新增 non_csv_paths_follow_confirmed_graph。

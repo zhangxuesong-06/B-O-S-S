@@ -40,6 +40,18 @@
 
 ## 工作记录
 
+### 2026-12-20 — B7 执行器跟随确认图的角色、范围与非 CSV 路径（`e47ebba`）
+
+- **节点身份去模板化**：`graph-team` 不再依赖 `spec/implement/cases` 固定节点名，按确认图的
+  角色（lead/analysis → implementation → test-author → verification）排序与选择节点；节点可叫
+  `design/build/checks/accept`。分析节点、实现节点、测试节点按角色运行，缺少实现/测试时如实失败。
+- **测试产物与组合**：宿主验收只运行测试节点自己改动的测试文件，路径规则从固定 `tests/` 泛化为
+  `test/tests/checks` 或 `*.test.* / *.spec.*`（支持 `checks/convert.test.cjs`、`lib/*.test.js`）；
+  同一节点重试时替换验证组合里的旧尝试，旧产物不再混入验收/交付。
+- **测试**：`T24` 新增 `non_csv_paths_follow_confirmed_graph`（确认图节点 design/build/checks/accept，
+  产物 `lib/convert.js` 与 `checks/convert.test.cjs`，断言 changed 列表、验证副本内容与无 `src/export/`）；
+  T24 原有 CSV/重试/越界/宿主仅跑测试文件用例继续通过；`T24` 相关回归 17 项全通过（含 B1–B6 变更）。
+
 ### 2026-12-20 — B6 图版本、草稿修订与确认页数据（`45514ec`）
 
 - **确认必须针对调用者看到的版本**：服务 `task.confirm` 把 payload.revision 传给 `confirmTask`；
