@@ -40,6 +40,32 @@
 
 ## 工作记录
 
+### 2026-12-20 — B1 启动预检与 B2 团队冷启动许可证据（`e473713`）
+
+- **B1 启动预检（`preflightRun`）**：`runTask` / 服务 `run.start` 在登记运行和启动端口前按图形态与
+  已选岗位预检。`change-and-verify` 四节点（spec/implement/cases/verify）按实际节点/岗位校验；缺
+  Lead、只选 Lead（缺成员/执行器）、未知节点/岗位、文献图、空图都返回具体可操作原因，零次误启动、
+  不改草图；成员与 Lead 都未选仍走合成引导（`mode: synthetic`），不把引导当正式执行。显式
+  `BOSS_TEAM_FAKE/LIVE` 测试入口保留。
+- **B1 服务启动信号**：`run.start` 改成 `started / failed` 信号，`onStarted` 前的异常立即返回具体原因
+  （不再等 5 秒超时）；已启动后的异常按本次 runId 落盘 `failed`、清空待决、补记节点 `failed` 结果、
+  注销该运行中止控制器并发 `run.finished`，不再用同图旧运行顶替；`node.status` 归属本次运行。
+- **B2 许可预检**：从 `runSelectedAgent` 提炼 `preflightPermissionCapability`（单人/团队写岗位/图节点
+  共用），按 `configId/version/profile/identityHash` 复用已验证证据（同一配置第二岗位命中缓存），
+  冷启动在受管临时副本做一次拒绝往返并按项目串行写证据；并发探测按身份合并。`runGraphTeam` 的
+  节点启动依赖 `permissionPreflight` 由 `runGraphTask` 提供；探测失败时 `runSoloAgent` 在第一条
+  许可请求立即拒绝、给出阻塞原因并以 blocked 收尾（零待决、不等 180/240 秒）。
+- **B2 权限请求目标与投递**：`toolPaths` 不再要求路径含分隔符，相对路径也参与 `writeScopes` 检查；
+  文件许可无法解析目标时直接拒绝，不按空目标放行；决定 `port.send` 异常按 unknown 处理并记录
+  “待核实”，不自动重发决定。
+- **测试**：`backend-service-dispatch` 新增 `team_without_lead_never_runs_first_node`、
+  `run_start_failure_before_and_after_started_reports_the_new_run_only`；`capability-evidence` 新增
+  `team_first_write_probes_before_permission`（实测 `probes=1`、writer 待决时快照含 `approve`、决定
+  恰好投递一次、换版本/profile/指纹重新探测）与
+  `team_probe_failure_blocks_immediately_with_no_pending_requests`。两处反证（关闭预检、关闭证据缓存）
+  目标测试变红后恢复 sha256 一致。相关套件：dispatch / capability-evidence / request-addressing /
+  scope-gate / write-authority / T12 / run-identity / team-decisions / run-control 共 **67 项全通过**。
+
 ### 2026-12-20 — 后端后续指导与本机联调顺序
 
 - [后端任务卡和验收步骤](docs/superpowers/plans/2026-12-20-backend-local-workflow.md) · [前端配套任务](../B-O-S-S/docs/superpowers/plans/2026-12-20-frontend-local-workflow.md)。核查点为后端 `1e0e9b9`、前端 `f2e0b99`。本树维护共享契约、应用服务、派工、权限、工作区及 `src/cli/tasks.ts`，前端树集成打包。
