@@ -4497,3 +4497,134 @@ test("the_snapshot_observer_reports_an_unknown_run_instead_of_waiting", async ()
   source.close();
   await client.close();
 });
+
+test("dashboard_browsing_sends_zero_commands", async () => {
+  // 同屏管理界面的基本性质：浏览只改本地状态，一个命令都不许发。
+  // 两个窗格、两条待决请求；滚动、搜索、展开、切焦点之后命令数仍为 0。
+  const { FrontendClient } = await import("../dist/frontend/client.js");
+  const permitA = requestRef({ nodeId: "implement", attemptId: "att_impl_1", sessionId: "sess_impl", nativeId: "0" });
+  const permitB = requestRef({ nodeId: "cases", attemptId: "att_cases_1", sessionId: "sess_cases", nativeId: "0" });
+  const snapshot = snapshotFixture({
+    run: runHeader({ status: "awaiting_user", unresolvedRequests: 2 }),
+    panes: [
+      paneSnapshot({
+        paneId: "pane_impl",
+        nodeId: "implement",
+        attemptId: "att_impl_1",
+        sessionId: "sess_impl",
+        role: "implementation",
+        entries: [
+          { id: "e1", kind: "message", text: "开始写导出", time: "10:00", source: "member", progress: true },
+          { id: "e2", kind: "tool", text: "读取 src/export/a.ts", time: "10:01", source: "member", progress: true },
+        ],
+        pendingApprovals: [{ ref: permitA, title: "写入 src/export/a.ts", command: "edit", scope: "src/export/" }],
+      }),
+      paneSnapshot({
+        paneId: "pane_cases",
+        nodeId: "cases",
+        attemptId: "att_cases_1",
+        sessionId: "sess_cases",
+        role: "test-author",
+        entries: [
+          { id: "e3", kind: "message", text: "编写用例", time: "10:02", source: "member", progress: true },
+        ],
+        pendingApprovals: [{ ref: permitB, title: "写入 tests/a.test.ts", command: "edit", scope: "tests/" }],
+      }),
+    ],
+    requests: [
+      { request: permitA, paneId: "pane_impl", kind: "permit", text: "写入 src/export/a.ts", command: "edit", scope: "src/export/", status: "pending" },
+      { request: permitB, paneId: "pane_cases", kind: "permit", text: "写入 tests/a.test.ts", command: "edit", scope: "tests/", status: "pending" },
+    ],
+  });
+
+  const transport = fakeTransport(snapshot, []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  const before = transport.calls.execute.length;
+  // 浏览四类动作：滚动、搜索、展开、切焦点。
+  client.browse({ type: "scroll", paneId: "pane_impl", delta: 1 });
+  client.browse({ type: "search", paneId: "pane_impl", query: "导出" });
+  client.browse({ type: "expand", paneId: "pane_impl" });
+  client.browse({ type: "focusPane", paneId: "pane_cases" });
+  client.browse({ type: "focus", paneId: "pane_cases", focus: "management" });
+
+  const actual = {
+    sent: transport.calls.execute.length - before,
+    // 本地状态确实变了。
+    scrolled: client.view.panes.find((p) => p.id === "pane_impl").scrollOffset,
+    searched: client.view.panes.find((p) => p.id === "pane_impl").search,
+    expanded: client.view.panes.find((p) => p.id === "pane_impl").expanded,
+    activePane: client.view.activePaneId,
+    focus: client.view.focus,
+    // 待决请求原样还在：浏览不消费请求。
+    approvals: listApprovals(client.view).length,
+  };
+
+  assert.deepEqual(actual, {
+    sent: 0,
+    scrolled: 1,
+    searched: "导出",
+    expanded: true,
+    activePane: "pane_cases",
+    focus: "management",
+    approvals: 2,
+  });
+  await client.close();
+});
+
+test("reverse_two_permissions_after_focus_change", async () => {
+  // 两个成员同 nativeId（真实工具从 0 编号），用户先切窗格再倒序处理：
+  // 每个决定必须回到它选中请求所属的那个引用上。
+  const { FrontendClient } = await import("../dist/frontend/client.js");
+  const keyA = requestRef({ nodeId: "implement", attemptId: "att_impl_1", sessionId: "sess_impl", nativeId: "0" });
+  const keyB = requestRef({ nodeId: "cases", attemptId: "att_cases_1", sessionId: "sess_cases", nativeId: "0" });
+  const snapshot = snapshotFixture({
+    run: runHeader({ status: "awaiting_user", unresolvedRequests: 2 }),
+    panes: [
+      paneSnapshot({
+        paneId: "pane_impl",
+        nodeId: "implement",
+        attemptId: "att_impl_1",
+        sessionId: "sess_impl",
+        role: "implementation",
+        pendingApprovals: [{ ref: keyA, title: "写入 src/export/a.ts", command: "edit", scope: "src/export/" }],
+      }),
+      paneSnapshot({
+        paneId: "pane_cases",
+        nodeId: "cases",
+        attemptId: "att_cases_1",
+        sessionId: "sess_cases",
+        role: "test-author",
+        pendingApprovals: [{ ref: keyB, title: "写入 tests/a.test.ts", command: "edit", scope: "tests/" }],
+      }),
+    ],
+    requests: [
+      { request: keyA, paneId: "pane_impl", kind: "permit", text: "写入 src/export/a.ts", command: "edit", scope: "src/export/", status: "pending" },
+      { request: keyB, paneId: "pane_cases", kind: "permit", text: "写入 tests/a.test.ts", command: "edit", scope: "tests/", status: "pending" },
+    ],
+  });
+
+  const transport = fakeTransport(snapshot, []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  // 先切焦点到 B，再倒序：先批 B，后拒 A。
+  client.browse({ type: "focusPane", paneId: "pane_cases" });
+  await client.act({ type: "approve", requestRef: keyB });
+  await client.act({ type: "reject", requestRef: keyA });
+
+  const sent = transport.calls.execute
+    .filter((envelope) => envelope.type === "request.approve" || envelope.type === "request.deny")
+    .map((envelope) => [envelope.type, requestKey(envelope.payload.request)]);
+
+  assert.deepEqual(sent, [
+    ["request.approve", requestKey(keyB)],
+    ["request.deny", requestKey(keyA)],
+  ]);
+  // 焦点切换本身不产生命令。
+  assert.equal(transport.calls.execute.filter((e) => e.type === "focusPane").length, 0);
+  await client.close();
+});

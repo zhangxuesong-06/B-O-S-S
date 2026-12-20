@@ -602,6 +602,11 @@ export class FrontendClient {
         return { type: "expand", paneId: action.paneId };
       case "focusPane":
         return { type: "focus", paneId: action.paneId };
+      case "focus":
+        // 切到管理区（Tab）；不带 focus 时回到窗格。
+        return action.focus === undefined
+          ? { type: "focus", paneId: action.paneId }
+          : { type: "focus", paneId: action.paneId, focus: action.focus };
       default:
         return null;
     }

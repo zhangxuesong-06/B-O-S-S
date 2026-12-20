@@ -1060,6 +1060,13 @@ export type UiAction =
   | { type: "search"; paneId: string; query: string }
   | { type: "expand"; paneId: string }
   | { type: "focusPane"; paneId: string }
+  /**
+   * 切到管理区（或回到窗格）。
+   *
+   * `ViewEvent` 早就支持这个，但 `UiAction` 没有对应动作——同屏界面想切到
+   * 管理区就没有入口，只能停在窗格上。
+   */
+  | { type: "focus"; paneId: string; focus?: "transcript" | "management" }
   | { type: "approve" | "reject"; requestRef: RequestRef; paneId?: string }
   | { type: "toggleMemberInput"; paneId: string }
   | { type: "sendMember"; paneId: string; text: string }
