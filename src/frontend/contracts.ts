@@ -95,6 +95,7 @@ export type TaskTemplate = BackendPayloads["task.create"]["template"];
  */
 export type ClientCommand =
   | { type: "project.open"; root: string; commandId?: string }
+  | ({ type: "project.configure"; commandId?: string } & BackendPayloads["project.configure"])
   | { type: "agent.refresh"; commandId?: string }
   | { type: "agent.models"; candidateId: string; commandId?: string }
   | { type: "agent.select"; candidateId: string; model: string | null; role: "member" | "lead"; commandId?: string }
@@ -347,6 +348,18 @@ export function assertCommandRoutable(command: ClientCommand): void {
       return;
     case "agent.refresh":
       return;
+    case "project.configure": {
+      const checkChoice = (field: "member" | "lead") => {
+        const choice = command[field];
+        requireText(type, `${field}.candidateId`, choice?.candidateId);
+        if (choice?.model !== null && typeof choice?.model !== "string") {
+          throw new Error(`${type}: ${field}.model must be a string or null`);
+        }
+      };
+      checkChoice("member");
+      if (command.lead != null) checkChoice("lead");
+      return;
+    }
     case "project.open":
       requireText(type, "root", command.root);
       return;

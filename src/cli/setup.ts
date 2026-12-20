@@ -1,6 +1,7 @@
 /** 首次运行向导（双击入口）。 */
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -21,17 +22,11 @@ import {
 import {
   agentLabel,
   discoverAgents,
-  selectAgent,
   summarize,
 } from "./agents.js";
 import { chooseFromList, createKeyReader, keyPickAvailable, type KeyReader } from "./key-pick.js";
 import { discoverModels, type ModelProvider } from "./model-catalog.js";
-import {
-  loadProjectState,
-  rememberWorkspace,
-  saveProjectState,
-  type ProjectState,
-} from "./settings.js";
+import { dataDirFor, loadProjectState } from "./settings.js";
 
 const ask = async (
   rl: ReturnType<typeof createInterface>,
@@ -368,6 +363,8 @@ export interface SetupResult {
 const NONE: SetupResult = { root: null, remembered: false };
 
 export async function runSetup(options: SetupOptions = {}): Promise<SetupResult> {
+  let client: FrontendClient | undefined;
+  let saved: SetupResult | undefined;
   const rl = options.ask ? null : createInterface({ input: process.stdin, output: process.stdout });
   // 注入的提问函数直接用；否则走自己的 readline。
   const askUser: WizardPrompt = async (question, fallback) => {
@@ -415,8 +412,10 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
     }
     const root = path.resolve(workspace);
 
-    // 目标项目已有什么：成员与 Lead 都从这里读，供"沿用"与"解除绑定"用。
-    const target = await loadProjectState(root);
+    // loadProjectState 会为新目录建档。只预览已有项目，用户取消时不留下空项目。
+    const target = existsSync(path.join(dataDirFor(root), "project.json"))
+      ? await loadProjectState(root)
+      : undefined;
 
     printAgents(launchable);
     console.log("");
@@ -429,13 +428,11 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
       console.log("已取消：没有改动任何配置。");
       return NONE;
     }
-    const byId = options.agentId
+    const member = options.agentId !== undefined
       ? launchable.find((entry) => entry.candidate.id === options.agentId)
-      : undefined;
-    const pick = Number(pickAnswer);
-    const member = byId ?? launchable[Math.min(Math.max(pick, 1), launchable.length) - 1];
+      : launchable[Number(pickAnswer) - 1];
     if (!member) {
-      console.log("没有选中成员：没有改动任何配置。");
+      console.log(`找不到可用的成员「${options.agentId ?? pickAnswer}」，配置未改动。`);
       return NONE;
     }
     const memberSummary = summarize(member.candidate);
@@ -465,12 +462,16 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
     let lead: { candidate: Candidate; model: string | null } | null | undefined;
     if (options.leadId !== undefined) {
       const leadEntry = launchable.find((entry) => entry.candidate.id === options.leadId);
-      lead = leadEntry ? { candidate: leadEntry.candidate, model: null } : null;
+      if (!leadEntry) {
+        console.log(`找不到可用的 Lead「${options.leadId}」，配置未改动。`);
+        return NONE;
+      }
+      lead = { candidate: leadEntry.candidate, model: null };
     } else if (options.yes) {
       lead = undefined;
     } else {
       const leads = launchable.filter((entry) => /dsh|deepseek/i.test(entry.candidate.product));
-      const current = target.leadAgent ?? null;
+      const current = target?.leadAgent ?? null;
       console.log("");
       console.log(`目标项目当前 Lead：${agentLabel(current)}`);
       console.log("  0. 沿用目标项目当前设置");
@@ -506,38 +507,41 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
 
     // ── 落盘阶段 ──────────────────────────────────────────────────────
     await mkdir(root, { recursive: true });
-    const state = await loadProjectState(root);
-    const chosenMember = await selectAgent(state, member.candidate.id, {
-      candidates,
-      model: model || null,
+    // 在目标项目提交一条命令，两个选择都通过后由服务保存并更新最近目录。
+    // 正式运行时服务重新核实候选，测试提供与展示阶段相同的发现结果。
+    if (!options.candidates) console.log("正在核实所选 Agent 并保存配置…");
+    client = new FrontendClient(
+      serviceTransport(createService({
+        root,
+        events: new EventStream(),
+        ...(options.candidates ? { discoverCandidates: async () => candidates } : {}),
+      })),
+      { client: CLI_CLIENT_ID },
+    );
+    const opened = await client.open();
+    const receipt = await client.send({
+      type: "project.configure",
+      member: { candidateId: member.candidate.id, model: model || null },
+      ...(lead === undefined ? {} : {
+        lead: lead === null ? null : { candidateId: lead.candidate.id, model: lead.model },
+      }),
     });
-    console.log(`成员：${agentLabel(chosenMember)}`);
-
-    if (lead === null) {
-      state.leadAgent = null;
-      await saveProjectState(state);
-      console.log("Lead：已解除绑定");
-    } else if (lead) {
-      const chosenLead = await selectAgent(state, lead.candidate.id, {
-        candidates,
-        role: "lead",
-        model: lead.model,
-      });
-      console.log(`Lead：${agentLabel(chosenLead)}`);
-    } else {
-      console.log(`Lead：沿用目标项目当前设置（${agentLabel(state.leadAgent ?? null)}）`);
+    if (receipt.status !== "completed") {
+      throw new Error(receipt.detail ?? `配置保存失败（${receipt.status}）`);
     }
-
-    // 最近目录单独写：它失败不影响项目本身，但要如实告诉用户重启会回到旧目录。
-    let remembered = true;
-    try {
-      await rememberWorkspace(root);
-    } catch (error) {
-      remembered = false;
-      console.log(
-        `项目已保存，但最近目录没有更新：重启仍会打开旧目录。` +
-          `原因：${error instanceof Error ? error.message : String(error)}`,
-      );
+    const result = receipt.result;
+    if (!result || result.projectId !== opened.project.projectId || result.root !== root ||
+        typeof result.remembered !== "boolean") {
+      throw new Error("无法核实保存回执，请重新打开目标项目检查配置。");
+    }
+    const remembered = result.remembered;
+    saved = { root, remembered };
+    const state = await loadProjectState(root);
+    console.log(`成员：${agentLabel(state.agent)}`);
+    console.log(lead === null ? "Lead：已解除绑定" : `Lead：${agentLabel(state.leadAgent)}`);
+    if (!remembered) {
+      console.log("项目已保存，但最近目录没有更新。下次启动请核对工作目录。" +
+        (result.rememberedError ? ` 原因：${result.rememberedError}` : ""));
     }
 
     // 只保存不启动任务：重配不该被强推进首任务。
@@ -553,18 +557,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
           "第一个任务要做什么？（默认：在 hello.txt 写入 Hello）",
           "在 hello.txt 写入 Hello，并给出可审阅的差异",
         );
-    // 任务流程全部经前端客户端发命令。真后端没有 discover 注入口，`agent.refresh`
-    // 会自己再扫一次——结果等价，只是多一次扫描。
-    const client = new FrontendClient(
-      serviceTransport(createService({ root, events: new EventStream() })),
-      { client: CLI_CLIENT_ID },
-    );
-    try {
-      await client.open();
-      await runGoalWizard(client, goal, prompt, options.autoApprove === true);
-    } finally {
-      await client.close();
-    }
+    await runGoalWizard(client, goal, prompt, options.autoApprove === true);
     console.log("");
     console.log("完成。以后可以双击桌面「B-O-S-S」快捷方式打开主界面。");
     console.log(`工作目录：${root}`);
@@ -581,8 +574,10 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
         // stdin 已关闭（自动化/管道）：直接退出。
       }
     }
-    return NONE;
+    // 首任务失败不撤销此前已经完成的项目配置。
+    return saved ?? NONE;
   } finally {
     rl?.close();
+    await client?.close();
   }
 }

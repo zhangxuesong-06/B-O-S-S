@@ -136,7 +136,6 @@ export async function runHome(): Promise<void> {
         // 提问函数要传下去：两个 readline 抢同一个 stdin 会互相吃掉输入。
         // 传了 `ask` 之后向导不会再自建接口，所以菜单这层也不必先关——
         // 先 close 再把 prompt 递进去，等于递给它一个已关闭的接口。
-        await client.close();
         const result = await runSetup({
           defaultWorkspace: current.root,
           configureOnly: true,
@@ -145,15 +144,22 @@ export async function runHome(): Promise<void> {
         if (result.root === null) {
           console.log("回到主菜单（配置未改动）。");
         } else {
-          activeRoot = result.root;
-          client = new FrontendClient(
-            serviceTransport(createService({ root: activeRoot, events: new EventStream() })),
+          // 取消、保存被拒或新项目打开失败时，原客户端仍能接收下一条命令。
+          const next = new FrontendClient(
+            serviceTransport(createService({ root: result.root, events: new EventStream() })),
             { client: CLI_CLIENT_ID },
           );
-          await client.open();
-          if (!result.remembered) {
-            console.log("项目已保存，但最近目录没有更新：重启仍会打开旧目录。");
+          try {
+            await next.open();
+          } catch (error) {
+            await next.close();
+            console.error(`配置已保存，打开目标项目失败，继续使用原工作目录。${String(error)}`);
+            continue;
           }
+          const previous = client;
+          activeRoot = result.root;
+          client = next;
+          await previous.close();
         }
         continue;
       }

@@ -11,7 +11,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -371,8 +371,85 @@ test("an_unrecognised_lead_answer_changes_nothing", async () => {
       }),
     );
     assert.equal(result.root, null);
-    const after = await readState(rootA);
-    // 没有选成员之前就返回了：项目里不该有成员。
-    assert.equal(after.agent ?? null, null);
+    // 即使是空项目也会被“最近目录”恢复逻辑找到。取消时不能提前建档。
+    await assert.rejects(readState(rootA), { code: "ENOENT" });
+  });
+});
+
+const configure = (workspace, extra = {}) => quiet(() => runSetup({
+  workspace, candidates: CANDIDATES, configureOnly: true, models: [],
+  ask: scripted([]).ask, ...extra,
+}));
+
+test("wizard_submits_one_project_configure_for_both_roles", async () => {
+  await withSandbox(async ({ dir }) => {
+    const root = path.join(dir, "new project");
+    const result = await configure(root, {
+      model: "provider/member", ask: scripted([["选择只读 Lead", "L1"]]).ask,
+    });
+    assert.deepEqual(result, { root, remembered: true });
+    const state = await readState(root);
+    assert.equal(state.agent.requestedModel, "provider/member");
+    assert.equal(state.leadAgent.candidateId, "cand_dsh");
+    const receipts = path.join(dataDirFor(root), "receipts");
+    const files = (await readdir(receipts)).filter(name => name.endsWith(".json"));
+    assert.equal(files.length, 1);
+    const { receipt } = JSON.parse(await readFile(path.join(receipts, files[0]), "utf8"));
+    assert.equal(receipt.type, "project.configure");
+    assert.equal(receipt.status, "completed");
+    assert.equal(receipt.result.member.agentId, state.agent.candidateId);
+    assert.equal(receipt.result.lead.agentId, state.leadAgent.candidateId);
+  });
+});
+
+test("wizard_invalid_selections_never_replace_the_saved_project_or_recent_root", async () => {
+  await withSandbox(async ({ dir, appData }) => {
+    const root = path.join(dir, "saved");
+    await configure(root, { leadId: "cand_dsh", model: "original" });
+    await configure(path.join(dir, "recent"));
+    const project = path.join(dataDirFor(root), "project.json");
+    const recent = path.join(appData, "B-O-S-S", "last-workspace.json");
+    const before = await Promise.all([readFile(project), readFile(recent)]);
+    for (const extra of [
+      { agentId: "missing" }, { leadId: "missing" },
+      { ask: scripted([["选择成员 Agent", "99"]]).ask },
+    ]) {
+      assert.equal((await configure(root, extra)).root, null);
+      assert.deepEqual(await Promise.all([readFile(project), readFile(recent)]), before);
+    }
+  });
+});
+
+test("wizard_respects_backend_active_run_rejection", async () => {
+  await withSandbox(async ({ dir, appData }) => {
+    const root = path.join(dir, "active");
+    await configure(root, { model: "original" });
+    const project = path.join(dataDirFor(root), "project.json");
+    const recent = path.join(appData, "B-O-S-S", "last-workspace.json");
+    const state = await readState(root);
+    state.runs.run_active = {
+      runId: "run_active", graphId: "tg_active", revision: 1, mode: "live",
+      createdAt: new Date().toISOString(), ownerPid: process.pid,
+      status: "running", pendingRequests: [], reason: null,
+    };
+    await writeFile(project, JSON.stringify(state));
+    const before = await Promise.all([readFile(project), readFile(recent)]);
+    assert.equal((await configure(root, { model: "changed" })).root, null);
+    assert.deepEqual(await Promise.all([readFile(project), readFile(recent)]), before);
+    const folder = path.join(dataDirFor(root), "receipts");
+    const receipts = await Promise.all((await readdir(folder)).map(async name =>
+      JSON.parse(await readFile(path.join(folder, name), "utf8")).receipt));
+    assert.ok(receipts.some(r => r.type === "project.configure" &&
+      r.status === "failed" && r.detail.includes("run_active")));
+  });
+});
+
+test("wizard_keeps_the_saved_root_when_recent_workspace_cannot_be_updated", async () => {
+  await withSandbox(async ({ dir, appData }) => {
+    const root = path.join(dir, "saved project");
+    await mkdir(path.join(appData, "B-O-S-S", "last-workspace.json"), { recursive: true });
+    const result = await configure(root, { leadId: "cand_dsh" });
+    assert.deepEqual(result, { root, remembered: false });
+    assert.equal((await readState(root)).leadAgent.candidateId, "cand_dsh");
   });
 });
