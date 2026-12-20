@@ -258,7 +258,11 @@ export async function startRun(
 
   try {
     const receipt = await client.send(command);
-    const fromReceipt = startedRunOf(receipt.result?.run);
+    // 真服务给扁平的 `{ runId, graphId, status, background }`；过渡桥接给嵌套的
+    // `{ run: {...} }`。两种都认——只认嵌套就读不到本次运行的 runId，
+    // 等待终态时只能退回"排除启动前那一次"，别的运行先结束就会被误当成自己的。
+    const fromReceipt =
+      startedRunOf(receipt.result?.run) ?? startedRunOf(receipt.result);
     if (receipt.status !== "completed" && receipt.status !== "accepted") {
       // 运行确实启动过（事件已到）就把起始行报完，再报错。
       if (startedCall) await startedCall;
@@ -288,7 +292,20 @@ export async function startRun(
       };
     }
 
+    // 后台运行：只认本次启动的这次运行。
+    //
+    // 旧实现读单个"最近结束"槽位并只排除 previousRunId——另一次运行先结束时
+    // 会被当成自己的终态（同屏里多个运行并行是常态）。现在按本次的 runId 取，
+    // 别的运行结束不影响等待；本次运行的终态自己存一份，跨视图重载也还在。
+    const ownRunId = fromReceipt?.runId || started.line?.runId || null;
     const ready = await client.waitFor(() => {
+      if (ownRunId) {
+        const own = client.finishedOf(ownRunId);
+        if (!own) return false;
+        finished.value = own;
+        return true;
+      }
+      // 事件与回执都没给出 runId 时退回旧判断：只能排除启动前那一次。
       const current = client.finished;
       if (!current || current === before) return false;
       if (previousRunId && current.runId === previousRunId) return false;
@@ -297,6 +314,8 @@ export async function startRun(
     }, timeoutMs);
     const done = finished.value;
     if (!ready || !done) throw new Error(`run.start timed out after ${timeoutMs}ms`);
+    // 取走：终态按运行存着，不取走会一直留着。
+    if (ownRunId) client.takeFinished(ownRunId);
     const line = await reportStarted(
       fromReceipt ?? { runId: done.runId, status: "running", pendingRequests: [] },
     );

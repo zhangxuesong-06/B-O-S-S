@@ -4628,3 +4628,110 @@ test("reverse_two_permissions_after_focus_change", async () => {
   assert.equal(transport.calls.execute.filter((e) => e.type === "focusPane").length, 0);
   await client.close();
 });
+
+test("start_run_ignores_another_run_finishing_first", async () => {
+  // 同屏里多个运行并行是常态。旧实现读单个"最近结束"槽位并只排除启动前
+  // 那一次运行——别的运行先结束时会被当成自己的终态。
+  const { startRun } = await import("../dist/frontend/cli-shell.js");
+  const transport = fakeTransport(snapshotFixture(), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  // run.start 必须是后台运行：回执只说"已启动"，终态随事件到达。
+  transport.setReceipt((envelope) =>
+    envelope.type === "run.start"
+      ? { status: "completed", result: { runId: "run_own", graphId: "tg_own", status: "running", background: true } }
+      : { status: "completed" },
+  );
+  const started = [];
+  const running = startRun(
+    client,
+    { type: "run.start", graphId: "tg_own", baseFrom: null },
+    (line) => { started.push(line.runId); },
+    2_000,
+  );
+
+  // 等 run.start 的回执回来。
+  await client.sync();
+  const ownRunId = "run_own";
+
+  // 另一次运行先结束：它不是本次启动的。
+  transport.push(
+    backendEvent(6, "run.finished", { runId: "run_other", status: "failed", reason: "别的运行失败了" }, { origin: "scheduler", source: "backend" }),
+  );
+  await client.sync();
+  const notYet = client.finishedOf(ownRunId);
+
+  // 本次运行随后才结束。
+  transport.push(
+    backendEvent(7, "run.finished", { runId: ownRunId, status: "completed", reason: null }, { origin: "scheduler", source: "backend" }),
+  );
+  const outcome = await running;
+
+  assert.deepEqual(
+    {
+      // 别的运行先结束时，本次运行还没到终态。
+      notYet,
+      // 拿到的终态是本次运行的，不是别人的。
+      runId: outcome.runId,
+      status: outcome.status,
+      reason: outcome.reason ?? null,
+      // 别的运行的终态没有被顶掉。
+      otherStillRecorded: client.finishedOf("run_other")?.status ?? null,
+      // 本次运行的终态被取走。
+      ownTaken: client.finishedOf(outcome.runId),
+    },
+    {
+      notYet: null,
+      runId: ownRunId,
+      status: "completed",
+      reason: null,
+      otherStillRecorded: "failed",
+      ownTaken: null,
+    },
+  );
+  await client.close();
+});
+
+test("a_terminal_state_stays_per_run_until_it_is_taken", async () => {
+  // 终态按运行各自存一份，取走才消失。
+  //
+  // 单槽位会被别的运行覆盖，而同屏里多个运行并行是常态。跨视图重载这条我试过
+  // 反证：终态到达后 startRun 的等待会先被 notify 唤醒取走，重载再来清空已经
+  // 来不及——所以“跨重载不丢”不是这条实现能保证的性质，这里只钉住按运行保存
+  // 与取走，不声称更多。
+  const { FrontendClient } = await import("../dist/frontend/client.js");
+  const transport = fakeTransport(snapshotFixture(), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  transport.push(
+    backendEvent(6, "run.finished", { runId: "run_a", status: "completed", reason: null }, { origin: "scheduler", source: "backend" }),
+  );
+  transport.push(
+    backendEvent(7, "run.finished", { runId: "run_b", status: "failed", reason: "缺前置文件" }, { origin: "scheduler", source: "backend" }),
+  );
+  await client.sync();
+
+  const actual = {
+    a: client.finishedOf("run_a"),
+    b: client.finishedOf("run_b"),
+    unknown: client.finishedOf("run_missing"),
+    takenA: client.takeFinished("run_a"),
+    aAfterTake: client.finishedOf("run_a"),
+    bAfterTakingA: client.finishedOf("run_b"),
+  };
+
+  assert.deepEqual(actual, {
+    a: { runId: "run_a", status: "completed" },
+    b: { runId: "run_b", status: "failed", reason: "缺前置文件" },
+    unknown: null,
+    takenA: { runId: "run_a", status: "completed" },
+    aAfterTake: null,
+    // 取走 A 不影响 B。
+    bAfterTakingA: { runId: "run_b", status: "failed", reason: "缺前置文件" },
+  });
+  await client.close();
+});

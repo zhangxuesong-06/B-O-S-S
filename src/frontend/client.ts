@@ -109,7 +109,15 @@ export class FrontendClient {
   #stalledReloads = 0;
   /** 上次重载失败：本地视图可能落后于后端，命令要等重新取到快照。 */
   #stale = false;
-  #finished: { runId: string; status: string } | null = null;
+  /**
+   * 各运行报告的终态，按 runId 保存，直到调用方取走。
+   *
+   * 单个槽位会被别的运行覆盖：另一次运行先结束时，本次运行等到的就是它的
+   * 终态。同屏界面里多个运行同时在跑是常态，不是例外。
+   */
+  #finishedByRun = new Map<string, { runId: string; status: string; reason?: string }>();
+  /** 最近一次报告结束的运行；旧读取方仍按"当前这次"读。 */
+  #finished: { runId: string; status: string; reason?: string } | null = null;
   #stats: ClientStats = {
     events: 0,
     duplicates: 0,
@@ -150,6 +158,22 @@ export class FrontendClient {
   /** 后端报告运行结束时带上运行标识；否则为 null。 */
   get finished(): { runId: string; status: string; reason?: string } | null {
     return this.#finished;
+  }
+
+  /**
+   * 某次运行的终态；没报告过结束则为 null。
+   *
+   * 每次运行各自存一份，不受别的运行先结束影响。
+   */
+  finishedOf(runId: string): { runId: string; status: string; reason?: string } | null {
+    return this.#finishedByRun.get(runId) ?? null;
+  }
+
+  /** 取走某次运行的终态；取走后不再保留，调用方要负责处理。 */
+  takeFinished(runId: string): { runId: string; status: string; reason?: string } | null {
+    const value = this.#finishedByRun.get(runId) ?? null;
+    if (value) this.#finishedByRun.delete(runId);
+    return value;
   }
 
   get runId(): string | undefined {
@@ -388,6 +412,8 @@ export class FrontendClient {
     this.#seen.length = 0;
     this.#seenIndex.clear();
     this.#finished = null;
+    // 按运行保存的终态不随重载清空：`startRun` 等待期间视图会被重载，
+    // 清掉就等于把已经到达的终态丢掉，等待方永远等不到。
     this.#stale = false;
     this.#notify();
     return snapshot;
@@ -501,12 +527,15 @@ export class FrontendClient {
     if (event.kind === "run.finished") {
       const runId = String(event.payload.runId ?? this.#runId ?? "");
       const reason = event.payload.reason;
-      this.#finished = {
+      const finished = {
         runId,
         status: String(event.payload.status ?? ""),
         // 失败或阻塞的原因随事件到达；正常运行为 null。
         ...(typeof reason === "string" && reason ? { reason } : {}),
       };
+      this.#finished = finished;
+      // 同时按运行存一份：别的运行先结束不能顶掉这次运行的终态。
+      if (runId) this.#finishedByRun.set(runId, finished);
     }
   }
 
