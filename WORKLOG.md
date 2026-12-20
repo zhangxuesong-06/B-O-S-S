@@ -50,7 +50,7 @@
   看到完整待决引用（`nativeId: f3-permit-1`）、看到目标 runId 后才放行 A、决定后
   `sawDecision:true` 且 `finalPending:0`、终态 `completed`/`timedOut:false`。
 - 修复前后直接对照：同一脚本修复前 4 次中 3 次 A `failed`（`EPERM rename`）；修复后 4/4
-  `completed`。证据：`E:oss-backups3-dual-evidence-after-fix\`。
+  `completed`。证据：`E:\boss-backups\f3-dual-evidence-after-fix\`。
 - 前端全量（含后端新增的 `project_state_save_retries_while_a_reader_holds_the_file`）：
   **491 项 476 通过 / 0 失败 / 15 跳过**。F3 关闭；前端继续 F4，后端无新增待办。
 
