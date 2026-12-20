@@ -5024,3 +5024,94 @@ test("dashboard_decision_feedback_separates_recorded_from_delivered", async () =
   // "已记录"绝不能出现"已送达"字样。
   assert.doesNotMatch(actual.recorded.lines.join("\n"), /已送达/);
 });
+
+test("dashboard_input_keeps_q_literal_while_typing_a_search", async () => {
+  // 输入文本时按字面收录 `q`：搜索框里打 q 不能退出观察器。
+  const { handleKey, initialInputState } = await import("../dist/cli/dashboard-input.js");
+  const context = {
+    focus: "transcript",
+    activePaneId: "pane_impl",
+    approvals: [],
+    paneEntryCount: 3,
+  };
+
+  // 浏览阶段：q 退出。
+  const browse = handleKey(initialInputState(), "q", context);
+  // 搜索阶段：q 是普通字符。
+  const opened = handleKey(initialInputState(), "/", context);
+  const typed = handleKey(opened.state, "q", context);
+  const typedMore = handleKey(typed.state, "uery", context);
+  const committed = handleKey(typedMore.state, "\r", context);
+
+  assert.deepEqual(
+    {
+      browseQ: browse.effects,
+      openedMode: opened.state.mode,
+      typedQEffects: typed.effects,
+      typedSearch: typed.state.search,
+      typedMoreSearch: typedMore.state.search,
+      committedMode: committed.state.mode,
+      committedEffects: committed.effects,
+    },
+    {
+      browseQ: [{ type: "quit" }],
+      openedMode: "search",
+      typedQEffects: [{ type: "searchUpdate", query: "q" }],
+      typedSearch: "q",
+      typedMoreSearch: "query",
+      committedMode: "browse",
+      committedEffects: [{ type: "searchEnd", query: "query" }],
+    },
+  );
+});
+
+test("dashboard_input_routes_keys_by_focus_and_never_quits_on_arrows", async () => {
+  const { handleKey, initialInputState } = await import("../dist/cli/dashboard-input.js");
+  const approval = {
+    paneId: "pane_impl",
+    role: "implementation",
+    title: "写入 lib/convert.js",
+    command: "edit",
+    scope: "lib/",
+    request: requestRef(),
+  };
+  const approvals = [approval, { ...approval, title: "写入 tests/a.test.js" }];
+
+  const inPane = { focus: "transcript", activePaneId: "pane_impl", approvals, paneEntryCount: 9 };
+  const inArea = { focus: "management", activePaneId: "pane_impl", approvals, paneEntryCount: 9 };
+
+  // 方向键在窗格里滚动，不退出。
+  const arrow = handleKey(initialInputState(), "\u001b[B", inPane);
+  // Tab 切焦点。
+  const tab = handleKey(initialInputState(), "\t", inPane);
+  // 管理区里方向键移动选中项，不滚动窗格。
+  const first = handleKey({ ...initialInputState(), selected: -1 }, "\u001b[B", inArea);
+  const second = handleKey(first.state, "\u001b[B", inArea);
+  // 不越界：停在最后一条。
+  const third = handleKey(second.state, "\u001b[B", inArea);
+  // Enter 在管理区查看选中项。
+  const enter = handleKey(second.state, "\r", inArea);
+  // 未知序列不退出、不猜。
+  const unknown = handleKey(initialInputState(), "\u001b[H", inPane);
+
+  assert.deepEqual(
+    {
+      arrowEffects: arrow.effects,
+      tabEffects: tab.effects,
+      firstSelected: first.state.selected,
+      secondSelected: second.state.selected,
+      thirdSelected: third.state.selected,
+      enterEffects: enter.effects,
+      unknownEffects: unknown.effects,
+    },
+    {
+      arrowEffects: [{ type: "browse", action: { type: "scroll", paneId: "pane_impl", delta: 1 } }],
+      tabEffects: [{ type: "focusToggle" }],
+      firstSelected: 0,
+      secondSelected: 1,
+      thirdSelected: 1,
+      enterEffects: [{ type: "activateApproval", approval: approvals[1] }],
+      unknownEffects: [],
+    },
+  );
+});
