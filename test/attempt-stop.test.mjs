@@ -152,3 +152,317 @@ test("an_attempt_that_is_not_stopped_completes_normally", async () => {
     assert.notEqual(result.reason, "stopped by user");
   });
 });
+
+test("late_stop_cannot_target_new_attempt", async () => {
+  const { mkdtemp, mkdir, readFile, rm, writeFile } = await import("node:fs/promises");
+  const { testTmpRoot } = await import("./tmp-root.mjs");
+  const { createService } = await import("../dist/backend/service.js");
+  const { EventStream } = await import("../dist/backend/event-stream.js");
+  const { createTask, confirmTask } = await import("../dist/cli/tasks.js");
+  const { loadProjectState, saveProjectState } = await import("../dist/cli/settings.js");
+  const { configFor } = await import("../dist/app/solo-run.js");
+
+  const nowIso = () => new Date().toISOString();
+  const dir = await mkdtemp(path.join(testTmpRoot(), "boss-b5-late-stop-"));
+  try {
+    const root = path.join(dir, "project");
+    const dataDir = path.join(dir, "data");
+    await mkdir(path.join(root, "src"), { recursive: true });
+    await mkdir(path.join(root, "tests"), { recursive: true });
+    await writeFile(path.join(root, "readme.md"), "# demo\n", "utf8");
+    const entry = path.join(dir, "opencode.exe");
+    await writeFile(entry, "fixture", "utf8");
+    const member = {
+      candidateId: "cand_b5_member",
+      product: "OpenCode",
+      executable: entry,
+      argv: ["acp"],
+      transport: "acp",
+      version: "2.5.1",
+      profile: "default",
+      identityHash: "sha256:b5",
+      selectedAt: nowIso(),
+    };
+    const lead = {
+      ...member,
+      candidateId: "cand_b5_lead",
+      product: "DeepSeek Harness",
+      identityHash: "sha256:b5-lead",
+    };
+    const state = await loadProjectState(root, dataDir);
+    const task = await createTask(state, "change-and-verify", "实现并验证转换");
+    await confirmTask(state, task.graphId);
+    state.agent = member;
+    state.leadAgent = lead;
+    await saveProjectState(state);
+
+    const implementRoutes = [];
+    const contexts = new Map();
+    const ports = [];
+    const portFactory = () => {
+      const queue = [];
+      const waiters = [];
+      let closed = false;
+      let stopped = false;
+      const push = (event) => {
+        if (closed) return;
+        const waiter = waiters.shift();
+        if (waiter) waiter({ value: event, done: false });
+        else queue.push(event);
+      };
+      const close = () => {
+        closed = true;
+        while (waiters.length > 0) waiters.shift()({ value: undefined, done: true });
+      };
+      let nodeId = "";
+      let attemptId = "";
+      let releaseSend = null;
+      const port = {
+        get stopped() {
+          return stopped;
+        },
+        get nodeId() {
+          return nodeId;
+        },
+        get attemptId() {
+          return attemptId;
+        },
+        async probe() {
+          return { configId: "cfg_x", capabilities: {}, scope: null, remainingGaps: [] };
+        },
+        async start(context) {
+          nodeId = context.route.nodeId;
+          attemptId = context.route.attemptId;
+          contexts.set(context.route.sessionId, context);
+          if (nodeId === "implement") {
+            implementRoutes.push({ ...context.route });
+          }
+          return {
+            sessionId: context.route.sessionId,
+            route: context.route,
+            configId: context.config.id,
+            connectionEpoch: 1,
+            nativeSessionId: null,
+            state: "running",
+          };
+        },
+        async send(session, input) {
+          if (input.kind === "message") {
+            const context = contexts.get(session.sessionId);
+            const target = session.route.nodeId;
+            if (target === "implement" && implementRoutes.length === 2) {
+              // 第二次实现尝试停在这里，等待被正确尝试号停止。
+              return await new Promise((resolve) => {
+                releaseSend = resolve;
+              });
+            }
+            setTimeout(async () => {
+              if (target === "implement") {
+                await mkdir(path.join(context.cwd, "src", "export"), { recursive: true });
+                await writeFile(
+                  path.join(context.cwd, "src", "export", "index.js"),
+                  'export function convert(rows){return "bad";}\n',
+                  "utf8",
+                );
+              } else if (target === "cases") {
+                await mkdir(path.join(context.cwd, "tests"), { recursive: true });
+                await writeFile(
+                  path.join(context.cwd, "tests", "convert.test.cjs"),
+                  [
+                    'const assert = require("node:assert");',
+                    'const { convert } = require("../src/export/index.js");',
+                    'assert.equal(convert([["a","b"]]), "a,b");',
+                    'console.log("ok");',
+                    "",
+                  ].join("\n"),
+                  "utf8",
+                );
+              }
+              push({
+                eventId: `ev_${target}_${Date.now()}`,
+                channel: { kind: "attempt", route: session.route },
+                time: nowIso(),
+                origin: "member",
+                kind: "message.delta",
+                payload: { text: `${target} done` },
+              });
+              close();
+            }, 5);
+          }
+          return { state: "delivered", request: null, deliveryId: "d", sentAt: nowIso() };
+        },
+        events() {
+          return {
+            [Symbol.asyncIterator]() {
+              return {
+                next() {
+                  if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false });
+                  if (closed) return Promise.resolve({ value: undefined, done: true });
+                  return new Promise((resolve) => waiters.push(resolve));
+                },
+                return() {
+                  close();
+                  return Promise.resolve({ value: undefined, done: true });
+                },
+              };
+            },
+          };
+        },
+        async cancel() {
+          return { state: "delivered", request: null, deliveryId: "d-cancel", sentAt: nowIso() };
+        },
+        async resume() {
+          throw new Error("not resumable");
+        },
+        async stop() {
+          stopped = true;
+          if (releaseSend) {
+            const release = releaseSend;
+            releaseSend = null;
+            release({ state: "delivered", request: null, deliveryId: "d", sentAt: nowIso() });
+          }
+          close();
+          return {
+            state: "stopped",
+            exitCode: 0,
+            signal: null,
+            descendantStops: [],
+            evidence: ["test"],
+            stoppedAt: nowIso(),
+          };
+        },
+        async collect(session) {
+          return {
+            attemptId: session.route.attemptId,
+            exitCode: 0,
+            finalText: "done",
+            artifacts: [],
+            verification: [],
+            completedAt: nowIso(),
+          };
+        },
+      };
+      ports.push(port);
+      return port;
+    };
+
+    const service = createService({
+      root,
+      dataDir,
+      now: nowIso,
+      events: new EventStream({ now: nowIso }),
+      runPortFactory: portFactory,
+      permissionProbe: async ({ agent: chosen }) => {
+        const config = configFor(chosen);
+        return {
+          ok: true,
+          evidence: {
+            configId: config.id,
+            source: "live",
+            version: config.version,
+            profile: config.profile,
+            checkedAt: nowIso(),
+            identityHash: config.identityHash,
+            capabilities: {
+              "permission.native": { state: "verified", detail: "test" },
+            },
+          },
+        };
+      },
+      scopeProbe: async () => ({
+        writableRoots: [],
+        policy: "workspace-write",
+        enforcedBy: "test",
+        parentChildTested: false,
+        evidence: ["test"],
+        checkedAt: nowIso(),
+        verified: false,
+        unverifiedReasons: ["test"],
+      }),
+    });
+    const projectId = (await service.snapshot()).projectId;
+    const started = await service.submit({
+      commandId: "b5_late_stop_start",
+      type: "run.start",
+      projectId,
+      payload: { graphId: task.graphId, baseFrom: null },
+    });
+    assert.equal(started.status, "completed", started.detail ?? "");
+    const runId = started.result.runId;
+
+    let ready = false;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const second = ports.find(
+        (port) => port.nodeId === "implement" && port.attemptId === implementRoutes[1]?.attemptId,
+      );
+      if (implementRoutes.length >= 2 && second && !second.stopped) {
+        ready = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    assert.ok(ready, "the second implementation attempt must start");
+    const first = implementRoutes[0];
+    const retry = implementRoutes[1];
+    assert.notEqual(first.attemptId, retry.attemptId);
+    assert.notEqual(first.sessionId, retry.sessionId);
+    const retryPort = ports.find(
+      (port) => port.nodeId === "implement" && port.attemptId === retry.attemptId,
+    );
+    assert.ok(retryPort);
+
+    const snapshot = await service.snapshot({ runId });
+    const implementNode = snapshot.nodes.find((node) => node.nodeId === "implement");
+    assert.ok(implementNode?.attemptIds.includes(retry.attemptId));
+
+    // 迟到/旧尝试号的停止必须被拒绝，不能落到新尝试的控制器上。
+    try {
+    const late = await service.submit({
+      commandId: "b5_late_stop_old",
+      type: "attempt.stop",
+      projectId,
+      payload: {
+        runId,
+        nodeId: "implement",
+        attemptId: first.attemptId,
+      },
+    });
+    assert.equal(late.status, "failed", late.detail ?? "");
+    assert.match(late.detail ?? "", /no longer current|late stop/i);
+    assert.equal(retryPort.stopped, false, "late stop must not stop the new attempt");
+
+    const correct = await service.submit({
+      commandId: "b5_late_stop_new",
+      type: "attempt.stop",
+      projectId,
+      payload: {
+        runId,
+        nodeId: "implement",
+        attemptId: retry.attemptId,
+        paneId: "pane_implement",
+      },
+    });
+    assert.equal(correct.status, "completed", correct.detail ?? "");
+    await service.drain();
+    assert.equal(retryPort.stopped, true);
+    } finally {
+      // 任何断言失败都要让后台尝试收尾，不能把 240s 超时留给测试进程。
+      if (!retryPort.stopped) {
+        await service.submit({
+          commandId: "b5_late_stop_cleanup",
+          type: "attempt.stop",
+          projectId,
+          payload: {
+            runId,
+            nodeId: "implement",
+            attemptId: retry.attemptId,
+            paneId: "pane_implement",
+          },
+        }).catch(() => undefined);
+      }
+      await service.drain().catch(() => undefined);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

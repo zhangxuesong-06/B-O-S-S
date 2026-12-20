@@ -4,16 +4,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import type { RequestRef } from "../core/contracts.js";
+import type { RequestRef, Route } from "../core/contracts.js";
 import { requestKey } from "../core/validate.js";
 import { LiveBudget, loadLiveProfiles } from "../app/live-budget.js";
-import { runGraphTeam } from "../app/graph-team.js";
+import { attemptRouteFor, runGraphTeam } from "../app/graph-team.js";
+import { AttemptPendingTracker } from "../app/pending-attempts.js";
 import {
   configFor,
   runSoloAgent,
   renderSoloView,
   saveSoloView,
   waitForSoloDecision,
+  type SelectedAgent,
   type SoloPending,
 } from "../app/solo-run.js";
 import {
@@ -23,6 +25,7 @@ import {
 } from "../app/capability-probe.js";
 import {
   hasVerifiedCapability,
+  hasVerifiedCapabilityFor,
   recordCapabilityEvidence,
 } from "../backend/capability-evidence.js";
 import {
@@ -32,6 +35,7 @@ import {
   type TeamRunPending,
   type TeamRunResult,
 } from "../app/team-run.js";
+import { openStore } from "../store/sqlite.js";
 import { detectGitCandidates } from "../workspace/git-client.js";
 import { inspectWorkspace } from "../workspace/inspect.js";
 import {
@@ -112,8 +116,10 @@ export interface TaskSummary {
   validation: Issue[];
   preview: {
     mode: string;
+    nodeCount: number;
     requiresConfirmation: boolean;
     clarifications: string[];
+    reasons: string[];
   };
 }
 
@@ -123,28 +129,35 @@ const graphFor = (state: ProjectState, graphId: string): TaskGraph => {
   return graph;
 };
 
-const summaryOf = (graph: TaskGraph): TaskSummary => ({
-  graphId: graph.graphId,
-  revision: graph.revision,
-  state: graph.state,
-  objective: graph.objective,
-  nodeCount: graph.nodes.length,
-  // `issues` 保持原含义（blockers），不改变既有调用方的行为。
-  issues: graph.blockers ?? [],
-  blockers: graph.blockers ?? [],
-  // 校验结果现算：它是"这张图有没有问题"的唯一诚实来源。
-  validation: validateGraph(graph),
-  preview: {
-    mode: graph.workspace.mode,
-    requiresConfirmation: graph.state !== "confirmed",
-    clarifications: [],
-  },
-});
+const summaryOf = (graph: TaskGraph): TaskSummary => {
+  const savedPreview = graph.preview;
+  return {
+    graphId: graph.graphId,
+    revision: graph.revision,
+    state: graph.state,
+    objective: graph.objective,
+    nodeCount: graph.nodes.length,
+    // `issues` 保持原含义（blockers），不改变既有调用方的行为。
+    issues: graph.blockers ?? [],
+    blockers: graph.blockers ?? [],
+    // 校验结果现算：它是"这张图有没有问题"的唯一诚实来源。
+    validation: validateGraph(graph),
+    preview: {
+      mode: savedPreview?.mode ?? graph.workspace.mode,
+      nodeCount: savedPreview?.nodeCount ?? graph.nodes.length,
+      requiresConfirmation:
+        savedPreview?.requiresConfirmation ?? graph.state !== "confirmed",
+      clarifications: [...(savedPreview?.clarifications ?? [])],
+      reasons: [...(savedPreview?.reasons ?? [])],
+    },
+  };
+};
 
 export async function createTask(
   state: ProjectState,
-  template: "single-edit" | "literature" | "change-and-verify",
+  template: "single-edit" | "literature" | "change-and-verify" | "auto",
   goal: string,
+  options: { delegation?: "auto" | "required" | "lead-only" } = {},
 ): Promise<TaskSummary> {
   const facts = await inspectWorkspace(state.root, {
     gitCandidates: detectGitCandidates(),
@@ -154,7 +167,7 @@ export async function createTask(
     facts,
     {
       filePolicy: state.settings.filePolicy,
-      delegation: state.settings.delegation,
+      delegation: options.delegation ?? state.settings.delegation,
     },
   );
   state.graphs[draft.graph.graphId] = draft.graph;
@@ -164,8 +177,10 @@ export async function createTask(
     issues: draft.issues,
     preview: {
       mode: draft.preview.mode,
+      nodeCount: draft.preview.nodeCount,
       requiresConfirmation: draft.preview.requiresConfirmation,
       clarifications: draft.preview.clarifications,
+      reasons: draft.preview.reasons,
     },
   };
 }
@@ -181,37 +196,200 @@ export function validateTask(state: ProjectState, graphId: string): Issue[] {
 export async function confirmTask(
   state: ProjectState,
   graphId: string,
+  expectedRevision?: number,
 ): Promise<{ graphId: string; revision: number; hash: string }> {
   const graph = graphFor(state, graphId);
-  const plan = confirm(graph, graph.revision);
+  // 调用者看到的是哪个版本，就必须在那个版本上确认。旧版本确认不能悄悄
+  // 确认更新的图：用户看过的内容与他按下的"确认"必须指向同一份草稿。
+  const revision = expectedRevision ?? graph.revision;
+  if (graph.revision !== revision) {
+    throw new Error(
+      `task graph revision mismatch: caller expected revision ${revision}, current revision is ${graph.revision}; refresh the graph before confirming`,
+    );
+  }
+  const plan = confirm(graph, revision);
   await saveProjectState(state);
   return plan;
 }
 
+export interface DraftEditInput {
+  graphId: string;
+  revision: number;
+  goal?: string;
+  delegation?: "auto" | "required" | "lead-only";
+  changes?: Array<{
+    nodeId: string;
+    readScopes?: string[];
+    writeScopes?: string[];
+    acceptance?: string[];
+  }>;
+}
+
+/**
+ * 修订草稿并生成新版本（B6）。
+ *
+ * 只有草稿可以改；版本号必须匹配调用者看到的草稿，成功后版本号加一、清掉
+ * 旧确认哈希与确认状态，回到 draft 等用户重新确认。任何不合法的修改
+ * （未知节点、越界范围、空验收、空更新、与独立复核冲突的 lead-only）都在
+ * 落盘前拒绝，旧草稿保持不变。
+ */
+export async function updateTask(
+  state: ProjectState,
+  edit: DraftEditInput,
+): Promise<TaskSummary> {
+  const graph = graphFor(state, edit.graphId);
+  if (graph.revision !== edit.revision) {
+    throw new Error(
+      `task graph revision mismatch: caller expected revision ${edit.revision}, current revision is ${graph.revision}; refresh before editing`,
+    );
+  }
+  if (graph.state !== "draft") {
+    throw new Error(
+      `task graph ${graph.graphId} is confirmed and immutable; create a new draft to revise it`,
+    );
+  }
+  const changes = edit.changes ?? [];
+  if (edit.goal === undefined && edit.delegation === undefined && changes.length === 0) {
+    throw new Error("task.update requires at least one change (goal, delegation or changes)");
+  }
+  const next = JSON.parse(JSON.stringify(graph)) as TaskGraph;
+  if (edit.goal !== undefined) {
+    next.objective = edit.goal.trim();
+    if (!next.objective) throw new Error("task.update goal must be non-empty");
+    if (!/整理下载/.test(next.objective)) {
+      next.blockers = (next.blockers ?? []).filter(
+        (issue) => issue.code !== "NEEDS_USER_DECISION",
+      );
+      if (next.preview) {
+        next.preview.clarifications = next.preview.clarifications.filter(
+          (line) => !line.includes("整理下载") && !line.includes("预览"),
+        );
+      }
+    }
+  }
+  if (edit.delegation !== undefined) {
+    if (edit.delegation === "lead-only") {
+      if (next.requiresIndependentReview) {
+        throw new Error(
+          "task.update rejected: lead-only conflicts with the independent review required by this task; keep a distinct author and verifier (INDEPENDENT_REVIEW_CONFLICT)",
+        );
+      }
+      next.delegation = {
+        ...next.delegation,
+        mode: "lead-only",
+        minimumWorkers: 0,
+        workerNodes: [],
+        distinctOwners: [],
+      };
+      next.blockers = (next.blockers ?? []).filter(
+        (issue) => issue.code !== "LEAD_SOLO_CONFLICT" && issue.code !== "INDEPENDENT_REVIEW_CONFLICT",
+      );
+    } else if (edit.delegation === "required") {
+      const nonLead = next.nodes.filter((node) => node.role !== "lead").map((node) => node.id);
+      const workerNodes =
+        next.delegation.workerNodes.length > 0
+          ? next.delegation.workerNodes.filter((id) => next.nodes.some((node) => node.id === id && node.role !== "lead"))
+          : nonLead;
+      next.delegation = {
+        ...next.delegation,
+        mode: "required",
+        workerNodes,
+        minimumWorkers: Math.max(1, Math.min(next.delegation.minimumWorkers || 1, workerNodes.length || 1)),
+      };
+      next.blockers = (next.blockers ?? []).filter(
+        (issue) => !["LEAD_SOLO_CONFLICT", "INDEPENDENT_REVIEW_CONFLICT", "MISSING_INDEPENDENT_REVIEW"].includes(issue.code),
+      );
+    } else {
+      next.delegation = {
+        ...next.delegation,
+        mode: next.requiresIndependentReview ? "required" : "auto",
+      };
+    }
+  }
+  for (const change of changes) {
+    const node = next.nodes.find((item) => item.id === change.nodeId);
+    if (!node) throw new Error(`task.update rejected: unknown node ${change.nodeId}`);
+    if (change.readScopes !== undefined) node.readScopes = [...change.readScopes];
+    if (change.writeScopes !== undefined) node.writeScopes = [...change.writeScopes];
+    if (change.acceptance !== undefined) node.acceptance = [...change.acceptance];
+  }
+  const validation = validateGraph(next);
+  const errors = validation.filter((issue) => issue.severity === "error");
+  if (errors.length > 0) {
+    throw new Error(
+      `task.update rejected: ${errors
+        .map((issue) => `${issue.code}: ${issue.message}`)
+        .join("; ")}`,
+    );
+  }
+  if (next.requiresIndependentReview && next.delegation.mode === "lead-only") {
+    throw new Error(
+      "task.update rejected: lead-only conflicts with independent review (INDEPENDENT_REVIEW_CONFLICT)",
+    );
+  }
+  next.revision = graph.revision + 1;
+  next.state = "draft";
+  next.hash = null;
+  next.blockers = (next.blockers ?? []).filter(
+    (issue) =>
+      ![
+        "MISSING_ACCEPTANCE",
+        "MALFORMED_SCOPE",
+        "UNSCOPED_WRITE",
+        "MISSING_APPROVAL_OPERATIONS",
+        "READ_ONLY_HAS_WRITE_SCOPE",
+        "MISSING_WORKERS",
+        "MISSING_REQUIRED_WORKER",
+      ].includes(issue.code),
+  );
+  next.preview = {
+    mode: graph.preview?.mode ?? graph.workspace.mode,
+    nodeCount: next.nodes.length,
+    reasons: [
+      ...(graph.preview?.reasons ?? []),
+      `草稿修订到版本 ${next.revision}`,
+    ],
+    requiresConfirmation: true,
+    clarifications: [...(graph.preview?.clarifications ?? [])],
+  };
+  state.graphs[edit.graphId] = next;
+  await saveProjectState(state);
+  return summaryOf(next);
+}
+
 export interface RunTaskOptions {
   onStarted?: (run: ProjectRunState) => void | Promise<void>;
-  onPending?: (pending: SoloPending[]) => void | Promise<void>;
+  onPending?: (pending: SoloPending[], route?: Route) => void | Promise<void>;
   /**
    * 节点状态变化。
    *
    * 只在多节点图运行时发生；单会话运行只有一个窗格，它的状态变化走
    * `onPending` 与运行自身的 status。后端据此发出 `node.status` 事件。
    */
-  onNode?: (nodeId: string, status: string) => void | Promise<void>;
+  onNode?: (nodeId: string, status: string, attemptId?: string) => void | Promise<void>;
+  /** 每次视图帧产生时回调（B4：服务据此发布窗格/条目事件）。 */
+  onView?: (view: ViewState) => void | Promise<void>;
   /**
    * 登记某个节点的中止控制器。
    *
    * `attempt.stop` 通过它让正在跑的那个节点收尾；`null` 表示该节点已结束。
    * 节点串行执行，所以任一时刻最多一个有效控制器。
    */
-  onAbort?: (nodeId: string, controller: AbortController | null) => void;
+  onAbort?: (
+    nodeId: string,
+    controller: AbortController | null,
+    attemptId?: string,
+  ) => void;
   baseFrom?: string;
   seed?: {
     seedFiles: Array<{ relativePath: string; sourcePath: string }>;
     prerequisites: string[];
+    prerequisiteHashes?: Record<string, string>;
   };
   /** 测试注入的许可往返探测（缺省 `probePermissionNative`）。 */
   permissionProbe?: (options: PermissionProbeOptions) => Promise<PermissionProbeResult>;
+  /** 测试注入的写边界探测（缺省 `qualifyScope`）。 */
+  scopeProbe?: Parameters<typeof runGraphTeam>[0]["scopeProbe"];
   /** 测试/集成注入的运行端口工厂；生产不传，按 Agent 配置实际创建。 */
   portFactory?: Parameters<typeof runSoloAgent>[0]["portFactory"];
 }
@@ -348,29 +526,268 @@ async function patchDecisionFile(
   return file;
 }
 
+/** 读取上一轮尚未写回的交付，作为本轮基线。 */
 type Seed = {
   seedFiles: Array<{ relativePath: string; sourcePath: string }>;
   prerequisites: string[];
+  prerequisiteHashes?: Record<string, string>;
 };
 
-/** 读取上一轮尚未写回的交付，作为本轮基线。 */
+const hashFileIfExists = (file: string): Promise<string | null> =>
+  readFile(file)
+    .then((data) => createHash("sha256").update(data).digest("hex"))
+    .catch(() => null);
+
 async function seedFromRun(
   state: ProjectState,
   baseRunId: string,
 ): Promise<Seed> {
   const run = state.runs[baseRunId];
-  if (!run?.delivery?.previewPath) {
+  if (!run) throw new Error(`run ${baseRunId} has no delivery preview (unknown base run)`);
+  if (run.status !== "completed") {
+    throw new Error(`base run ${baseRunId} is ${run.status}; only a completed run can seed a followup`);
+  }
+  if (!run.delivery?.previewPath) {
     throw new Error(`run ${baseRunId} has no delivery preview`);
+  }
+  if (!state.graphs[run.graphId] && Object.keys(state.graphs).length > 0) {
+    throw new Error(`run ${baseRunId} belongs to another project (graph ${run.graphId} is not in this project)`);
+  }
+  // 已拒绝/冲突的交付不能作为后续种子：拒绝意味着用户不接受这些改动。
+  if (run.delivery.status === "denied") {
+    throw new Error(`run ${baseRunId} delivery was denied; denied changes cannot seed a followup`);
+  }
+  if (run.delivery.status === "conflict") {
+    throw new Error(`run ${baseRunId} delivery has conflicts; resolve or redo before a followup`);
   }
   const preview = JSON.parse(
     await readFile(run.delivery.previewPath, "utf8"),
   ) as SoloPreview;
+  if (path.resolve(preview.root) !== path.resolve(state.root)) {
+    throw new Error(`run ${baseRunId} preview belongs to another workspace: ${preview.root}`);
+  }
+  // 已写回的内容直接从当前目录读取（项目基线已经包含）；只有尚未写回的
+  // 就绪产物才需要作为种子，并核对候选源文件仍匹配预览哈希。
+  if (run.delivery.status === "applied") {
+    return { seedFiles: [], prerequisites: [] };
+  }
+  const seedFiles: Array<{ relativePath: string; sourcePath: string }> = [];
+  const prerequisiteHashes: Record<string, string> = {};
+  for (const item of preview.items) {
+    if (item.status !== "ready") continue;
+    const normalized = item.relativePath.replace(/\\/g, "/");
+    if (normalized.startsWith("/") || normalized.split("/").includes("..")) continue;
+    const sourcePath = path.join(preview.workspace, item.relativePath);
+    const sourceHash = await hashFileIfExists(sourcePath);
+    if (sourceHash !== item.afterSha256) continue;
+    seedFiles.push({ relativePath: item.relativePath, sourcePath });
+    prerequisiteHashes[item.relativePath] = item.afterSha256;
+  }
   return {
-    seedFiles: preview.items.map((item) => ({
-      relativePath: item.relativePath,
-      sourcePath: path.join(preview.workspace, item.relativePath),
-    })),
-    prerequisites: preview.items.map((item) => item.relativePath),
+    seedFiles,
+    prerequisites: seedFiles.map((file) => file.relativePath),
+    prerequisiteHashes,
+  };
+}
+
+/**
+ * 团队执行器当前完整支持的 change-and-verify 节点与岗位。
+ *
+ * 图可以保存、查看与确认任意模板（文献图亦然），但真正开跑前必须按执行
+ * 能力预检：不支持的节点不能悄悄跳过，也不能退化成"只跑第一个节点"。
+ */
+const TEAM_SUPPORTED_NODES: Record<string, string> = {
+  spec: "analysis",
+  implement: "implementation",
+  cases: "test-author",
+  verify: "verification",
+};
+
+const isReadOnlyTeamRole = (role: string): boolean =>
+  role === "lead" || role === "analysis" || role === "verification";
+
+/**
+ * 运行启动预检：在登记任何运行或启动任何端口之前，按图形态与当前选中的
+ * 人员判断能不能跑，返回具体、可操作的问题列表。
+ *
+ * - 空图：直接报错。
+ * - 单节点：需要选定的成员 Agent（不要求 Lead）。只选了 Lead 时说明缺执行器。
+ * - 多节点：团队执行器只支持四节点 change-and-verify；未知节点/岗位逐项
+ *   报告；每个只读岗位需要独立 Lead，写岗位需要成员 Agent。
+ * - 成员与 Lead 都没选：交给后面的合成引导分支（标为 synthetic，不启动
+ *   任何端口，不算正式执行）。
+ * - 显式 `BOSS_TEAM_FAKE/LIVE`：允许没有成员配置的夹具分支运行（仅测试入口）。
+ */
+export const preflightRun = (state: ProjectState, graph: TaskGraph): Issue[] => {
+  const issues: Issue[] = [];
+  if (graph.nodes.length === 0) {
+    issues.push({
+      code: "EMPTY_GRAPH",
+      severity: "error",
+      message: "task graph has no nodes to run",
+    });
+    return issues;
+  }
+  const fixtureActive =
+    (process.env.BOSS_TEAM_FAKE === "1" ||
+      process.env.BOSS_TEAM_LIVE === "1") &&
+    !state.agent;
+  if (!state.agent && !state.leadAgent) return issues;
+  if (fixtureActive) return issues;
+
+  if (graph.nodes.length === 1) {
+    if (!state.agent) {
+      issues.push({
+        code: "MISSING_MEMBER",
+        severity: "error",
+        message:
+          "single-node run requires a member Agent (executor); only a Lead is selected — select a member with `boss agent select <candidate-id>`",
+      });
+    }
+    return issues;
+  }
+
+  const seen = new Set<string>();
+  for (const node of graph.nodes) {
+    seen.add(node.id);
+    const expectedRole = TEAM_SUPPORTED_NODES[node.id];
+    if (!expectedRole) {
+      issues.push({
+        code: "UNSUPPORTED_NODE",
+        severity: "error",
+        message: `team execution does not support node ${node.id} (role ${node.role}); supported change-and-verify nodes are spec, implement, cases, verify`,
+        nodeId: node.id,
+      });
+    } else if (node.role !== expectedRole) {
+      issues.push({
+        code: "UNSUPPORTED_ROLE",
+        severity: "error",
+        message: `team execution does not support role ${node.role} for node ${node.id}; expected ${expectedRole}`,
+        nodeId: node.id,
+      });
+    }
+  }
+  for (const id of Object.keys(TEAM_SUPPORTED_NODES)) {
+    if (!seen.has(id)) {
+      issues.push({
+        code: "MISSING_NODE",
+        severity: "error",
+        message: `team execution requires node ${id}`,
+      });
+    }
+  }
+  const needsLead = graph.nodes.some((node) => isReadOnlyTeamRole(node.role));
+  const needsMember = graph.nodes.some((node) => !isReadOnlyTeamRole(node.role));
+  if (needsLead && !state.leadAgent) {
+    issues.push({
+      code: "MISSING_LEAD",
+      severity: "error",
+      message:
+        "team execution requires a read-only Lead Agent for analysis/verification nodes; select one with `boss agent select <candidate-id> --role lead`",
+    });
+  }
+  if (needsMember && !state.agent) {
+    issues.push({
+      code: "MISSING_MEMBER",
+      severity: "error",
+      message:
+        "team execution requires a member Agent (executor) for implementation/test nodes; select one with `boss agent select <candidate-id>`",
+    });
+  }
+  return issues;
+};
+
+export interface PermissionPreflightResult {
+  permissionCapabilityVerified: boolean;
+  permissionBlockReason?: string;
+}
+
+/**
+ * 许可岗位的批准能力预检（P0-2 / B2）。
+ *
+ * 单人运行与团队写岗位共用这一条入口：
+ * - 只读岗位不需要许可；
+ * - 写岗位先看节点策略是否允许许可（`allowFileApproval` 或命令清单）；
+ * - 已有与当前 configId/version/profile/identityHash 匹配的 verified 证据
+ *   就直接复用（同一配置的第二岗位不再探测）；
+ * - 没有证据时在受管临时副本做一次一次性拒绝往返，并把证据按身份落盘；
+ * - 探测失败返回明确阻塞原因，由 runSoloAgent 在收到许可请求时立即拒绝并收尾。
+ *
+ * 并发探测对同一身份合并（同一 dataDir + 同一配置身份只起一次探测），
+ * 证据写入由 `recordCapabilityEvidence` 按项目串行合并。
+ */
+const inflightPermissionProbes = new Map<string, Promise<PermissionProbeResult>>();
+
+export async function preflightPermissionCapability(
+  state: ProjectState,
+  agent: SelectedAgent,
+  binding: Pick<
+    RunNodeBinding,
+    "readOnly" | "allowFileApproval" | "approvalOperations"
+  >,
+  options: {
+    permissionProbe?: RunTaskOptions["permissionProbe"];
+    dataDir?: string;
+  } = {},
+): Promise<PermissionPreflightResult> {
+  if (binding.readOnly) {
+    return { permissionCapabilityVerified: true };
+  }
+  const permissionPolicy =
+    binding.allowFileApproval === true ||
+    (binding.approvalOperations?.length ?? 0) > 0;
+  if (!permissionPolicy) {
+    return {
+      permissionCapabilityVerified: false,
+      permissionBlockReason:
+        "node policy does not allow permission approval (allowFileApproval=false and approvalOperations=[])",
+    };
+  }
+  const dataDir = options.dataDir ?? state.dataDir;
+  const config = configFor(agent);
+  if (await hasVerifiedCapabilityFor(config, "permission.native", dataDir)) {
+    return { permissionCapabilityVerified: true };
+  }
+  const probeKey = [
+    path.resolve(dataDir),
+    config.id,
+    config.version ?? "",
+    config.profile ?? "",
+    config.identityHash ?? "",
+  ].join("|");
+  let probePromise = inflightPermissionProbes.get(probeKey);
+  if (!probePromise) {
+    const probeFn = options.permissionProbe ?? probePermissionNative;
+    probePromise = (async () => {
+      const probe = await probeFn({ agent, dataDir });
+      if (probe.ok && probe.evidence) {
+        await recordCapabilityEvidence(
+          dataDir,
+          config,
+          probe.evidence,
+          agent.product,
+        );
+      }
+      return probe;
+    })();
+    inflightPermissionProbes.set(probeKey, probePromise);
+    void probePromise
+      .catch(() => undefined)
+      .finally(() => {
+        if (inflightPermissionProbes.get(probeKey) === probePromise) {
+          inflightPermissionProbes.delete(probeKey);
+        }
+      });
+  }
+  const probe = await probePromise;
+  if (probe.ok && probe.evidence) {
+    return { permissionCapabilityVerified: true };
+  }
+  return {
+    permissionCapabilityVerified: false,
+    permissionBlockReason: `permission.native capability is not verified: ${
+      probe.reason ?? "no native permission round-trip"
+    }`,
   };
 }
 
@@ -392,13 +809,20 @@ export async function runTask(
   if (graph.state !== "confirmed") {
     throw new Error("task graph must be confirmed before run");
   }
+  const preflight = preflightRun(state, graph);
+  if (preflight.length > 0) {
+    throw new Error(
+      `run preflight failed: ${preflight.map((issue) => issue.message).join("; ")}`,
+    );
+  }
   const runId = `run_${randomUUID()}`;
 
   const seed = options.baseFrom
     ? await seedFromRun(state, options.baseFrom)
     : { seedFiles: [], prerequisites: [] };
   // 多节点图 + 已选 Lead：走真实多成员流程（实现/测试各一次尝试）。
-  if (state.agent && state.leadAgent && graph.nodes.length > 1) {
+  // 预检已保证多节点图不会在缺 Lead 时掉进下面的单人路径。
+  if (graph.nodes.length > 1 && state.agent && state.leadAgent) {
     return runGraphTask(state, graph, runId, { ...options, seed });
   }
   // 用户选定了 Agent：按真实会话跑，不再进入固定的合成待答流程。
@@ -637,9 +1061,11 @@ export async function deliverRun(
     for (const relative of prerequisites) {
       if (approvedPaths.includes(relative)) continue;
       const item = preview.items.find((entry) => entry.relativePath === relative);
-      if (!item) continue;
-      const current = await hashOf(item.targetPath);
-      if (current !== item.afterSha256) missing.push(relative);
+      const expected = run.prerequisiteHashes?.[relative] ?? item?.afterSha256;
+      if (!expected) continue;
+      const target = path.join(preview.root, relative);
+      const current = await hashOf(target);
+      if (current !== expected) missing.push(relative);
     }
     if (missing.length > 0) {
       run.delivery = {
@@ -727,12 +1153,13 @@ async function runGraphTask(
       node.role === "analysis" ||
       node.role === "verification";
     const agentForNode = readOnlyRole ? lead : member;
+    const initialRoute = attemptRouteFor(graph.revision, node.id, 1);
     bindings[node.id] = bindNode(
       node,
       `pane_${node.id}`,
       `cfg_${agentForNode.candidateId}`,
-      `att_${node.id}_${graph.revision}`,
-      `sess_${node.id}_${graph.revision}`,
+      initialRoute.attemptId,
+      initialRoute.sessionId,
     );
   }
   const run: ProjectRunState = {
@@ -744,16 +1171,50 @@ async function runGraphTask(
     createdAt: new Date().toISOString(),
     mode: "live",
     bindings,
+    attemptHistory: Object.values(bindings).map((binding) => ({
+      nodeId: binding.nodeId,
+      attemptId: binding.attemptId,
+      sessionId: binding.sessionId,
+      configId: binding.configId,
+    })),
     // 重启对账靠它判活：这个进程不在了，这次运行就没人跑了。
     ownerPid: process.pid,
     // 运行中也能 watch：graph-team 会把窗格实时写进这个文件。
     viewPath: path.join(runRoot, "view.json"),
     ...(options.baseFrom ? { baseFrom: options.baseFrom } : {}),
     ...(options.seed?.prerequisites.length ? { prerequisites: options.seed.prerequisites } : {}),
+    ...(options.seed?.prerequisiteHashes && Object.keys(options.seed.prerequisiteHashes).length > 0
+      ? { prerequisiteHashes: { ...options.seed.prerequisiteHashes } }
+      : {}),
   };
   state.runs[runId] = run;
   await saveProjectState(state);
   await options.onStarted?.(run);
+
+  // 每个尝试的待决请求单独维护，再聚合到 run.pendingRequests（B5）：
+  // 清理 B 的请求只删除 B 那一份，不能把 A 的待决一起覆盖掉。
+  const pendingTracker = new AttemptPendingTracker();
+  const applyPending = async (route: Route | undefined, pending: SoloPending[]): Promise<void> => {
+    const aggregate = pendingTracker.set(
+      route ?? {
+        projectId: state.projectId,
+        runId,
+        revision: graph.revision,
+        nodeId: "legacy",
+        attemptId: "legacy",
+        sessionId: "legacy",
+      },
+      pending,
+    );
+    run.pendingRequests = aggregate.map((item) => ({
+      request: item.request,
+      text: item.text,
+      command: item.command,
+    }));
+    run.status = aggregate.length > 0 ? "awaiting_user" : "running";
+    await saveProjectState(state);
+    await options.onPending?.(aggregate, route);
+  };
 
   const result = await runGraphTeam({
     root: state.root,
@@ -767,29 +1228,60 @@ async function runGraphTask(
     runId,
     timeoutMs: 240_000,
     seedFiles: options.seed?.seedFiles,
-    onPending: async (pending) => {
-      run.pendingRequests = pending.map((item) => ({
-        request: item.request,
-        text: item.text,
-        command: item.command,
-      }));
-      // 决定后队列会变空：此时不该继续显示“等待用户”。
-      run.status = pending.length > 0 ? "awaiting_user" : "running";
-      await saveProjectState(state);
-      await options.onPending?.(pending);
+    onPending: async (route, pending) => {
+      await applyPending(route, pending);
     },
-    onNode: async (nodeId, status) => {
-      if (status.startsWith("running")) {
+    onAttemptRoute: async (nodeId, identity) => {
+      const existing = bindings[nodeId];
+      if (!existing) return;
+      if (
+        existing.attemptId === identity.attemptId &&
+        existing.sessionId === identity.sessionId
+      ) {
+        return;
+      }
+      // 重试先换绑定再启动：迟到的旧尝试停止/决定按旧路由会被拒绝，新尝试
+      // 的快照与授权使用新身份；历史尝试目录仍保留在 nodes/ 下。
+      bindings[nodeId] = { ...existing, ...identity };
+      run.attemptHistory = [
+        ...(run.attemptHistory ?? []).filter(
+          (entry) =>
+            entry.nodeId !== nodeId || entry.attemptId !== identity.attemptId,
+        ),
+        {
+          nodeId,
+          attemptId: identity.attemptId,
+          sessionId: identity.sessionId,
+          configId: existing.configId,
+        },
+      ];
+      await saveProjectState(state);
+    },
+    onNode: async (nodeId, status, attemptId) => {
+      if (status.startsWith("running") && !pendingTracker.pending) {
         run.status = "running";
-        run.pendingRequests = [];
         await saveProjectState(state);
       }
       // 状态变化本身要传出去：后端据此发 node.status 事件，客户端才不用
       // 轮询快照才知道某个节点动了。
-      await options.onNode?.(nodeId, status);
+      await options.onNode?.(nodeId, status, attemptId);
     },
     ...(options.onAbort ? { onAbort: options.onAbort } : {}),
     ...(options.portFactory ? { portFactory: options.portFactory } : {}),
+    ...(options.scopeProbe ? { scopeProbe: options.scopeProbe } : {}),
+    ...(options.onView ? { onView: options.onView } : {}),
+    permissionPreflight: async (node, agent) => {
+      const binding = bindings[node.id];
+      if (!binding) {
+        return {
+          permissionCapabilityVerified: false,
+          permissionBlockReason: `no node binding for ${node.id}`,
+        };
+      }
+      return preflightPermissionCapability(state, agent, binding, {
+        ...(options.permissionProbe ? { permissionProbe: options.permissionProbe } : {}),
+      });
+    },
   });
 
   run.status =
@@ -910,6 +1402,9 @@ async function runSelectedAgent(
     viewPath: path.join(runRoot, "view.json"),
     ...(options.baseFrom ? { baseFrom: options.baseFrom } : {}),
     ...(options.seed?.prerequisites.length ? { prerequisites: options.seed.prerequisites } : {}),
+    ...(options.seed?.prerequisiteHashes && Object.keys(options.seed.prerequisiteHashes).length > 0
+      ? { prerequisiteHashes: { ...options.seed.prerequisiteHashes } }
+      : {}),
   };
   state.runs[runId] = run;
   await saveProjectState(state);
@@ -919,48 +1414,17 @@ async function runSelectedAgent(
   // 没有就做一次受控许可往返（受管副本里一次性拒绝），成功才持久化证据。
   // 没有已验证的许可能力时不进入 180 秒等待——由 runSoloAgent 直接拒绝并
   // 以 blocked 收尾说明原因。
-  const permissionPolicy =
-    binding.allowFileApproval || binding.approvalOperations.length > 0;
-  let permissionCapabilityVerified = true;
-  let permissionBlockReason: string | undefined;
-  if (!binding.readOnly) {
-    if (!permissionPolicy) {
-      permissionCapabilityVerified = false;
-      permissionBlockReason =
-        "node policy does not allow permission approval (allowFileApproval=false and approvalOperations=[])";
-    } else {
-      const config = configFor(agent);
-      permissionCapabilityVerified = await hasVerifiedCapability(
-        state,
-        config,
-        "permission.native",
-      );
-      if (!permissionCapabilityVerified) {
-        const probe = await (options.permissionProbe ?? probePermissionNative)({
-          agent,
-          dataDir: state.dataDir,
-        });
-        if (probe.ok && probe.evidence) {
-          await recordCapabilityEvidence(
-            state.dataDir,
-            config,
-            probe.evidence,
-            agent.product,
-          );
-          permissionCapabilityVerified = true;
-        } else {
-          permissionBlockReason = `permission.native capability is not verified: ${
-            probe.reason ?? "no native permission round-trip"
-          }`;
-        }
-      }
-    }
-  }
+  const permission = await preflightPermissionCapability(state, agent, binding, {
+    ...(options.permissionProbe ? { permissionProbe: options.permissionProbe } : {}),
+  });
+  const permissionCapabilityVerified = permission.permissionCapabilityVerified;
+  const permissionBlockReason = permission.permissionBlockReason;
 
   // 单节点运行也要登记中止控制器：attempt.stop / run.cancel 只有拿到它
   // 才能真正结束正在跑的会话（此前只给多节点图运行登记，单节点停不下来）。
   const controller = new AbortController();
-  options.onAbort?.(node.id, controller);
+  options.onAbort?.(node.id, controller, attemptId);
+  let latestView: ViewState | null = null;
   let result: Awaited<ReturnType<typeof runSoloAgent>>;
   try {
     result = await runSoloAgent({
@@ -987,6 +1451,16 @@ async function runSelectedAgent(
       // 校验器会拒整份快照（真实 OpenCode 单会话运行实测）。
       attemptId,
       sessionId,
+      // 正式路径传真实确认图、哈希/版本、输入、权限档与独立目录（B5）。
+      revision: graph.revision,
+      plan: {
+        graphId: graph.graphId,
+        revision: graph.revision,
+        hash: graph.hash ?? "",
+      },
+      ...(node.inputs ? { inputArtifactIds: node.inputs } : {}),
+      permissionProfile: binding.permissionProfile,
+      tempDir: node.tempDir ?? `tmp/${node.id}`,
       // 按请求寻址：正式路径把决定写在 permits[requestKey] 里（`decideRun` 带
       // 引用时），这里必须拿同一条请求的键去取——不传键只会读旧的 permitQueue，
       // 永远等不到服务写下的那条决定（真实 OpenCode 单节点运行实测 180s 超时）。
@@ -998,9 +1472,14 @@ async function runSelectedAgent(
           controller.signal,
         ),
       onView: (view) => {
+        latestView = view;
         saveSoloView(runRoot, view).catch(() => {});
+        void options.onView?.(view);
       },
       onPending: async (pending) => {
+        // 待决状态对外可见前，先把当前视图帧写实：第二个观察者看到请求时，
+        // 同一时刻的快照里已经有刚产生的条目与状态。
+        if (latestView) await saveSoloView(runRoot, latestView);
         run.pendingRequests = pending.map((item) => ({
           request: item.request,
           text: item.text,
@@ -1015,7 +1494,7 @@ async function runSelectedAgent(
       ...(options.portFactory ? { portFactory: options.portFactory } : {}),
     });
   } finally {
-    options.onAbort?.(node.id, null);
+    options.onAbort?.(node.id, null, attemptId);
   }
 
   await saveSoloView(runRoot, result.view);
@@ -1078,6 +1557,63 @@ async function runSelectedAgent(
  * 请求不会被顺手放行。省略时退化为旧行为（队列表 + 单一 permit 槽），
  * 供尚未携带请求引用的调用方与既有测试使用。
  */
+/**
+ * 用 SQLite 事务登记并占用一条按请求寻址的决定（B5）。
+ *
+ * `reserveRequest` + `decideOnce` 保证同一运行的同一请求只有一条决定
+ * 消费路径：另一个进程先决定时，相同答案按原结果返回（不重复写/投递），
+ * 相异答案报冲突，已关闭/过期的请求拒绝。写入决定文件前先 markOutboxSent，
+ * 成功后 markOutboxConfirmed；中途失败留下 sent 条目，恢复时按"待核实"
+ * 保留，不盲目重发。
+ */
+async function commitDecision(
+  state: ProjectState,
+  runId: string,
+  ref: RequestRef,
+  input: { decision: "approve" | "deny" | "answer"; text?: string },
+  write: () => Promise<string>,
+): Promise<{ file: string; created: boolean; storedDecision: string }> {
+  const file = decisionFile(state.dataDir, runId);
+  await mkdir(path.dirname(file), { recursive: true });
+  const store = openStore(path.join(path.dirname(file), "requests.db"));
+  try {
+    store.reserveRequest(ref);
+    let outcome: {
+      created: boolean;
+      decision: "approve" | "deny" | "answer";
+      outboxId: number;
+      mismatch: boolean;
+    };
+    try {
+      outcome = store.decideOnce(ref, input);
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      const message = error instanceof Error ? error.message : String(error);
+      if (code === "ERR_REQUEST_CLOSED") {
+        throw new Error(`request ${requestKey(ref)} is closed or expired: ${message}`);
+      }
+      throw error;
+    }
+    if (outcome.mismatch) {
+      throw new Error(
+        `conflicting decision for request ${requestKey(ref)}: already ${outcome.decision}`,
+      );
+    }
+    if (!outcome.created) {
+      // 相同答案重放：返回原结果，不再写文件或重复投递。
+      return { file, created: false, storedDecision: outcome.decision };
+    }
+    // 外部动作是写决定文件：先标记已发送（崩溃后转待核实，不自动重发），
+    // 写成功再确认；失败时保持 sent 状态并保留错误。
+    store.markOutboxSent(outcome.outboxId);
+    const written = await write();
+    store.markOutboxConfirmed(outcome.outboxId);
+    return { file: written, created: true, storedDecision: outcome.decision };
+  } finally {
+    store.close();
+  }
+}
+
 export async function decideRun(
   state: ProjectState,
   runId: string,
@@ -1088,12 +1624,24 @@ export async function decideRun(
   if (!run) throw new Error(`unknown run: ${runId}`);
   if (requestRef) {
     const { recordSoloPermit } = await import("../app/solo-run.js");
-    const file = await recordSoloPermit(
-      decisionFile(state.dataDir, runId),
-      requestKey(requestRef),
-      decision,
+    const committed = await commitDecision(
+      state,
+      runId,
+      requestRef,
+      { decision },
+      () =>
+        recordSoloPermit(
+          decisionFile(state.dataDir, runId),
+          requestKey(requestRef),
+          decision,
+        ),
     );
-    return { ok: true, runId, decision, file };
+    return {
+      ok: true,
+      runId,
+      decision: committed.storedDecision,
+      file: committed.file,
+    };
   }
   // 单会话运行逐次消费许可：队列里追加一条，第二次请求必须再决定。
   if (run.mode === "live") {
@@ -1123,12 +1671,19 @@ export async function answerRun(
   if (!state.runs[runId]) throw new Error(`unknown run: ${runId}`);
   if (requestRef) {
     const { recordSoloAnswer } = await import("../app/solo-run.js");
-    const file = await recordSoloAnswer(
-      decisionFile(state.dataDir, runId),
-      requestKey(requestRef),
-      text,
+    const committed = await commitDecision(
+      state,
+      runId,
+      requestRef,
+      { decision: "answer", text },
+      () =>
+        recordSoloAnswer(
+          decisionFile(state.dataDir, runId),
+          requestKey(requestRef),
+          text,
+        ),
     );
-    return { ok: true, runId, answer: text, file };
+    return { ok: true, runId, answer: text, file: committed.file };
   }
   const file = await patchDecisionFile(state.dataDir, runId, { answer: text });
   return { ok: true, runId, answer: text, file };

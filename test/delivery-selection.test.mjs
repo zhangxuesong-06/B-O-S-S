@@ -167,3 +167,49 @@ test("the_service_receipt_carries_the_operation_list_not_just_a_count", async ()
   assert.equal(receipt.result.conflicted, 0);
   assert.equal(receipt.result.status, "applied");
 });
+
+test("changed_target_detected_before_apply", async () => {
+  const { project, state } = await preparedRun("changed-target");
+  const changedPath = path.join(project, "a.txt");
+  await writeFile(changedPath, "user edit before apply\n", "utf8");
+  const blocked = await deliverRun(state, "run_ready", { decision: "approve" });
+  assert.equal(blocked.operations.length, 0);
+  assert.equal(await read(changedPath), "user edit before apply\n");
+  // 整组预检失败：另一个就绪文件也不能先写一半。
+  assert.equal(await read(path.join(project, "b.txt")), "old-b.txt\n");
+  assert.equal(blocked.delivery.status, "conflict");
+});
+
+test("restart_repeats_delivery_receipt_without_second_write", async () => {
+  const { project, state } = await preparedRun("restart-delivery");
+  const { saveProjectState } = await import("../dist/cli/settings.js");
+  const { createService } = await import("../dist/backend/service.js");
+  await saveProjectState(state);
+  const target = path.join(project, "a.txt");
+  const service1 = createService({ root: project, dataDir: state.dataDir });
+  const first = await service1.submit({
+    commandId: "b8_deliver_once",
+    type: "delivery.approve",
+    projectId: state.projectId,
+    payload: { runId: "run_ready", selectedPaths: ["a.txt"] },
+  });
+  assert.equal(first.status, "completed", first.detail ?? "");
+  assert.equal(first.result.status, "applied");
+  assert.equal(await read(target), "new-a.txt\n");
+  service1.close();
+  await service1.drain();
+
+  const service2 = createService({ root: project, dataDir: state.dataDir });
+  const replay = await service2.submit({
+    commandId: "b8_deliver_once",
+    type: "delivery.approve",
+    projectId: state.projectId,
+    payload: { runId: "run_ready", selectedPaths: ["a.txt"] },
+  });
+  assert.equal(replay.status, "completed", replay.detail ?? "");
+  assert.deepEqual(replay.result, first.result);
+  assert.equal(await read(target), "new-a.txt\n");
+  assert.equal(await read(path.join(project, "b.txt")), "old-b.txt\n");
+  service2.close();
+  await service2.drain();
+});

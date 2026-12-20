@@ -200,3 +200,220 @@ test("solo_run_keeps_the_legacy_identity_when_the_caller_omits_one", async () =>
   assert.equal(captured[0].projectId, "proj_solo");
   assert.equal(captured[0].runId, path.basename(runRoot));
 });
+
+test("revision_two_and_retry_get_new_routes", async () => {
+  const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
+  const { testTmpRoot } = await import("./tmp-root.mjs");
+  const { runGraphTeam } = await import("../dist/app/graph-team.js");
+  const { attemptRouteFor } = await import("../dist/app/graph-team.js");
+
+  const dir = await mkdtemp(path.join(testTmpRoot(), "boss-b5-identity-"));
+  try {
+    const project = path.join(dir, "project");
+    await mkdir(path.join(project, "src"), { recursive: true });
+    await writeFile(path.join(project, "readme.md"), "# demo\n", "utf8");
+    const agent = () => selectedAgent();
+
+    const runRevision = async (revision, { failFirst = false } = {}) => {
+      const captured = [];
+      let implementAttempts = 0;
+      const contexts = new Map();
+      const portFactory = () => {
+        const queue = [];
+        const waiters = [];
+        let closed = false;
+        const push = (event) => {
+          if (closed) return;
+          const waiter = waiters.shift();
+          if (waiter) waiter({ value: event, done: false });
+          else queue.push(event);
+        };
+        const close = () => {
+          closed = true;
+          while (waiters.length > 0) waiters.shift()({ value: undefined, done: true });
+        };
+        return {
+          async probe() {
+            return { configId: "cfg_identity", capabilities: {}, scope: null, remainingGaps: [] };
+          },
+          async start(context) {
+            captured.push({
+              nodeId: context.route.nodeId,
+              route: context.route,
+              plan: context.plan,
+              permissionProfile: context.permissionProfile,
+              cwd: context.cwd,
+            });
+            contexts.set(context.route.sessionId, context);
+            return {
+              sessionId: context.route.sessionId,
+              route: context.route,
+              configId: context.config.id,
+              connectionEpoch: 1,
+              nativeSessionId: null,
+              state: "running",
+            };
+          },
+          async send(session, input) {
+            if (input.kind === "message") {
+              setTimeout(async () => {
+                const context = contexts.get(session.sessionId);
+                const { cwd } = context;
+                const nodeId = session.route.nodeId;
+                if (nodeId === "implement") {
+                  implementAttempts += 1;
+                  const good = !failFirst || implementAttempts > 1;
+                  await mkdir(path.join(cwd, "src", "export"), { recursive: true });
+                  await writeFile(
+                    path.join(cwd, "src", "export", "index.js"),
+                    good
+                      ? 'export function exportCsv(rows){return rows.map(r=>r.join(",")).join("\\n");}\n'
+                      : 'export function exportCsv(rows){return "bad";}\n',
+                    "utf8",
+                  );
+                } else if (nodeId === "cases") {
+                  await mkdir(path.join(cwd, "tests"), { recursive: true });
+                  await writeFile(
+                    path.join(cwd, "tests", "csv.test.cjs"),
+                    [
+                      'const assert = require("node:assert");',
+                      'const { exportCsv } = require("../src/export/index.js");',
+                      'assert.equal(exportCsv([["a","b"]]), "a,b");',
+                      'console.log("ok");',
+                      "",
+                    ].join("\n"),
+                    "utf8",
+                  );
+                }
+                push({
+                  eventId: `e_${nodeId}_${Date.now()}`,
+                  channel: { kind: "attempt", route: session.route },
+                  time: now(),
+                  origin: "member",
+                  kind: "message.delta",
+                  payload: { text: `${nodeId} done` },
+                });
+                close();
+              }, 5);
+            }
+            return {
+              state: "delivered",
+              request: null,
+              deliveryId: "d-identity",
+              sentAt: now(),
+            };
+          },
+          events() {
+            return {
+              [Symbol.asyncIterator]() {
+                return {
+                  next() {
+                    if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false });
+                    if (closed) return Promise.resolve({ value: undefined, done: true });
+                    return new Promise((resolve) => waiters.push(resolve));
+                  },
+                  return() {
+                    close();
+                    return Promise.resolve({ value: undefined, done: true });
+                  },
+                };
+              },
+            };
+          },
+          async cancel() {
+            return { state: "delivered", request: null, deliveryId: "d-cancel", sentAt: now() };
+          },
+          async resume() {
+            throw new Error("not resumable");
+          },
+          async stop() {
+            close();
+            return {
+              state: "stopped",
+              exitCode: 0,
+              signal: null,
+              descendantStops: [],
+              evidence: ["test"],
+              stoppedAt: now(),
+            };
+          },
+          async collect(session) {
+            return {
+              attemptId: session.route.attemptId,
+              exitCode: 0,
+              finalText: "done",
+              artifacts: [],
+              verification: [],
+              completedAt: now(),
+            };
+          },
+        };
+      };
+
+      const runRoot = path.join(dir, `run_${revision}_${failFirst ? "retry" : "plain"}`);
+      await mkdir(runRoot, { recursive: true });
+      const graph = {
+        graphId: "tg_identity",
+        revision,
+        objective: "实现 CSV 导出",
+        hash: `hash_rev${revision}`,
+        state: "confirmed",
+        nodes: [
+          { id: "spec", role: "analysis", instruction: "约定格式" },
+          { id: "implement", role: "implementation", instruction: "实现导出" },
+          { id: "cases", role: "test-author", instruction: "写测试" },
+        ],
+        edges: [],
+      };
+      const result = await runGraphTeam({
+        root: project,
+        runRoot,
+        graph,
+        lead: { ...agent(), product: "DeepSeek Harness", candidateId: "cand_identity_lead" },
+        member: agent(),
+        decideFile: path.join(runRoot, "decisions.json"),
+        projectId: "proj_identity",
+        runId: `run_identity_${revision}`,
+        portFactory,
+        timeoutMs: 10_000,
+      });
+      return { result, captured };
+    };
+
+    const rev1 = await runRevision(1);
+    assert.equal(rev1.result.status, "completed", rev1.result.reason ?? "");
+    const rev1Implement = rev1.captured.find((item) => item.nodeId === "implement");
+    assert.ok(rev1Implement);
+    assert.equal(rev1Implement.route.attemptId, "att_implement_1");
+    assert.equal(rev1Implement.route.sessionId, "sess_implement_1");
+    assert.equal(rev1Implement.route.revision, 1);
+    assert.equal(rev1Implement.plan.graphId, "tg_identity");
+    assert.equal(rev1Implement.plan.revision, 1);
+    assert.equal(rev1Implement.plan.hash, "hash_rev1");
+    assert.equal(rev1Implement.permissionProfile, "workspace-write");
+
+    const rev2 = await runRevision(2, { failFirst: true });
+    assert.equal(rev2.result.status, "completed", rev2.result.reason ?? "");
+    const rev2Implements = rev2.captured.filter((item) => item.nodeId === "implement");
+    assert.equal(rev2Implements.length, 2, "the failed test must retry the implementation node");
+    const [first, retry] = rev2Implements;
+    assert.notEqual(first.route.attemptId, retry.route.attemptId);
+    assert.notEqual(first.route.sessionId, retry.route.sessionId);
+    assert.equal(first.route.attemptId, "att_implement_2");
+    assert.equal(first.route.sessionId, "sess_implement_2");
+    assert.equal(first.route.revision, 2);
+    assert.equal(first.plan.revision, 2);
+    assert.equal(first.plan.hash, "hash_rev2");
+    assert.notEqual(first.route.attemptId, rev1Implement.route.attemptId);
+    assert.notEqual(first.route.sessionId, rev1Implement.route.sessionId);
+    assert.notEqual(first.cwd, retry.cwd ?? "");
+    assert.notEqual(retry.route.attemptId, rev1Implement.route.attemptId);
+    // 公式与共享分配器一致：重试 ordinal=2 换一组新身份。
+    assert.deepEqual(
+      attemptRouteFor(2, "implement", 2),
+      { attemptId: retry.route.attemptId, sessionId: retry.route.sessionId },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

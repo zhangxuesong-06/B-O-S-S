@@ -194,6 +194,80 @@ export async function applySoloChanges(
   const approved = new Set(approval.approvedPaths.map((p) => p.replace(/\\/g, "/")));
   const operations: ApplyOperation[] = [];
 
+  // 整组预检（B8）：在写任何一个文件之前，核对所选条目全部存在、预览状态
+  // 就绪、路径仍在用户工作区内、候选源文件哈希未变、目标当前哈希与预览
+  // 基线一致。任何一项不成立就整组拒绝（零写入），不能先写一半再报冲突。
+  const rootResolved = path.resolve(preview.root);
+  const byRelative = new Map(preview.items.map((item) => [item.relativePath, item]));
+  for (const relative of approved) {
+    const item = byRelative.get(relative);
+    if (!item) {
+      return {
+        ...base,
+        authorization: { kind: "user", ref: "approval" },
+        operations: [],
+        accepted: false,
+        status: "blocked",
+        detail: `selected file is not in the delivery preview: ${relative}`,
+      };
+    }
+    const normalized = item.relativePath.replace(/\\/g, "/");
+    const targetResolved = path.resolve(item.targetPath);
+    if (
+      normalized.startsWith("/") ||
+      normalized.split("/").includes("..") ||
+      path.isAbsolute(item.relativePath) ||
+      (targetResolved !== rootResolved &&
+        !targetResolved.startsWith(`${rootResolved}${path.sep}`))
+    ) {
+      return {
+        ...base,
+        authorization: { kind: "user", ref: "approval" },
+        operations: [],
+        accepted: false,
+        status: "conflict",
+        detail: `delivery path escapes the workspace: ${item.relativePath}`,
+      };
+    }
+    if (item.status !== "ready") {
+      return {
+        ...base,
+        authorization: { kind: "user", ref: "approval" },
+        operations: [],
+        accepted: false,
+        status: "conflict",
+        detail: `delivery item is not ready: ${item.relativePath}${
+          item.reason ? ` (${item.reason})` : ""
+        }`,
+      };
+    }
+    const sourceHash = await hashOf(path.join(preview.workspace, item.relativePath));
+    if (sourceHash !== item.afterSha256) {
+      return {
+        ...base,
+        authorization: { kind: "user", ref: "approval" },
+        operations: [],
+        accepted: false,
+        status: "conflict",
+        detail: `candidate content changed after preview: ${item.relativePath}`,
+      };
+    }
+    const currentSha256 = await hashOf(item.targetPath);
+    if (
+      (item.mode === "create" && currentSha256 !== null) ||
+      (item.mode === "replace" && currentSha256 !== item.beforeSha256)
+    ) {
+      return {
+        ...base,
+        authorization: { kind: "user", ref: "approval" },
+        operations: [],
+        accepted: false,
+        status: "conflict",
+        detail: `target changed after preview: ${item.relativePath}`,
+      };
+    }
+  }
+
   for (const item of preview.items) {
     if (!approved.has(item.relativePath)) continue;
     const currentSha256 = await hashOf(item.targetPath);

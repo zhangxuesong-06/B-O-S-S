@@ -666,3 +666,186 @@ test("failed_member_start_marks_the_run_failed", async () => {
   });
   console.log(resultLine("failed_member_start_marks_the_run_failed", actual, actual));
 });
+
+test("non_csv_paths_follow_confirmed_graph", async () => {
+  const { mkdtemp, mkdir, readFile, rm, writeFile } = await import("node:fs/promises");
+  const { testTmpRoot } = await import("./tmp-root.mjs");
+  const { runGraphTeam } = await import("../dist/app/graph-team.js");
+  const dir = await mkdtemp(path.join(testTmpRoot(), "boss-b7-noncsv-"));
+  try {
+    const project = path.join(dir, "project");
+    await mkdir(path.join(project, "lib"), { recursive: true });
+    await writeFile(path.join(project, "readme.md"), "# demo\n", "utf8");
+    const runRoot = path.join(dir, "run");
+    await mkdir(runRoot, { recursive: true });
+    const agent = {
+      candidateId: "cand_non_csv",
+      product: "OpenCode",
+      executable: process.execPath,
+      argv: ["-e", "0"],
+      transport: "acp",
+      version: "test",
+      profile: "default",
+      identityHash: "hash_non_csv",
+      selectedAt: new Date().toISOString(),
+    };
+    const captured = [];
+    const portFactory = () => {
+      const queue = [];
+      const waiters = [];
+      let closed = false;
+      const contexts = new Map();
+      const push = (event) => {
+        if (closed) return;
+        const waiter = waiters.shift();
+        if (waiter) waiter({ value: event, done: false });
+        else queue.push(event);
+      };
+      const close = () => {
+        closed = true;
+        while (waiters.length > 0) waiters.shift()({ value: undefined, done: true });
+      };
+      return {
+        async probe() {
+          return { configId: "cfg_x", capabilities: {}, scope: null, remainingGaps: [] };
+        },
+        async start(context) {
+          captured.push(context.route);
+          contexts.set(context.route.sessionId, context);
+          return {
+            sessionId: context.route.sessionId,
+            route: context.route,
+            configId: context.config.id,
+            connectionEpoch: 1,
+            nativeSessionId: null,
+            state: "running",
+          };
+        },
+        async send(session, input) {
+          if (input.kind === "message") {
+            const context = contexts.get(session.sessionId);
+            const id = session.route.nodeId;
+            setTimeout(async () => {
+              if (id === "build") {
+                await mkdir(path.join(context.cwd, "lib"), { recursive: true });
+                await writeFile(
+                  path.join(context.cwd, "lib", "convert.js"),
+                  "export function convert(value) { return String(value).toUpperCase(); }\n",
+                  "utf8",
+                );
+              } else if (id === "checks") {
+                await mkdir(path.join(context.cwd, "checks"), { recursive: true });
+                await writeFile(
+                  path.join(context.cwd, "checks", "convert.test.cjs"),
+                  [
+                    'const assert = require("node:assert");',
+                    "const fs = require('node:fs');",
+                    "const vm = require('node:vm');",
+                    'const source = fs.readFileSync("lib/convert.js", "utf8").replace("export function", "function");',
+                    "const sandbox = { String };",
+                    "vm.runInNewContext(source + '; this.convert = convert;', sandbox);",
+                    'assert.equal(sandbox.convert("ab"), "AB");',
+                    'console.log("ok");',
+                    "",
+                  ].join("\n"),
+                  "utf8",
+                );
+              }
+              push({
+                eventId: `ev_${id}_${Date.now()}`,
+                channel: { kind: "attempt", route: session.route },
+                time: new Date().toISOString(),
+                origin: "member",
+                kind: "message.delta",
+                payload: { text: `${id} done` },
+              });
+              close();
+            }, 5);
+          }
+          return { state: "delivered", request: null, deliveryId: "d", sentAt: new Date().toISOString() };
+        },
+        events() {
+          return {
+            [Symbol.asyncIterator]() {
+              return {
+                next() {
+                  if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false });
+                  if (closed) return Promise.resolve({ value: undefined, done: true });
+                  return new Promise((resolve) => waiters.push(resolve));
+                },
+                return() {
+                  close();
+                  return Promise.resolve({ value: undefined, done: true });
+                },
+              };
+            },
+          };
+        },
+        async cancel() {
+          return { state: "delivered", request: null, deliveryId: "d", sentAt: new Date().toISOString() };
+        },
+        async resume() {
+          throw new Error("not resumable");
+        },
+        async stop() {
+          close();
+          return { state: "stopped", exitCode: 0, signal: null, descendantStops: [], evidence: [], stoppedAt: new Date().toISOString() };
+        },
+        async collect(session) {
+          return { attemptId: session.route.attemptId, exitCode: 0, finalText: "done", artifacts: [], verification: [], completedAt: new Date().toISOString() };
+        },
+      };
+    };
+    const result = await runGraphTeam({
+      root: project,
+      runRoot,
+      graph: {
+        graphId: "tg_non_csv",
+        revision: 1,
+        objective: "为 lib 增加转换函数并独立验收",
+        hash: "hash_non_csv",
+        state: "confirmed",
+        nodes: [
+          { id: "design", role: "analysis", instruction: "约定转换规则", readScopes: ["lib/"], writeScopes: [], tempDir: "tmp/design" },
+          { id: "build", role: "implementation", instruction: "实现 lib/convert.js", readScopes: ["lib/"], writeScopes: ["lib/"], tempDir: "tmp/build" },
+          { id: "checks", role: "test-author", instruction: "编写 checks/convert.test.cjs", readScopes: ["lib/", "checks/"], writeScopes: ["checks/"], tempDir: "tmp/checks" },
+          { id: "accept", role: "verification", instruction: "宿主验收", readScopes: ["lib/", "checks/"], writeScopes: [], tempDir: "tmp/accept" },
+        ],
+        edges: [
+          { from: "design", to: "build", kind: "depends_on" },
+          { from: "design", to: "checks", kind: "depends_on" },
+          { from: "build", to: "accept", kind: "depends_on" },
+          { from: "checks", to: "accept", kind: "depends_on" },
+        ],
+      },
+      lead: { ...agent, product: "DeepSeek Harness", candidateId: "cand_non_csv_lead" },
+      member: agent,
+      decideFile: path.join(runRoot, "decisions.json"),
+      projectId: "proj_non_csv",
+      runId: "run_non_csv",
+      portFactory,
+      scopeProbe: async () => ({
+        writableRoots: [],
+        policy: "workspace-write",
+        enforcedBy: "test",
+        parentChildTested: false,
+        evidence: ["test"],
+        checkedAt: new Date().toISOString(),
+        verified: false,
+        unverifiedReasons: ["test"],
+      }),
+      timeoutMs: 15_000,
+    });
+    assert.equal(result.status, "completed", result.reason ?? "");
+    assert.deepEqual(captured.map((route) => route.nodeId).sort(), ["build", "checks", "design"]);
+    const changed = (result.preview?.items ?? []).map((item) => item.relativePath).sort();
+    assert.deepEqual(changed, ["checks/convert.test.cjs", "lib/convert.js"]);
+    assert.equal(
+      await readFile(path.join(runRoot, "verify", "lib", "convert.js"), "utf8"),
+      "export function convert(value) { return String(value).toUpperCase(); }\n",
+    );
+    await assert.rejects(() => readFile(path.join(runRoot, "verify", "src", "export", ""), "utf8"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

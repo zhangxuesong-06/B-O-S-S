@@ -70,6 +70,16 @@ export interface TaskGraph {
   hash: string | null;
   /** 草稿阶段已确定、确认时必须处理的阻塞项。 */
   blockers?: Issue[];
+  /** 生成草稿时给出的解释与确认提示（B6）；确认哈希不包含它。 */
+  preview?: {
+    mode: string;
+    nodeCount: number;
+    reasons: string[];
+    requiresConfirmation: boolean;
+    clarifications: string[];
+  };
+  /** 用户目标或规划要求独立复核（B6）：约束不能被 lead-only 抹掉。 */
+  requiresIndependentReview?: boolean;
 }
 
 export interface Issue {
@@ -82,7 +92,7 @@ export interface Issue {
 
 export interface GoalInput {
   text: string;
-  template?: "single-edit" | "literature" | "change-and-verify";
+  template?: "single-edit" | "literature" | "change-and-verify" | "auto";
   deliverables?: string[];
   activity?: "retrieve" | "answer" | "small-change" | "implement" | "publish";
   explicitFileMode?: "files" | "git";
@@ -143,12 +153,20 @@ const loadTemplate = (name: string): TaskGraph => {
 };
 
 const chooseTemplate = (goal: GoalInput): string => {
-  if (goal.template) return goal.template;
+  if (goal.template && goal.template !== "auto") return goal.template;
   const text = goal.text;
   if (/论文|文献|综述/.test(text)) return "literature";
-  if (/CSV|导出|实现|复核|审查/.test(text)) return "change-and-verify";
+  if (
+    /CSV|导出|实现|复核|审查|独立(?:复核|验收)|验收|转换|新增|增加|改造/.test(text)
+  ) {
+    return "change-and-verify";
+  }
   return "single-edit";
 };
+
+const wantsIndependentReview = (goal: GoalInput): boolean =>
+  goal.requireIndependentReview === true ||
+  /独立(?:复核|验收|审查)|independent (?:review|verification)/i.test(goal.text);
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
@@ -425,6 +443,32 @@ export function validateGraph(graph: TaskGraph): Issue[] {
     }
   }
 
+  // 要求独立复核的连接：作者与复核者必须同时在图里，且列入不同属主约束。
+  if (graph.requiresIndependentReview) {
+    const verification = graph.nodes.find((node) => node.role === "verification");
+    const authors = graph.nodes.filter(
+      (node) =>
+        node.role === "implementation" ||
+        node.role === "test-author",
+    );
+    const covered =
+      verification &&
+      authors.length > 0 &&
+      authors.every((author) =>
+        graph.delegation.distinctOwners.some(
+          (pair) =>
+            pair.includes(author.id) && pair.includes(verification.id),
+        ),
+      );
+    if (!covered) {
+      issues.push({
+        code: "MISSING_INDEPENDENT_REVIEW",
+        severity: "error",
+        message: "independent review requires an author and a distinct verifier",
+      });
+    }
+  }
+
   return issues;
 }
 
@@ -432,6 +476,7 @@ const stableHash = (graph: TaskGraph): string => {
   const copy = clone(graph);
   copy.hash = null;
   copy.state = "draft";
+  delete copy.preview;
   return createHash("sha256").update(JSON.stringify(copy)).digest("hex");
 };
 
@@ -451,13 +496,48 @@ export function draftPlan(
   };
   graph.state = "draft";
   graph.hash = null;
-  if (preferences.delegation) graph.delegation.mode = preferences.delegation;
 
   const issues: Issue[] = [];
   const clarifications: string[] = [];
 
+  const independent = wantsIndependentReview(goal);
+  const templateMode = graph.delegation.mode;
+  const requested = preferences.delegation;
+  let delegationMode = templateMode;
+  if (requested === "lead-only") {
+    delegationMode = "lead-only";
+  } else if (requested === "required") {
+    delegationMode = "required";
+  } else if (requested === "auto" || requested === undefined) {
+    // 项目默认 auto 不应把模板要求的必需岗位（或用户要求的独立复核）抹掉。
+    delegationMode =
+      independent || templateMode === "required" ? "required" : templateMode;
+  }
+  graph.delegation.mode = delegationMode;
+  if (independent) graph.requiresIndependentReview = true;
+  if (delegationMode === "required") {
+    const nonLead = graph.nodes.filter((node) => node.role !== "lead");
+    if (graph.delegation.workerNodes.length === 0) {
+      graph.delegation.workerNodes = nonLead.map((node) => node.id);
+    }
+    graph.delegation.minimumWorkers = Math.max(
+      1,
+      Math.min(
+        graph.delegation.minimumWorkers || 1,
+        graph.delegation.workerNodes.length,
+      ),
+    );
+  } else if (delegationMode === "lead-only" && (independent || templateMode === "required")) {
+    issues.push({
+      code: "INDEPENDENT_REVIEW_CONFLICT",
+      severity: "error",
+      message:
+        "lead-only conflicts with the independent review required by this task; keep a distinct author and verifier",
+    });
+  }
+
   // 实现与独立复核同时存在时，Lead 自报“我能全做”不能抹掉必需岗位。
-  if (goal.leadClaimsSolo && graph.delegation.mode === "required") {
+  if (goal.leadClaimsSolo && (delegationMode === "required" || independent)) {
     issues.push({
       code: "LEAD_SOLO_CONFLICT",
       severity: "error",
@@ -465,7 +545,7 @@ export function draftPlan(
         "graph requires independent delivery; Lead cannot downgrade it to solo",
     });
   }
-  if (goal.requireIndependentReview) {
+  if (independent) {
     const verification = graph.nodes.find((node) => node.role === "verification");
     const authors = graph.nodes.filter(
       (node) => node.role === "implementation" || node.role === "test-author",
@@ -550,21 +630,19 @@ export function draftPlan(
     { filePolicy: preferences.filePolicy },
   );
 
-  return {
-    graph,
-    issues,
-    preview: {
-      mode: modeProposal.mode,
-      nodeCount: graph.nodes.length,
-      reasons: [...modeProposal.reasons, ...issues.map((issue) => issue.message)],
-      requiresConfirmation:
-        issues.some((issue) => issue.severity === "error") ||
-        graph.delegation.mode === "required" ||
-        // 客户端不兼容的仓库必须由用户改选经核实的客户端才能继续。
-        modeProposal.requiresConfirmation,
-      clarifications,
-    },
+  const preview = {
+    mode: modeProposal.mode,
+    nodeCount: graph.nodes.length,
+    reasons: [...modeProposal.reasons, ...issues.map((issue) => issue.message)],
+    requiresConfirmation:
+      issues.some((issue) => issue.severity === "error") ||
+      graph.delegation.mode === "required" ||
+      // 客户端不兼容的仓库必须由用户改选经核实的客户端才能继续。
+      modeProposal.requiresConfirmation,
+    clarifications,
   };
+  graph.preview = preview;
+  return { graph, issues, preview };
 }
 
 export function confirm(graph: TaskGraph, expectedRevision: number): PlanRef {

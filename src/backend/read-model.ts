@@ -255,7 +255,7 @@ const graphOf = (
     : graphId
       ? state.graphs[graphId]
       : Object.values(state.graphs)[0];
-  return graph ? graphSnapshotOf(graph) : null;
+  return graph ? graphSnapshotOf(state, graph) : null;
 };
 
 const issueSnapshot = (issue: {
@@ -276,25 +276,64 @@ const issueSnapshot = (issue: {
   return out;
 };
 
-const graphSnapshotOf = (graph: TaskGraph): TaskGraphSnapshot => ({
+const graphSnapshotOf = (
+  state: ProjectState,
+  graph: TaskGraph,
+): TaskGraphSnapshot => ({
   graphId: graph.graphId,
   revision: graph.revision,
   objective: graph.objective,
   state: graph.state,
   hash: graph.hash,
   workspace: { root: graph.workspace.root, mode: graph.workspace.mode },
-  nodes: graph.nodes.map((node) => ({
-    nodeId: node.id,
-    title: node.title,
-    role: node.role,
-    readScopes: [...node.readScopes],
-    writeScopes: [...node.writeScopes],
-  })),
+  nodes: graph.nodes.map((node) => {
+    const readOnlyRole =
+      node.role === "lead" || node.role === "analysis" || node.role === "verification";
+    const suggestedAgent = readOnlyRole
+      ? (state.leadAgent ?? state.agent)
+      : state.agent;
+    return {
+      nodeId: node.id,
+      title: node.title,
+      role: node.role,
+      readScopes: [...node.readScopes],
+      writeScopes: [...(node.writeScopes ?? [])],
+      inputs: [...(node.inputs ?? [])],
+      outputs: [...(node.outputs ?? [])],
+      acceptance: [...(node.acceptance ?? [])],
+      approvalOperations: [...(node.approvalOperations ?? [])],
+      allowFileApproval: node.allowFileApproval === true,
+      permissionProfile: node.permissionProfile,
+      workspacePolicy: node.workspacePolicy,
+      tempDir: node.tempDir,
+      owner: node.owner ?? null,
+      suggestedConfig: suggestedAgent
+        ? {
+            configId: `cfg_${suggestedAgent.candidateId}`,
+            agentId: suggestedAgent.candidateId,
+            product: suggestedAgent.product,
+            model: suggestedAgent.requestedModel ?? null,
+          }
+        : null,
+    };
+  }),
   edges: graph.edges.map((edge) => ({
     from: edge.from,
     to: edge.to,
     kind: edge.kind,
   })),
+  ...(graph.preview ? { preview: { ...graph.preview, reasons: [...graph.preview.reasons], clarifications: [...graph.preview.clarifications] } } : {}),
+  delegation: {
+    mode: graph.delegation.mode,
+    minimumWorkers: graph.delegation.minimumWorkers,
+    workerNodes: [...graph.delegation.workerNodes],
+    distinctOwners: graph.delegation.distinctOwners.map((pair) => [...pair]),
+  },
+  finalAcceptance: {
+    mode: graph.finalAcceptance.mode,
+    requiredEvidence: [...graph.finalAcceptance.requiredEvidence],
+  },
+  requiresIndependentReview: graph.requiresIndependentReview === true,
   // 阻塞项来自草稿生成（生成时就知道要用户拍板的事），校验问题是后端对
   // 整张图的现算结果。两者是不同来源，不能互相替代。
   //
@@ -665,10 +704,10 @@ const unverifiedAuthorisation = (nodeId: string): NodeAuthorisation => ({
  * 编号要等运行把 attemptId 写进状态（Task 5 的范围）。
  */
 const attemptIdOf = (nodeId: string, run: ProjectRunState): string =>
-  `att_${nodeId}_${run.revision}`;
+  run.bindings?.[nodeId]?.attemptId ?? `att_${nodeId}_${run.revision}`;
 
 const sessionIdOf = (nodeId: string, run: ProjectRunState): string =>
-  `sess_${nodeId}_${run.revision}`;
+  run.bindings?.[nodeId]?.sessionId ?? `sess_${nodeId}_${run.revision}`;
 
 const nodesOf = (
   graph: TaskGraphSnapshot | null,
@@ -716,6 +755,9 @@ const attemptIdsOf = (
   const ids = new Set<string>(nodePanes.map((pane) => pane.attemptId));
   for (const item of run.pendingRequests) {
     if (item.request.nodeId === nodeId) ids.add(item.request.attemptId);
+  }
+  for (const attempt of run.attemptHistory ?? []) {
+    if (attempt.nodeId === nodeId) ids.add(attempt.attemptId);
   }
   if (ids.size === 0 && nodePanes.length > 0) ids.add(attemptIdOf(nodeId, run));
   return [...ids];

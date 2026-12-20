@@ -324,3 +324,384 @@ test("a_subscription_that_can_catch_up_is_not_told_to_reload", () => {
     return iterator.return?.();
   });
 });
+
+test("independent_observer_sees_new_frames_before_finish", async () => {
+  const { mkdtemp, mkdir, readFile, rm, writeFile } = await import("node:fs/promises");
+  const pathMod = (await import("node:path")).default;
+  const { testTmpRoot } = await import("./tmp-root.mjs");
+  const { createService } = await import("../dist/backend/service.js");
+  const { EventStream: FreshStream } = await import("../dist/backend/event-stream.js");
+  const { createTask, confirmTask } = await import("../dist/cli/tasks.js");
+  const { loadProjectState, saveProjectState } = await import("../dist/cli/settings.js");
+  const { configFor } = await import("../dist/app/solo-run.js");
+  const { assertBackendEvent, assertBackendSnapshot } = await import("../dist/backend/contracts.js");
+  const { requestKey } = await import("../dist/core/validate.js");
+
+  const dir = await mkdtemp(pathMod.join(testTmpRoot(), "boss-b4-observer-"));
+  try {
+    const root = pathMod.join(dir, "project");
+    const dataDir = pathMod.join(dir, "data");
+    await mkdir(root, { recursive: true });
+    await writeFile(pathMod.join(root, "readme.md"), "# demo\n", "utf8");
+    const executable = pathMod.join(dir, "opencode.exe");
+    await writeFile(executable, "fixture", "utf8");
+    const agent = {
+      candidateId: "cand_b4_member",
+      product: "OpenCode",
+      executable,
+      argv: ["acp"],
+      transport: "acp",
+      version: "2.5.1",
+      profile: "default",
+      identityHash: "sha256:b4",
+      selectedAt: now(),
+    };
+    const state = await loadProjectState(root, dataDir);
+    const task = await createTask(state, "single-edit", "修改 readme 中的说明");
+    await confirmTask(state, task.graphId);
+    state.agent = agent;
+    await saveProjectState(state);
+
+    // 受控端口：先发工具消息，再发一条文件许可并停在等待里。
+    let permissionRef = null;
+    const decisions = [];
+    const queue = [];
+    const waiters = [];
+    let closed = false;
+    const push = (event) => {
+      if (closed) return;
+      const waiter = waiters.shift();
+      if (waiter) waiter({ value: event, done: false });
+      else queue.push(event);
+    };
+    const close = () => {
+      closed = true;
+      while (waiters.length > 0) waiters.shift()({ value: undefined, done: true });
+    };
+    const portFactory = () => ({
+      async probe() {
+        return { configId: "cfg_cand_b4_member", capabilities: {}, scope: null, remainingGaps: [] };
+      },
+      async start(context) {
+        return {
+          sessionId: context.route.sessionId,
+          route: context.route,
+          configId: "cfg_cand_b4_member",
+          connectionEpoch: 1,
+          nativeSessionId: null,
+          state: "running",
+        };
+      },
+      async send(session, input) {
+        if (input.kind === "message") {
+          setTimeout(() => {
+            push({
+              eventId: "ev_tool",
+              channel: { kind: "attempt", route: session.route },
+              time: now(),
+              origin: "member",
+              kind: "tool.update",
+              payload: { update: { tool: "write", target: "readme.md" } },
+            });
+            push({
+              eventId: "ev_msg",
+              channel: { kind: "attempt", route: session.route },
+              time: now(),
+              origin: "member",
+              kind: "message.delta",
+              payload: { text: "正在处理文件" },
+            });
+            permissionRef = {
+              ...session.route,
+              kind: "permit",
+              connectionEpoch: 1,
+              nativeId: "b4-permit-1",
+            };
+            push({
+              eventId: "ev_perm",
+              channel: { kind: "attempt", route: session.route },
+              time: now(),
+              origin: "member",
+              kind: "permission.request",
+              payload: {
+                requestRef: permissionRef,
+                toolCall: {
+                  title: "写入 readme.md",
+                  rawInput: { filePath: "readme.md" },
+                },
+              },
+            });
+          }, 5);
+        } else if (input.kind === "decision") {
+          decisions.push(input.decision);
+          setTimeout(() => {
+            push({
+              eventId: "ev_done",
+              channel: { kind: "attempt", route: session.route },
+              time: now(),
+              origin: "member",
+              kind: "message.delta",
+              payload: { text: "已完成" },
+            });
+            close();
+          }, 5);
+        }
+        return {
+          state: "delivered",
+          request: input.kind === "decision" ? input.request : null,
+          deliveryId: "d-b4",
+          sentAt: now(),
+        };
+      },
+      events() {
+        return {
+          [Symbol.asyncIterator]() {
+            return {
+              next() {
+                if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false });
+                if (closed) return Promise.resolve({ value: undefined, done: true });
+                return new Promise((resolve) => waiters.push(resolve));
+              },
+              return() {
+                close();
+                return Promise.resolve({ value: undefined, done: true });
+              },
+            };
+          },
+        };
+      },
+      async cancel() {
+        return { state: "delivered", request: null, deliveryId: "d-cancel", sentAt: now() };
+      },
+      async resume() {
+        throw new Error("not resumable");
+      },
+      async stop() {
+        return {
+          state: "stopped",
+          exitCode: 0,
+          signal: null,
+          descendantStops: [],
+          evidence: ["test"],
+          stoppedAt: now(),
+        };
+      },
+      async collect() {
+        return {
+          attemptId: "att",
+          exitCode: 0,
+          finalText: "已完成",
+          artifacts: [],
+          verification: [],
+          completedAt: now(),
+        };
+      },
+    });
+
+    const eventsA = stream();
+    const serviceA = createService({
+      root,
+      dataDir,
+      now,
+      events: eventsA,
+      runPortFactory: portFactory,
+      permissionProbe: async ({ agent: chosen }) => {
+        const config = configFor(chosen);
+        return {
+          ok: true,
+          evidence: {
+            configId: config.id,
+            source: "live",
+            version: config.version,
+            profile: config.profile,
+            checkedAt: now(),
+            identityHash: config.identityHash,
+            capabilities: {
+              "permission.native": { state: "verified", detail: "test round trip" },
+            },
+          },
+        };
+      },
+    });
+    // 独立观察者 B：有事件通道，但它没有发起过这次运行。
+    const serviceB = createService({
+      root,
+      dataDir,
+      now,
+      events: new FreshStream({ now }),
+    });
+    const projectId = (await serviceA.snapshot()).projectId;
+    const started = await serviceA.submit({
+      commandId: "b4_run_start",
+      type: "run.start",
+      projectId,
+      payload: { graphId: task.graphId, baseFrom: null },
+    });
+    assert.equal(started.status, "completed", started.detail ?? "");
+    const runId = started.result.runId;
+    assert.equal(serviceA.streams(runId), true);
+    assert.equal(serviceB.streams(runId), false);
+
+    let observed = null;
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      const snapshot = await serviceB.snapshot({ runId });
+      if (snapshot.requests.length > 0 && snapshot.panes.length > 0) {
+        observed = snapshot;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    assert.ok(observed, "independent observer must see the pending request before finish");
+    assert.equal(observed.run.runId, runId);
+    assert.equal(observed.requests.length, 1);
+    const pendingRef = observed.requests[0].request;
+    const key = requestKey(pendingRef);
+    assert.equal(pendingRef.nativeId, "b4-permit-1");
+    const pane = observed.panes.find((item) => item.paneId === "pane_lead");
+    assert.ok(pane, "the observer must see the lead pane");
+    assert.ok(
+      pane.entries.some((entry) => entry.kind === "tool" && entry.text.includes("readme.md")),
+      "the tool message produced just before the permission must be visible",
+    );
+    assert.ok(pane.entries.some((entry) => entry.text.includes("正在处理文件")));
+
+    // 未知运行编号必须报缺失，而不是退回最近一次运行。
+    const missing = await serviceB.snapshot({ runId: "run_b4_unknown" });
+    assert.equal(missing.run, null);
+    assert.deepEqual(missing.panes, []);
+    assert.deepEqual(missing.requests, []);
+    assertBackendSnapshot(missing);
+
+    const approved = await serviceA.submit({
+      commandId: "b4_approve",
+      type: "request.approve",
+      projectId,
+      payload: { runId, request: pendingRef },
+    });
+    assert.equal(approved.status, "completed", approved.detail ?? "");
+    await serviceA.drain();
+    assert.deepEqual(decisions, ["approve"]);
+
+    const finalSnapshot = await serviceB.snapshot({ runId });
+    assert.equal(finalSnapshot.run.status, "completed");
+    assert.deepEqual(finalSnapshot.requests, []);
+
+    const emitted = eventsA.snapshotBuffer();
+    for (const event of emitted) {
+      assert.doesNotThrow(() => assertBackendEvent(event), `event ${event.kind} must validate`);
+    }
+    const joined = emitted.filter((event) => event.kind === "pane.joined");
+    assert.equal(joined.length, 1, "pane.joined is sent once, with the full pane");
+    assert.equal(joined[0].payload.pane.paneId, "pane_lead");
+    assert.equal(joined[0].payload.paneId, "pane_lead");
+    const joinedEntries = joined[0].payload.pane.entries;
+    assert.ok(
+      joinedEntries.some(
+        (entry) => entry.kind === "tool" && entry.text.includes("readme.md"),
+      ),
+      "the first frame must contain the tool message already produced",
+    );
+    const entryEvents = emitted.filter((event) => event.kind === "pane.entry");
+    const entryIds = [
+      ...joinedEntries.map((entry) => entry.id),
+      ...entryEvents.map((event) => event.payload.entry.id),
+    ];
+    assert.equal(new Set(entryIds).size, entryIds.length, "entries must not repeat as history");
+    assert.ok(
+      entryEvents.every((event) => event.payload.paneId === "pane_lead"),
+      "pane.entry must name its pane",
+    );
+    const statusEvents = emitted.filter(
+      (event) => event.kind === "pane.status" && event.payload.paneId === "pane_lead",
+    );
+    assert.ok(statusEvents.length > 0, "pane.status must report state changes");
+    const created = emitted.filter((event) => event.kind === "request.created");
+    assert.equal(created.length, 1, "an unchanged pending request must not be re-created");
+    assert.equal(created[0].payload.paneId, "pane_lead");
+    assert.equal(requestKey(created[0].payload.requestRef), key);
+    assert.equal(created[0].payload.text, "写入 readme.md");
+    const decided = emitted.filter((event) => event.kind === "request.decided");
+    assert.equal(decided.length, 1);
+    assert.equal(decided[0].payload.decision, "approve");
+    assert.equal(requestKey(decided[0].payload.requestRef), key);
+    assert.equal(
+      emitted.filter((event) => event.kind === "request.closed").length,
+      0,
+      "a decided request is not also closed",
+    );
+    const finishedIndex = emitted.findIndex(
+      (event) => event.kind === "run.finished" && event.payload.runId === runId,
+    );
+    assert.ok(finishedIndex >= 0, "run.finished must be emitted");
+    const lastPaneIndex = Math.max(
+      ...emitted.map((event, index) =>
+        event.kind.startsWith("pane.") || event.kind.startsWith("request.") ? index : -1,
+      ),
+    );
+    assert.ok(
+      finishedIndex > lastPaneIndex,
+      "final pane and request diffs must be published before run.finished",
+    );
+
+    serviceA.close();
+    serviceB.close();
+    await serviceA.drain();
+    await serviceB.drain();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("view_writer_serialises_frames_and_keeps_last_good_on_failure", async () => {
+  const { RunViewWriter } = await import("../dist/app/view-writer.js");
+  const { mkdtemp, mkdir, readFile, readdir, rm } = await import("node:fs/promises");
+  const pathMod = (await import("node:path")).default;
+  const { testTmpRoot } = await import("./tmp-root.mjs");
+  const dir = await mkdtemp(pathMod.join(testTmpRoot(), "boss-b4-writer-"));
+  try {
+    const file = pathMod.join(dir, "view.json");
+    const writer = new RunViewWriter(file);
+    const frames = Array.from({ length: 20 }, (_, index) => ({
+      sequence: index,
+      panes: [{ id: "pane_lead", status: "running", entries: [{ id: `e${index}`, text: "x".repeat(200 + index) }] }],
+    }));
+    // 同时有读者在轮询：每一帧必须是完整的 JSON，不能读到半帧。
+    let validReads = 0;
+    const reader = (async () => {
+      for (let index = 0; index < 30; index += 1) {
+        try {
+          const parsed = JSON.parse(await readFile(file, "utf8"));
+          if (typeof parsed.sequence === "number") validReads += 1;
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+    })();
+    await Promise.all([...frames.map((frame) => writer.publish(frame)), reader]);
+    assert.ok(validReads > 0, "readers must observe complete frames");
+    assert.equal(writer.diagnostics().published, 20);
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")), frames[19]);
+    assert.deepEqual(
+      (await readdir(dir)).filter((name) => name.endsWith(".tmp")),
+      [],
+      "no temporary files may be left behind",
+    );
+
+    // 让下一帧的临时文件路径被一个目录占用：写入失败，上一份好视图必须保留。
+    const blocker = `${pathMod.resolve(file)}.${process.pid}.21.tmp`;
+    await mkdir(blocker);
+    await writer.publish({ sequence: 21, panes: [] });
+    const diagnostics = writer.diagnostics();
+    assert.equal(diagnostics.published, 20);
+    assert.equal(diagnostics.failures, 1);
+    assert.ok(diagnostics.lastError, "the failure must leave a diagnostic");
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")), frames[19]);
+
+    await rm(blocker, { recursive: true, force: true });
+    await writer.publish(frames[0]);
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")), frames[0]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

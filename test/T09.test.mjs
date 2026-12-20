@@ -227,3 +227,47 @@ test("scope_fields_frozen", () => {
     }),
   );
 });
+
+test("lead_claim_cannot_remove_required_review", () => {
+  const draft = draftPlan(
+    {
+      text: "为 lib/ 增加转换函数并独立验收",
+      template: "auto",
+      leadClaimsSolo: true,
+    },
+    facts,
+    { filePolicy: "auto", delegation: "auto" },
+  );
+  assert.equal(draft.graph.requiresIndependentReview, true);
+  assert.equal(draft.graph.delegation.mode, "required");
+  assert.ok(draft.graph.nodes.some((node) => node.role === "verification"));
+  assert.ok(draft.issues.some((issue) => issue.code === "LEAD_SOLO_CONFLICT"));
+  assert.throws(() => confirm(draft.graph, 1), /error|graph/i);
+  // 即使目标文本明确要求独立复核，显式 lead-only 也不能悄悄抹掉约束。
+  const leadOnly = draftPlan(
+    { text: "为 lib/ 增加转换函数并独立验收", template: "auto" },
+    facts,
+    { filePolicy: "auto", delegation: "lead-only" },
+  );
+  assert.ok(
+    leadOnly.issues.some((issue) => issue.code === "INDEPENDENT_REVIEW_CONFLICT"),
+  );
+  assert.equal(leadOnly.graph.requiresIndependentReview, true);
+});
+
+test("small_document_change_uses_one_session", () => {
+  const draft = draftPlan(
+    { text: "只改 README 的标题", template: "auto" },
+    facts,
+    { filePolicy: "auto", delegation: "auto" },
+  );
+  assert.equal(draft.graph.nodes.length, 1);
+  assert.equal(draft.graph.nodes[0].role, "lead");
+  assert.notEqual(draft.graph.delegation.mode, "required");
+  assert.equal(draft.graph.requiresIndependentReview, undefined);
+  assert.equal(draft.preview.mode, "files");
+  assert.equal(draft.preview.nodeCount, 1);
+  assert.ok(Array.isArray(draft.graph.preview.reasons));
+  const confirmed = confirm(draft.graph, draft.graph.revision);
+  assert.equal(confirmed.revision, 1);
+});

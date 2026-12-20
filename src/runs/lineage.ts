@@ -6,6 +6,10 @@ export interface RunArtifact {
   runId: string;
   applied: boolean;
   accepted: boolean;
+  /** 用户拒绝了这次交付；被拒绝的产物不得进入后续依赖/播种（B8）。 */
+  denied?: boolean;
+  /** 产物哈希/来源失效，不得复用。 */
+  stale?: boolean;
 }
 
 export interface RunLineage {

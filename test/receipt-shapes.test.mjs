@@ -150,3 +150,54 @@ test("run_start_returns_the_run_id_at_the_top_level_the_shell_reads", () =>
     assert.equal(started.result.status, "running");
     assert.equal(started.result.background, true);
   }));
+
+test("project_configure_returns_member_lead_refs_and_remembered", async () => {
+  // F1 读 result.member / result.lead（AgentRef）/ result.remembered。
+  const dir = await mkdtemp(path.join(os.tmpdir(), "boss-receipt-config-"));
+  const previousLocal = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = path.join(dir, "appdata");
+  try {
+    const root = path.join(dir, "proj");
+    await mkdir(root, { recursive: true });
+    const entry = path.join(dir, "opencode.exe");
+    await writeFile(entry, "member binary", "utf8");
+    const service = createService({
+      root,
+      dataDir: path.join(dir, "data"),
+      discoverCandidates: async () => [
+        {
+          id: "cand_receipt_member",
+          product: "OpenCode",
+          kind: "agent",
+          sources: ["fixture"],
+          launcher: entry,
+          entrypoint: entry,
+          arguments: null,
+          entryState: "present",
+          version: "2.5.1",
+        },
+      ],
+    });
+    const projectId = (await service.snapshot()).projectId;
+    const receipt = await service.submit({
+      commandId: "c_configure",
+      type: "project.configure",
+      projectId,
+      payload: { member: { candidateId: "cand_receipt_member", model: null } },
+    });
+    assert.equal(receipt.status, "completed", receipt.detail ?? "");
+    const result = receipt.result;
+    assert.equal(typeof result.projectId, "string");
+    assert.equal(typeof result.root, "string");
+    assert.equal(typeof result.remembered, "boolean");
+    for (const key of ["agentId", "product", "version", "model", "executable", "argv"]) {
+      assert.ok(key in result.member, `result.member.${key} is read by the client`);
+    }
+    assert.equal(result.lead, null);
+    service.close();
+  } finally {
+    if (previousLocal === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = previousLocal;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

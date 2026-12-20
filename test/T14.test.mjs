@@ -477,6 +477,12 @@ const fakePort = (script) => {
                 { optionId: "once", kind: "allow_once" },
                 { optionId: "reject", kind: "reject_once" },
               ],
+              // 文件许可必须带上可解析的目标路径；没有 toolCall 参数的请求
+              // 现在按"无法解析目标"直接拒绝，不会再交给用户审批。
+              toolCall: {
+                title: "修改 readme.md",
+                rawInput: { filePath: "readme.md" },
+              },
             },
           });
         }, 10);

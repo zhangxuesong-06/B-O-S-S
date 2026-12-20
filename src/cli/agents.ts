@@ -157,15 +157,20 @@ export async function listAgents(options: {
   return { agents, candidates: candidates.length };
 }
 
-export async function selectAgent(
-  state: ProjectState,
-  candidateId: string,
-  options: { candidates?: Candidate[]; model?: string | null; role?: "member" | "lead" } = {},
+/**
+ * 从候选构造一个 SelectedAgent（纯构造，不写状态）。
+ *
+ * `selectAgent` 与 `project.configure` 共用这一份规则：候选存在、入口可用、
+ * 启动配方与入口指纹全部核对通过才返回；调用方可以先把成员与 Lead 都解析
+ * 完，再一次性保存项目状态（B3）。
+ */
+export async function agentFromChoice(
+  candidates: Candidate[],
+  choice: { candidateId: string; model: string | null },
 ): Promise<SelectedAgent> {
-  const candidates = options.candidates ?? (await discoverAgents());
-  const candidate = candidates.find((entry) => entry.id === candidateId);
+  const candidate = candidates.find((entry) => entry.id === choice.candidateId);
   if (!candidate) {
-    throw new Error(`unknown agent: ${candidateId}`);
+    throw new Error(`unknown agent: ${choice.candidateId}`);
   }
   const summary = summarize(candidate);
   if (!summary.launchable) {
@@ -173,7 +178,7 @@ export async function selectAgent(
   }
   const launch = launchFor(candidate);
   if (!launch) throw new Error(`no launch recipe for ${candidate.product}`);
-  const agent: SelectedAgent = {
+  return {
     candidateId: candidate.id,
     product: candidate.product,
     executable: summary.entry as string,
@@ -183,8 +188,20 @@ export async function selectAgent(
     profile: "default",
     identityHash: await entryFingerprint(summary.entry as string),
     selectedAt: new Date().toISOString(),
-    ...(options.model ? { requestedModel: options.model } : {}),
+    ...(choice.model ? { requestedModel: choice.model } : {}),
   };
+}
+
+export async function selectAgent(
+  state: ProjectState,
+  candidateId: string,
+  options: { candidates?: Candidate[]; model?: string | null; role?: "member" | "lead" } = {},
+): Promise<SelectedAgent> {
+  const candidates = options.candidates ?? (await discoverAgents());
+  const agent = await agentFromChoice(candidates, {
+    candidateId,
+    model: options.model ?? null,
+  });
   if (options.role === "lead") {
     state.leadAgent = agent;
   } else {
