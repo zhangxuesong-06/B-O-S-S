@@ -40,6 +40,30 @@
 
 ## 工作记录
 
+### 2026-12-20 — B6 图版本、草稿修订与确认页数据（`45514ec`）
+
+- **确认必须针对调用者看到的版本**：服务 `task.confirm` 把 payload.revision 传给 `confirmTask`；
+  `confirmTask` 在写入前核对 `graph.revision === expectedRevision`，旧版本确认明确失败
+  （detail 含 `revision`）且不改状态，图仍为 draft。`confirm()` 底层仍检查版本与阻塞项。
+- **`task.update` 草稿修订**：契约/校验支持 `{graphId, revision, goal?, delegation?, changes?}`
+  （changes 每项可改 readScopes/writeScopes/acceptance）。只有 draft 可改；版本不匹配、已确认图、
+  空更新、未知节点、越界范围、空验收、未知图、lead-only 与独立复核冲突都在落盘前拒绝并保持旧草稿。
+  成功后 revision+1、清空 hash/state 回到 draft，清除已解决的阻塞项并刷新 preview；返回
+  `{ task: TaskSummary, daemonCount: 1 }`，detail 给出新版本号。已确认图不可原地改写。
+- **草稿解释与模板**：`task.create` 接受 `template: "auto"` 及可选 `delegation`；`auto` 按目标
+  解析为明确模板（独立复核/验收/实现/转换/新增等走 change-and-verify；文档标题类走 single-edit）。
+  `draftPlan` 不再让项目默认 auto 抹掉模板的 required 或文本/字段要求的独立复核；要求独立复核时
+  记录 `requiresIndependentReview`，lead-only 会给出 INDEPENDENT_REVIEW_CONFLICT，Lead 自报独做保留
+  LEAD_SOLO_CONFLICT。草稿 preview（mode/nodeCount/reasons/requiresConfirmation/clarifications）随图保存。
+- **快照供确认页渲染**：`TaskGraphSnapshot` 增加可选 preview、delegation、finalAcceptance、
+  requiresIndependentReview；节点补充 inputs/outputs/acceptance/approvalOperations/allowFileApproval、
+  permissionProfile/workspacePolicy/tempDir/owner 与只含公开标识的 suggestedConfig（不含凭据/环境）。
+  读模型从项目当前选中的 Agent/Lead 计算建议配置（未选为 null），后端契约校验保留这些字段。
+- **测试与反证**：新增 T09 `lead_claim_cannot_remove_required_review`、`small_document_change_uses_one_session`；
+  dispatch 新增 `confirm_rejects_old_graph_revision`（覆盖旧版本确认、空更新、未知节点、越界路径、
+  缺验收、未知图、lead-only 冲突、已确认冻结）。相关套件 backend-service/dispatch/T09/T10/runtime-registry/
+  read-model 共 **155 项全通过**。反证：把 confirmTask 退回忽略调用者版本后目标测试变红，恢复 sha256 一致。
+
 ### 2026-12-20 — B5 多成员并发前的请求隔离、重试身份与决定锁（`c7b4956`，附 `b4ce060`）
 
 - **重试与版本身份（`c7b4956`）**：`solo-run` 接收并在 Assignment/Route/`start.plan` 中使用真实确认图引用

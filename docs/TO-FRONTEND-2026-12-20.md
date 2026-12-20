@@ -70,3 +70,17 @@ type ConfigureResult = {
 - B5 一般不改前端契约形状；行为上：重试（如实现节点失败重跑）会更换 attemptId/sessionId，旧尝试号停止/决定会被明确拒绝，不会命中新尝试；旧待决只清自己的键，不覆盖其他尝试。
 - `decideRun/answerRun` 现在通过 SQLite 事务登记决定：相同答案重放返回原结果，相异答案冲突失败，已关闭/过期请求拒绝。
 - 重试时会先持久化新绑定；快照节点 `attemptIds` 保留历史尝试，当前窗格身份取最新绑定。
+
+
+## B6 完成（后续提交）
+
+| 顺序 | 提交 | 父提交 | 内容 |
+| --- | --- | --- | --- |
+| 8 | `45514ec` | `343a0ab` | B6 版本化草稿修订、确认版本校验、草稿 preview 与图快照节点详情 |
+
+### 给 F5 的接口/样本
+
+- `task.create` 新增可选 `template: "auto"` 与可选 `delegation: "auto"|"required"|"lead-only"`；`result.task.preview` 现含 `mode/nodeCount/requiresConfirmation/clarifications/reasons`。
+- `task.update`：`{ graphId, revision, goal?, delegation?, changes?: [{ nodeId, readScopes?, writeScopes?, acceptance? }] }`；成功返回 `{ task: TaskSummary, daemonCount: 1 }`（新 revision+1、state draft、hash null），detail 含新版本号。版本不匹配/空更新/越界范围/缺验收/未知节点/未知图/lead-only 冲突/已确认图均 failed 且不改图。
+- `task.confirm` 必须带用户看到的 `revision`；旧版本确认 failed，detail 含 `revision`，图仍保留最新草稿。
+- `snapshot({ graphId })` 的 `graph` 增加 `preview`、`delegation`、`finalAcceptance`、`requiresIndependentReview`；节点增加 `inputs/outputs/acceptance/approvalOperations/allowFileApproval/permissionProfile/workspacePolicy/tempDir/owner/suggestedConfig`（`suggestedConfig` 只含 configId/agentId/product/model，无凭据）。
