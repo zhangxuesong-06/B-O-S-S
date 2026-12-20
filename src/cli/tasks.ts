@@ -384,6 +384,7 @@ export interface RunTaskOptions {
   seed?: {
     seedFiles: Array<{ relativePath: string; sourcePath: string }>;
     prerequisites: string[];
+    prerequisiteHashes?: Record<string, string>;
   };
   /** 测试注入的许可往返探测（缺省 `probePermissionNative`）。 */
   permissionProbe?: (options: PermissionProbeOptions) => Promise<PermissionProbeResult>;
@@ -525,29 +526,67 @@ async function patchDecisionFile(
   return file;
 }
 
+/** 读取上一轮尚未写回的交付，作为本轮基线。 */
 type Seed = {
   seedFiles: Array<{ relativePath: string; sourcePath: string }>;
   prerequisites: string[];
+  prerequisiteHashes?: Record<string, string>;
 };
 
-/** 读取上一轮尚未写回的交付，作为本轮基线。 */
+const hashFileIfExists = (file: string): Promise<string | null> =>
+  readFile(file)
+    .then((data) => createHash("sha256").update(data).digest("hex"))
+    .catch(() => null);
+
 async function seedFromRun(
   state: ProjectState,
   baseRunId: string,
 ): Promise<Seed> {
   const run = state.runs[baseRunId];
-  if (!run?.delivery?.previewPath) {
+  if (!run) throw new Error(`unknown base run: ${baseRunId}`);
+  if (run.status !== "completed") {
+    throw new Error(`base run ${baseRunId} is ${run.status}; only a completed run can seed a followup`);
+  }
+  if (!run.delivery?.previewPath) {
     throw new Error(`run ${baseRunId} has no delivery preview`);
+  }
+  if (!state.graphs[run.graphId] && Object.keys(state.graphs).length > 0) {
+    throw new Error(`run ${baseRunId} belongs to another project (graph ${run.graphId} is not in this project)`);
+  }
+  // 已拒绝/冲突的交付不能作为后续种子：拒绝意味着用户不接受这些改动。
+  if (run.delivery.status === "denied") {
+    throw new Error(`run ${baseRunId} delivery was denied; denied changes cannot seed a followup`);
+  }
+  if (run.delivery.status === "conflict") {
+    throw new Error(`run ${baseRunId} delivery has conflicts; resolve or redo before a followup`);
   }
   const preview = JSON.parse(
     await readFile(run.delivery.previewPath, "utf8"),
   ) as SoloPreview;
+  if (path.resolve(preview.root) !== path.resolve(state.root)) {
+    throw new Error(`run ${baseRunId} preview belongs to another workspace: ${preview.root}`);
+  }
+  // 已写回的内容直接从当前目录读取（项目基线已经包含）；只有尚未写回的
+  // 就绪产物才需要作为种子，并核对候选源文件仍匹配预览哈希。
+  if (run.delivery.status === "applied") {
+    return { seedFiles: [], prerequisites: [] };
+  }
+  const seedFiles: Array<{ relativePath: string; sourcePath: string }> = [];
+  const prerequisiteHashes: Record<string, string> = {};
+  for (const item of preview.items) {
+    if (item.status !== "ready") continue;
+    const normalized = item.relativePath.replace(/\\/g, "/");
+    if (normalized.startsWith("/") || normalized.split("/").includes("..")) continue;
+    const sourcePath = path.join(preview.workspace, item.relativePath);
+    const sourceHash = await hashFileIfExists(sourcePath);
+    if (sourceHash !== item.afterSha256) continue;
+    seedFiles.push({ relativePath: item.relativePath, sourcePath });
+    prerequisiteHashes[item.relativePath] = item.afterSha256;
+  }
   return {
-    seedFiles: preview.items.map((item) => ({
-      relativePath: item.relativePath,
-      sourcePath: path.join(preview.workspace, item.relativePath),
-    })),
-    prerequisites: preview.items.map((item) => item.relativePath),
+    seedFiles,
+    prerequisites: seedFiles.map((file) => file.relativePath),
+    prerequisiteHashes,
   };
 }
 
@@ -1022,9 +1061,11 @@ export async function deliverRun(
     for (const relative of prerequisites) {
       if (approvedPaths.includes(relative)) continue;
       const item = preview.items.find((entry) => entry.relativePath === relative);
-      if (!item) continue;
-      const current = await hashOf(item.targetPath);
-      if (current !== item.afterSha256) missing.push(relative);
+      const expected = run.prerequisiteHashes?.[relative] ?? item?.afterSha256;
+      if (!expected) continue;
+      const target = path.join(preview.root, relative);
+      const current = await hashOf(target);
+      if (current !== expected) missing.push(relative);
     }
     if (missing.length > 0) {
       run.delivery = {
@@ -1142,6 +1183,9 @@ async function runGraphTask(
     viewPath: path.join(runRoot, "view.json"),
     ...(options.baseFrom ? { baseFrom: options.baseFrom } : {}),
     ...(options.seed?.prerequisites.length ? { prerequisites: options.seed.prerequisites } : {}),
+    ...(options.seed?.prerequisiteHashes && Object.keys(options.seed.prerequisiteHashes).length > 0
+      ? { prerequisiteHashes: { ...options.seed.prerequisiteHashes } }
+      : {}),
   };
   state.runs[runId] = run;
   await saveProjectState(state);
@@ -1358,6 +1402,9 @@ async function runSelectedAgent(
     viewPath: path.join(runRoot, "view.json"),
     ...(options.baseFrom ? { baseFrom: options.baseFrom } : {}),
     ...(options.seed?.prerequisites.length ? { prerequisites: options.seed.prerequisites } : {}),
+    ...(options.seed?.prerequisiteHashes && Object.keys(options.seed.prerequisiteHashes).length > 0
+      ? { prerequisiteHashes: { ...options.seed.prerequisiteHashes } }
+      : {}),
   };
   state.runs[runId] = run;
   await saveProjectState(state);

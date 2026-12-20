@@ -98,6 +98,8 @@ export interface ProjectRunState {
   baseFrom?: string;
   /** 依赖的前置交付路径。 */
   prerequisites?: string[];
+  /** 前置文件应有的哈希（用于交付前核对前置是否已写回，B8）。 */
+  prerequisiteHashes?: Record<string, string>;
   /** 每个节点本次运行实际绑定的配置与策略；缺省时读模型按图节点回退。 */
   bindings?: Record<string, RunNodeBinding>;
   /**

@@ -67,7 +67,13 @@ export function beginFollowup(
       reasons: ["解释原决定只查历史，不产生新交付"],
     };
   }
-  const unapplied = parentArtifacts.filter((artifact) => !artifact.applied);
+  const unapplied = parentArtifacts.filter(
+    (artifact) =>
+      !artifact.applied &&
+      artifact.accepted &&
+      artifact.denied !== true &&
+      artifact.stale !== true,
+  );
   return {
     runId: `run_${randomUUID()}`,
     parentRunId,
@@ -141,6 +147,8 @@ export function resolveInputs(
         .filter(
           (artifact) =>
             !artifact.applied &&
+            artifact.denied !== true &&
+            artifact.stale !== true &&
             !applied.has(artifact.id) &&
             // 被选中的交付本身不是“前置依赖”；只列需要先应用的上游。
             !selectedIds.has(artifact.runId),
@@ -150,6 +158,8 @@ export function resolveInputs(
   ];
   const canApply = artifacts.every(
     (artifact) =>
+      artifact.denied === true ||
+      artifact.stale === true ||
       artifact.applied ||
       applied.has(artifact.id) ||
       selectedIds.has(artifact.runId),

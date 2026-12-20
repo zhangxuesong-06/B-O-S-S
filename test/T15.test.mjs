@@ -150,3 +150,33 @@ test("late_permission_is_stale", () => {
     ),
   );
 });
+
+test("late_decision_after_revision_is_rejected", () => {
+  resetRuns();
+  registerRun(
+    "run_rev",
+    graph,
+    { configId: "lead", mode: "fixed", online: true, candidates: ["lead"] },
+    ["A", "B"],
+  );
+  const refA = {
+    projectId: "proj",
+    runId: "run_rev",
+    revision: 1,
+    nodeId: "A",
+    attemptId: "att_run_rev_A_1",
+    sessionId: "member_A",
+    kind: "permit",
+    connectionEpoch: 1,
+    nativeId: "9",
+  };
+  registerPermission("run_rev", refA, "att_run_rev_A_1");
+  proposeRevision("run_rev", { nodeIds: ["A"], reason: "运行中修正" }, "lead");
+  activateRevision("run_rev", 1);
+  // 旧 revision 的决定现在必须被拒绝，且不能再次用旧版本激活。
+  assert.equal(isPermissionAuthorized("run_rev", refA), false);
+  assert.throws(
+    () => activateRevision("run_rev", 1, { nodeIds: ["A"], reason: "迟到" }),
+    (error) => error.code === "ERR_REVISION_MISMATCH",
+  );
+});
