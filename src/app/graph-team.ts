@@ -114,14 +114,23 @@ export interface GraphTeamResult {
   };
 }
 
-const ORDER = ["spec", "implement", "cases", "verify"];
+const ROLE_ORDER = ["lead", "analysis", "implementation", "test-author", "verification"];
 
+const roleRank = (role: string): number => {
+  const index = ROLE_ORDER.indexOf(role);
+  return index < 0 ? 99 : index;
+};
+
+/**
+ * 执行顺序由节点角色决定，不再绑定模板里的固定节点名（B7）。
+ *
+ * `spec/implement/cases/verify` 只是 change-and-verify 的名字；确认图里
+ * 换了节点名（如 design/build/checks/accept）时仍由角色/依赖决定先后。
+ */
 const orderedNodes = (graph: TaskGraph) =>
   [...graph.nodes].sort(
     (left, right) =>
-      (ORDER.indexOf(left.id) < 0 ? 99 : ORDER.indexOf(left.id)) -
-        (ORDER.indexOf(right.id) < 0 ? 99 : ORDER.indexOf(right.id)) ||
-      left.id.localeCompare(right.id),
+      roleRank(left.role) - roleRank(right.role) || left.id.localeCompare(right.id),
   );
 
 const isReadOnlyRole = (role: string): boolean =>
@@ -424,7 +433,11 @@ export async function runGraphTeam(
     };
     results.push(nodeResult);
     if (!readOnly) {
-      attempts.push({ nodeId: node.id, workspace: result.workspace });
+      // 同一节点的重试替换该节点在验证组合里的旧尝试：旧产物必须退出组合，
+      // 不能让失败尝试留下的文件继续影响验收（B7）。
+      const existing = attempts.findIndex((item) => item.nodeId === node.id);
+      if (existing >= 0) attempts[existing] = { nodeId: node.id, workspace: result.workspace };
+      else attempts.push({ nodeId: node.id, workspace: result.workspace });
       fenceEvidence.push(...result.fenceEvidence);
     }
     await options.onNode?.(node.id, result.status);
@@ -463,14 +476,6 @@ export async function runGraphTeam(
     };
   };
 
-  const spec = await runNode(
-    "spec",
-    `${options.graph.objective}\n\n${nodes.find((n) => n.id === "spec")?.instruction ?? ""}`,
-    "spec",
-  );
-  if (!spec || spec.status !== "completed") return await failNode(spec);
-  const specText = spec.finalText;
-
   const scopeLine = (nodeId: string): string => {
     const node = nodes.find((entry) => entry.id === nodeId);
     const scopes = node?.writeScopes ?? ["."];
@@ -479,37 +484,66 @@ export async function runGraphTeam(
       : `你只能写这些路径：${scopes.join("、")}；写其他位置会被宿主拒绝。`;
   };
 
-  const implementPrompt = (failure?: string) =>
+  const analysisNode = nodes.find(
+    (node) => node.role === "analysis" || node.role === "lead",
+  );
+  const implementationNodes = nodes.filter((node) => node.role === "implementation");
+  const testNodes = nodes.filter((node) => node.role === "test-author");
+  let specText = "";
+  if (analysisNode) {
+    const spec = await runNode(
+      analysisNode.id,
+      `${options.graph.objective}\n\n${analysisNode.instruction ?? ""}`,
+      analysisNode.id,
+    );
+    if (!spec || spec.status !== "completed") return await failNode(spec);
+    specText = spec.finalText;
+  }
+
+  const implementPrompt = (node: GraphNode, failure?: string) =>
     [
       options.graph.objective,
-      scopeLine("implement"),
+      scopeLine(node.id),
       "格式约定：",
       specText.slice(0, 4000),
-      nodes.find((n) => n.id === "implement")?.instruction ?? "",
+      node.instruction ?? "",
       failure ? `上一轮测试失败，请修正：\n${failure.slice(0, 2000)}` : "",
     ]
       .filter(Boolean)
       .join("\n\n");
 
-  let implementation = await runNode("implement", implementPrompt(), "implement");
-  if (!implementation || implementation.status !== "completed") {
-    return await failNode(implementation);
+  let implementation: GraphTeamNodeResult | null = null;
+  for (const implementationNode of implementationNodes) {
+    implementation = await runNode(
+      implementationNode.id,
+      implementPrompt(implementationNode),
+      implementationNode.id,
+    );
+    if (!implementation || implementation.status !== "completed") {
+      return await failNode(implementation);
+    }
   }
-  const cases = await runNode(
-    "cases",
-    [
-      options.graph.objective,
-      scopeLine("cases"),
-      "不要修改实现文件，也不要创建 package.json；只写测试。",
-      "格式约定：",
-      specText.slice(0, 4000),
-      nodes.find((n) => n.id === "cases")?.instruction ?? "",
-    ]
-      .filter(Boolean)
-      .join("\n\n"),
-    "cases",
-  );
-  if (!cases || cases.status !== "completed") return await failNode(cases);
+  if (implementationNodes.length === 0 && testNodes.length > 0) {
+    return await failNode(null);
+  }
+  let cases: GraphTeamNodeResult | null = null;
+  for (const testNode of testNodes) {
+    cases = await runNode(
+      testNode.id,
+      [
+        options.graph.objective,
+        scopeLine(testNode.id),
+        "不要修改实现文件，也不要创建 package.json；只写测试。",
+        "格式约定：",
+        specText.slice(0, 4000),
+        testNode.instruction ?? "",
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+      testNode.id,
+    );
+    if (!cases || cases.status !== "completed") return await failNode(cases);
+  }
 
   const verifyRoot = path.join(options.runRoot, "verify");
   let testCommand: string | null = null;
@@ -523,8 +557,11 @@ export async function runGraphTeam(
     testAttempts += 1;
     await compose(baseRoot, verifyRoot, attempts);
     // 验收只用测试成员自己提交的测试文件：实现成员的测试不能替它验收。
+    // 目录与文件名不再绑定模板的 tests/ 与 csv.test.cjs：确认图里可以是
+    // checks/convert.test.cjs 或 lib/ 下的 *.test.js（B7）。
     const testFiles = (cases?.changed ?? []).filter((relative) =>
-      /(^|\/)(test|tests)\/.+\.(cjs|mjs|js)$/i.test(relative),
+      /(^|\/)(test|tests|checks)\/.+\.(cjs|mjs|js)$/i.test(relative) ||
+      /\.(test|spec)\.(cjs|mjs|js)$/i.test(relative),
     );
     if (testFiles.length === 0) {
       testCommand = null;
@@ -556,12 +593,14 @@ export async function runGraphTeam(
   };
 
   let passed = await runHostTests();
-  if (!passed && implementation && testCommand) {
-    // 测试失败退回原实现节点：新尝试重跑，旧许可已逐次消费。
+  if (!passed && implementation && implementationNodes[0] && testCommand) {
+    // 测试失败退回实现节点（按确认图的节点身份，不写死 implement）：新尝试
+    // 重跑，旧许可已逐次消费，旧尝试产物退出验证组合。
+    const retryNode = implementationNodes[0];
     implementation = await runNode(
-      "implement",
-      implementPrompt(failureText),
-      "implement-retry",
+      retryNode.id,
+      implementPrompt(retryNode, failureText),
+      `${retryNode.id}-retry`,
     );
     passed = await runHostTests();
   }
