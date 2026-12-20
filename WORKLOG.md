@@ -46,6 +46,20 @@
 
 ## 工作记录
 
+### 2026-12-20 — F3：独立进程持续观察落地，双进程验收全绿
+
+- **`streams(runId)` 透传**（`374e4e4`）：`serviceTransport` 之前丢弃 `runId`，任何进程都声称能订阅任何运行——独立观察者订阅到空事件流、画面永远不动。现在透传，服务按本通道是否真的发起过该运行判断。
+- **独立观察器**（`374e4e4`）：没有事件源时不再退回 `view.json`，改为串行轮询 `client.reload({runId})`——观察者要跟的是别的进程发起的运行，而那边可能还没写出首帧。`reload` 每次整份重建视图，所以焦点、搜索、展开、滚动由来源自己保留；读取串行化、失败保留上一帧并标过期、未知运行明说而不是画成“等待窗格”。
+- **拣选后端写竞争修复**（`2ac7b39` = `6bb194d`，`6be9e96` = `b809066`）：`saveProjectState` 改唯一临时文件 + rename 对 EPERM/EACCES/EBUSY/ENOENT 30 次退避重试 + 同进程同文件串行队列。两个文件与后端逐字相同，`tsc` exit 0；WORKLOG 冲突是纯插入（零删除、15 行新增）。
+- **双进程验收全绿**（A 起可控运行停在许可处，B 用真实 `snapshotViewSource` 每 100ms 轮询同一 `root`/`dataDir`）：
+  - B 独立进程 `streams(runId) === false`；A 侧 `streams(自己的 runId) === true`；
+  - B 看到工具事件 `{"tool":"write","target":"readme.md"}` 与待决请求（完整 `RequestRef`，含 `nativeId: f3-permit-1`），看到目标 `runId` 后才写信号放行 A；
+  - A 的批准 `completed`、端口收到 1 条决定；
+  - B 看到决定后待决归零、终态 `completed`（`finalReason: null`、`timedOut: false`）。
+  - **连跑四次全部一致**，不再出现 `EPERM rename`。证据 `E:\boss-backups\f3-dual-evidence-after-fix\`。
+- **验证**：全量 **491 项 476 通过 / 0 失败 / 15 跳过**（多出的 1 项是后端新增的持读句柄回归）。
+- **一处我自己的脚本错**：第一次发批准只带 `payload: { request }`、缺 `runId`，被后端拒；补上后正常。与后端无关。
+
 ### 2026-12-20 — F3 双进程验收暴露的 project.json rename 竞争（`6bb194d`，回应 FROM-FRONTEND-2026-12-20a）
 
 - **根因**：前端 A/B 双进程验收中 A 的 `saveProjectState` 在 Windows 上报 `EPERM rename`；
