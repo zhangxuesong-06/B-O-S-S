@@ -4946,3 +4946,81 @@ test("dashboard_management_area_shows_origin_node_scope_and_operation", async ()
     },
   );
 });
+
+test("dashboard_decision_feedback_separates_recorded_from_delivered", async () => {
+  // 后端回执只说"已记录"，送达由运行侧投递决定——把已记录说成已送达会让
+  // 用户以为成员已经动手。五种反馈必须分开。
+  const { describeDecision, describeDelivery } = await import(
+    "../dist/ui/decision-feedback.js"
+  );
+  const receipt = (over = {}) => ({
+    commandId: "c1",
+    type: "request.approve",
+    acceptedAt: "2026-01-01T00:00:00.000Z",
+    completedAt: "2026-01-01T00:00:01.000Z",
+    status: "completed",
+    detail: "approve recorded",
+    code: null,
+    result: null,
+    ...over,
+  });
+
+  const actual = {
+    noCommand: describeDecision("approve", "写入 lib/convert.js", null, "窗格 pane_impl 没有 approve 能力"),
+    refused: describeDecision(
+      "approve",
+      "写入 lib/convert.js",
+      receipt({ status: "rejected", code: "ERR_CAPABILITY_REQUIRED", detail: "no authorisation" }),
+    ),
+    unknown: describeDecision(
+      "approve",
+      "写入 lib/convert.js",
+      receipt({ status: "unknown", detail: "transport closed" }),
+    ),
+    accepted: describeDecision("approve", "写入 lib/convert.js", receipt({ status: "accepted" })),
+    recorded: describeDecision(
+      "approve",
+      "写入 lib/convert.js",
+      receipt({ result: { runId: "run_1", decision: "approve", file: "D:\decisions\run_1.json" } }),
+    ),
+    // 送达只在待决条数真的下降时给。
+    notDeliveredYet: describeDelivery("approve", "写入 lib/convert.js", 2, 2),
+    delivered: describeDelivery("approve", "写入 lib/convert.js", 2, 1),
+  };
+
+  assert.deepEqual(actual, {
+    noCommand: {
+      feedback: "no-command",
+      lines: ["「写入 lib/convert.js」批准没有发出命令：窗格 pane_impl 没有 approve 能力"],
+    },
+    refused: {
+      feedback: "refused",
+      lines: ["「写入 lib/convert.js」批准未被接受（ERR_CAPABILITY_REQUIRED）：no authorisation"],
+    },
+    unknown: {
+      feedback: "unknown",
+      lines: [
+        "「写入 lib/convert.js」批准的结果未知：后端是否记录了这条决定无法确认（transport closed）。",
+        "不要直接重试：先用同一 commandId 重放核验回执——重放返回原回执，不会重复执行。",
+      ],
+    },
+    accepted: {
+      feedback: "recorded",
+      lines: ["「写入 lib/convert.js」批准已受理，结果稍后给出"],
+    },
+    recorded: {
+      feedback: "recorded",
+      lines: [
+        "「写入 lib/convert.js」批准已记录（D:\decisions\run_1.json）",
+        "成员是否已收到：以后端运行状态为准；界面此刻无法确认送达。",
+      ],
+    },
+    notDeliveredYet: null,
+    delivered: {
+      feedback: "delivered",
+      lines: ["「写入 lib/convert.js」批准已送达：待决请求从 2 条降到 1 条"],
+    },
+  });
+  // "已记录"绝不能出现"已送达"字样。
+  assert.doesNotMatch(actual.recorded.lines.join("\n"), /已送达/);
+});
