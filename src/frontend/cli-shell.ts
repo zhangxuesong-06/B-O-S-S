@@ -601,21 +601,202 @@ export function createDecisionPrompter(
   }
 }
 
-/** 交付决定：只问一次，交给后端命令写回。`autoApprove` 时不提问。 */
+/** 交付回执里一条逐项结果。 */
+export interface DeliveryOperation {
+  path: string;
+  status: string;
+}
+
+/**
+ * 交付回执的读法，供所有入口共用。
+ *
+ * 契约不约束 `result` 内部的键，所以这里同时认后端现在给的扁平形状
+ * （`{ status, operations, applied, conflicted }`）与旧的嵌套形状
+ * （`{ delivery: { status } }`）。
+ *
+ * `command` 是命令本身的结果：只有 `completed` 才有业务状态可读。把它与
+ * `status` 分开是因为"命令完成了"不等于"交付成功了"——完成但 `blocked`
+ * 是常态，混成一个字段就会把命令状态当成交付状态显示给用户。
+ */
+export interface DeliveryReceiptView {
+  command: ClientReceipt["status"];
+  /** 交付业务状态；命令未完成或结果里读不到时为 null。 */
+  status: string | null;
+  detail: string | null;
+  applied: number | null;
+  conflicted: number | null;
+  operations: DeliveryOperation[];
+  /** 命令完成了但结果里没有任何交付状态：调用方应重取该运行并标注未核实。 */
+  unverified: boolean;
+}
+
+const asRecord = (value: unknown): Record<string, unknown> | null =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+
+const readCount = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) ? value : null;
+
+/** 读一条交付回执；不抛错，被拒/失败/未知都如实给出。 */
+export function readDeliveryReceipt(receipt: ClientReceipt): DeliveryReceiptView {
+  if (receipt.status !== "completed") {
+    return {
+      command: receipt.status,
+      status: null,
+      detail: receipt.detail ?? null,
+      applied: null,
+      conflicted: null,
+      operations: [],
+      unverified: false,
+    };
+  }
+  const result = asRecord(receipt.result);
+  // 旧的嵌套形状已不再产出，但换接时读方不能断：两种都认。
+  const nested = asRecord(result?.delivery);
+  const status =
+    typeof result?.status === "string"
+      ? result.status
+      : typeof nested?.status === "string"
+        ? nested.status
+        : null;
+  const operations = Array.isArray(result?.operations)
+    ? (result.operations as unknown[]).flatMap((item) => {
+        const op = asRecord(item);
+        if (!op) return [];
+        const path = typeof op.path === "string" ? op.path : null;
+        if (!path) return [];
+        return [{ path, status: typeof op.status === "string" ? op.status : "unknown" }];
+      })
+    : [];
+  return {
+    command: receipt.status,
+    status,
+    detail: receipt.detail ?? null,
+    applied: readCount(result?.applied),
+    conflicted: readCount(result?.conflicted),
+    operations,
+    unverified: status === null,
+  };
+}
+
+const COMMAND_WORDS: Record<string, string> = {
+  accepted: "尚未完成",
+  rejected: "被拒绝",
+  failed: "失败",
+  unknown: "结果未知",
+};
+
+/**
+ * 交付回执的显示行。所有交互入口共用，避免各写一套把命令状态当交付状态。
+ *
+ * 命令没完成时不显示任何"交付：…"——用户要的是写回结果，不是命令回执状态。
+ */
+export function formatDeliveryReceipt(receipt: ClientReceipt): string[] {
+  const view = readDeliveryReceipt(receipt);
+  if (view.command !== "completed") {
+    const reason = view.detail ?? receipt.code ?? "未说明原因";
+    return [`交付命令${COMMAND_WORDS[view.command] ?? view.command}：${reason}`];
+  }
+  const lines = [
+    view.status === null ? "交付：结果未核实（回执里没有交付状态）" : `交付：${view.status}`,
+  ];
+  if (view.detail) lines.push(`说明：${view.detail}`);
+  if (view.applied !== null || view.conflicted !== null) {
+    lines.push(
+      `已写入 ${view.applied ?? "未报告"} 个，冲突 ${view.conflicted ?? "未报告"} 个`,
+    );
+  }
+  for (const op of view.operations) lines.push(`  ${op.status} ${op.path}`);
+  return lines;
+}
+
+/** 交付前给用户看的清单：相对路径、新建/替换、冲突、待应用与单列的删除数。 */
+export function formatDeliveryPreview(
+  delivery: NonNullable<BackendSnapshot["delivery"]>,
+): string[] {
+  const lines = [`待写回 ${delivery.pending} 个文件`];
+  for (const item of delivery.items) {
+    const mode = item.mode === "replace" ? "替换" : "新建";
+    const conflict = item.status === "conflict" ? "（冲突）" : "";
+    lines.push(`  ${mode} ${item.path}${conflict}`);
+  }
+  // 删除条目只报告，不提供逐条选择：后端没有按路径筛删除的入口。
+  if (delivery.deletions > 0) lines.push(`另需删除 ${delivery.deletions} 个文件（仅报告）`);
+  if (delivery.detail) lines.push(`说明：${delivery.detail}`);
+  return lines;
+}
+
+/**
+ * 交付决定：先看清单再选——全部就绪 / 勾选文件 / 暂不处理 / 拒绝交付。
+ *
+ * 返回 null 表示没有发任何命令（暂不处理）：交付留在预览里，用户回头还能
+ * 再决定。`autoApprove` 时不提问，直接写回全部就绪文件。
+ */
 export async function decideDelivery(
   client: FrontendClient,
   runId: string,
   prompt: Prompt,
   autoApprove = false,
 ): Promise<ClientReceipt | null> {
-  const delivery = client.snapshot.delivery;
+  // 快照可能是另一条运行的：交付要看的是 runId 这一条。
+  if (client.snapshot.run?.runId !== runId) await client.reload({ runId });
+  let delivery = client.snapshot.delivery;
   if (!delivery || delivery.status !== "pending") return null;
-  const approved =
-    autoApprove ||
-    /^y(es)?$/i.test((await prompt("把改动写回工作目录？[y/N]：", "n")).trim());
-  return client.send(
-    approved
-      ? { type: "delivery.approve", runId }
-      : { type: "delivery.reject", runId },
-  );
+
+  // 没有明细却有待应用数量：预览读不出来，先刷新一次再下结论。
+  if (delivery.items.length === 0 && delivery.pending > 0) {
+    await client.reload({ runId });
+    delivery = client.snapshot.delivery;
+    if (!delivery || delivery.status !== "pending") return null;
+    if (delivery.items.length === 0) {
+      console.log("预览无法读取：后端报告有待写回项，但清单是空的。");
+    }
+  }
+
+  if (!autoApprove) {
+    for (const line of formatDeliveryPreview(delivery)) console.log(line);
+  }
+  if (autoApprove) return client.send({ type: "delivery.approve", runId });
+
+  const choice = (
+    await prompt(
+      "写回方式：1 全部就绪，2 勾选文件，3 暂不处理，4 拒绝交付（默认 3）：",
+      "3",
+    )
+  ).trim();
+
+  // 暂不处理不发任何命令。
+  if (choice === "3" || choice === "") {
+    console.log("暂不处理：改动仍在预览里，没有写回任何文件。");
+    return null;
+  }
+  if (choice === "4") return client.send({ type: "delivery.reject", runId });
+  // 省略 selectedPaths = 交付全部就绪文件。
+  if (choice !== "2") return client.send({ type: "delivery.approve", runId });
+
+  const items = delivery.items;
+  for (const [index, item] of items.entries()) {
+    console.log(`  ${index + 1}. ${item.path}${item.status === "conflict" ? "（冲突）" : ""}`);
+  }
+  const answer = (await prompt("要写回的编号（逗号分隔，直接回车=暂不处理）：", "")).trim();
+  const tokens = answer.split(/[\s,，]+/).filter(Boolean);
+  if (tokens.length === 0) {
+    console.log("没有选择任何文件：改动仍在预览里，没有写回任何文件。");
+    return null;
+  }
+  const picked = new Set<number>();
+  for (const token of tokens) {
+    const index = Number(token);
+    if (!Number.isInteger(index) || index < 1 || index > items.length) {
+      // 认不出的输入不猜：既不能当成省略（会写回全部），也不能悄悄少写。
+      console.log(`无法识别编号「${token}」，暂不处理：没有写回任何文件。`);
+      return null;
+    }
+    picked.add(index);
+  }
+  const selectedPaths = [...picked]
+    .sort((a, b) => a - b)
+    .map((index) => (items[index - 1] as { path: string }).path);
+  return client.send({ type: "delivery.approve", runId, selectedPaths });
 }

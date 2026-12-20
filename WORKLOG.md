@@ -6,6 +6,8 @@
 
 ## 当前进度
 
+> **2026-12-20 接手入口**　先读 [前端 F1–F6](docs/superpowers/plans/2026-12-20-frontend-local-workflow.md)。下方“无待办”指此前的契约迁移。本轮以用户在本机完成实际任务为准。
+
 > T01–T25 已完成；T26 待实机。写范围与越界拒绝、独立测试验收、运行中同屏、启动失败、未写回 CSV 上追加 TSV（前置门）均已实测；安装包含 VC 运行库、INSTALL.md、T26 手册/自检/证据工具。
 > 前后端架构 Task 6（前端部分）已落地：契约已切到 `src/core/contracts.ts`（`766603c`，前端不再有任何类型定义副本），客户端、视图、终端窗格、`cli-shell.ts`、`run watch` 视图来源、向导走命令均已落地；CLI 三处入口已改走真后端 `createService`（过渡桥接 `bridge.ts` 不再被入口使用）。全量 360 项 347 通过 / 0 失败 / 13 跳过。
 > 后端契约已冻结、Task 1–5 已完成，本分支已按父子顺序拣选其全部内容（按 patch-id 核实）。四个用户动作经真实服务验证通过（动作 3 覆盖到"能构造 → 过校验 → 该拒时如实拒"）。
@@ -40,6 +42,23 @@
 | T25–T26 | ⚠️ T25 通过；T26 工具就位、待 VM | T25：未签名 ZIP（576 文件、哈希全对、私有 Node + MinGit 2.56.1、随包手册/自检/证据工具）。T26：16 项出口门 + `release audit`，回放/testOnly/异构建拒收；两个快照的实跑待独立 VM。 |
 
 ## 工作记录
+
+### 2026-12-20 — F2：任务结果、交付预览与写回结果分开显示
+
+- **缺陷**：菜单 2 读 `receipt.result.result.delivery.status`（多一层），读不到就回落成命令状态——用户看到的是 `交付：completed`（命令完成了），而不是交付到底有没有写回去。
+- **修法**：`src/frontend/cli-shell.ts` 新增共用的 `readDeliveryReceipt` 与 `formatDeliveryReceipt`：命令状态与交付业务状态**分成两个字段**，只有 `completed` 才读业务状态；扁平 `{ status, operations, applied, conflicted }` 与旧的嵌套 `{ delivery: { status } }` 两种都认；命令没完成时不显示任何“交付：…”；完成但读不到状态时标“结果未核实”让调用方重取该运行。菜单 2、向导、`run deliver` 三处都改用这一个格式化器。
+- **交付预览与选择**：`formatDeliveryPreview` 先显示相对路径、新建/替换、冲突、待应用数与单列的删除数（删除只报告：后端没有按路径筛删除的入口）。`decideDelivery` 从“只问 y/N”改成四项：全部就绪 / 勾选文件 / 暂不处理 / 拒绝交付。**暂不处理不发任何命令**；拒绝才发 `delivery.reject`；认不出的编号不猜（既不当省略也不悄悄少写）；无明细却有待应用数时先刷新并提示预览读不出来。
+- **测试**：`home_last_delivery_reports_business_status`（T13，命令完成但 `blocked`、前置文件提示、denied/conflict/applied、旧嵌套、rejected/failed/unknown、未核实）；`home_delivery_preview_defers_and_rejects_through_the_real_menu`（T14，驱动真实子进程走菜单 2：预览、暂不处理零命令、拒绝才发命令、文件未被改）。**反证**：把菜单 2 退回旧读法后，输出 `交付：completed` 且显示不出 `denied`，测试变红；恢复后 sha256 逐字节一致。
+- **一处自己引起的连带修改**：T13 两处按旧提示（fallback `n` → 回 `y`）写的测试桩，在新提示（默认暂不处理）下变成“不写回”，`goal_wizard_runs_everything_through_commands` 与 `the_wizard_reads_the_real_service_receipt_shape` 变红——那是桩没跟上新契约，不是实现缺陷，已改为对“写回方式”显式答 `1`。
+- **验证**：F2 指定的四个文件 98 项 97 通过 / 0 失败 / 1 跳过；全量 **454 项 439 通过 / 0 失败 / 15 跳过**。
+- **剩余依赖**：差异正文要等后端 B8 的 `artifact.preview`；菜单 2 目前只能列清单，不能看内容。
+
+### 2026-12-20 — 前端后续指导与本机联调顺序
+
+- [前端任务卡和验收步骤](docs/superpowers/plans/2026-12-20-frontend-local-workflow.md) · [后端配套任务](../B-O-S-S-backend/docs/superpowers/plans/2026-12-20-backend-local-workflow.md)。核查点为前端 `f2e0b99`、后端 `1e0e9b9`。两树共享运行模块一致，实际用户入口与打包由本树负责。
+- **先做 F2**。菜单 2 读取交付回执多嵌套一层。统一展示实际交付状态、就绪与冲突文件，验证只选部分文件、零选择和拒绝。F1 同时修正菜单 3 固定当前目录、重配后强制首任务和旧 Lead 无法清空，配置保存对接 B3。
+- **接着做 F3、F4**。独立观察进程新建的事件流无法证明可收到原运行更新。与 B4 验证第二个终端能看见工具事件、待决、决定和终态，再接入主菜单同屏管理。F5、F6 分别对接图确认和追加修正。成员默认只读。
+- 本轮核对代码与历史实测并编写指导。12 月 18 日安装版 OpenCode 单人审批和写回为回归基线。下一次从新包复验时记录包哈希、两端提交、运行编号、决定回执和实际写回文件。团队首次启动与跨进程持续刷新仍待联调。
 
 ### 2026-12-18 — 桌面安装版通过本机交互验收
 

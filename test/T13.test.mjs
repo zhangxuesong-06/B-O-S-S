@@ -1844,6 +1844,9 @@ test("goal_wizard_runs_everything_through_commands", async () => {
     const asked = [];
     const prompt = async (question, fallback) => {
       asked.push(question);
+      // 交付提示现在是四项（全部就绪 / 勾选 / 暂不处理 / 拒绝），默认暂不处理。
+      // 这条测的是"批准写回"路径，所以显式答 1。
+      if (question.includes("写回方式")) return "1";
       return fallback === "n" ? "y" : "";
     };
     const log = console.log;
@@ -1943,7 +1946,16 @@ test("the_wizard_reads_the_real_service_receipt_shape", async () => {
   const log = console.log;
   console.log = () => {};
   try {
-    await runGoalWizard(client, "修正一个错字", async (_q, fallback) => (fallback === "n" ? "y" : ""), false, "single-edit");
+    // 交付提示现在是四项（全部就绪 / 勾选 / 暂不处理 / 拒绝），默认暂不处理。
+    // 这条测的是"批准写回"这条路径，所以显式答 1。
+    await runGoalWizard(
+      client,
+      "修正一个错字",
+      async (question, fallback) =>
+        question.includes("写回方式") ? "1" : fallback === "n" ? "y" : "",
+      false,
+      "single-edit",
+    );
   } finally {
     console.log = log;
   }
@@ -4229,4 +4241,114 @@ test("render_view_truncates_by_display_width_without_splitting_a_wide_character"
   const row = frame.lines.find((line) => line.startsWith(" [message] "));
 
   assert.equal(row, " [message] 这是一段很长的中文内容用来测 ");
+});
+
+test("home_last_delivery_reports_business_status", async () => {
+  // 命令完成 ≠ 交付成功：菜单 2 曾读 `result.result.delivery.status`（多一层），
+  // 读不到就把命令状态 `completed` 当成交付状态显示给用户。
+  const { formatDeliveryReceipt, readDeliveryReceipt } = await import(
+    "../dist/frontend/cli-shell.js"
+  );
+  const receipt = (over = {}) => ({
+    commandId: "c1",
+    type: "delivery.approve",
+    acceptedAt: "2026-01-01T00:00:00.000Z",
+    completedAt: "2026-01-01T00:00:01.000Z",
+    status: "completed",
+    detail: null,
+    code: null,
+    result: null,
+    ...over,
+  });
+
+  const blocked = receipt({
+    status: "completed",
+    detail: "缺少前置文件 a.txt",
+    result: {
+      runId: "run_1",
+      decision: "approve",
+      status: "blocked",
+      operations: [],
+      applied: 0,
+      conflicted: 0,
+    },
+  });
+  const blockedText = formatDeliveryReceipt(blocked).join("\n");
+  assert.match(blockedText, /blocked/);
+  assert.doesNotMatch(blockedText, /交付：completed/);
+  // 前置依赖缺什么要看得见，不能只说"失败"。
+  assert.match(blockedText, /缺少前置文件 a\.txt/);
+
+  const cases = {
+    denied: receipt({
+      result: { runId: "run_1", decision: "deny", status: "denied", operations: [], applied: 0, conflicted: 0 },
+    }),
+    conflict: receipt({
+      result: {
+        runId: "run_1",
+        decision: "approve",
+        status: "conflict",
+        operations: [
+          { path: "a.txt", status: "conflict" },
+          { path: "b.txt", status: "applied" },
+        ],
+        applied: 1,
+        conflicted: 1,
+      },
+    }),
+    applied: receipt({
+      result: {
+        runId: "run_1",
+        decision: "approve",
+        status: "applied",
+        operations: [{ path: "a.txt", status: "applied" }],
+        applied: 1,
+        conflicted: 0,
+      },
+    }),
+    // 旧的嵌套形状已不再产出，但换接时读方不能断。
+    legacyNested: receipt({ result: { delivery: { status: "applied" } } }),
+    // 命令没完成：没有业务状态可读，不许把命令状态当交付状态显示。
+    rejected: receipt({ status: "rejected", code: "ERR_RUN_UNKNOWN", detail: "unknown run" }),
+    failed: receipt({ status: "failed", detail: "写入失败" }),
+    unknown: receipt({ status: "unknown", detail: null, code: null }),
+    // 命令完成但结果里没有交付状态：标未核实，调用方去重取该运行。
+    noStatus: receipt({ result: { runId: "run_1" } }),
+  };
+
+  const actual = {
+    denied: formatDeliveryReceipt(cases.denied).join("\n"),
+    conflict: formatDeliveryReceipt(cases.conflict).join("\n"),
+    applied: formatDeliveryReceipt(cases.applied).join("\n"),
+    legacyNested: formatDeliveryReceipt(cases.legacyNested).join("\n"),
+    rejected: formatDeliveryReceipt(cases.rejected).join("\n"),
+    failed: formatDeliveryReceipt(cases.failed).join("\n"),
+    unknown: formatDeliveryReceipt(cases.unknown).join("\n"),
+    noStatus: formatDeliveryReceipt(cases.noStatus).join("\n"),
+    unverified: readDeliveryReceipt(cases.noStatus).unverified,
+    rejectedStatus: readDeliveryReceipt(cases.rejected).status,
+    conflictOperations: readDeliveryReceipt(cases.conflict).operations,
+  };
+
+  assert.deepEqual(actual, {
+    denied: "交付：denied\n已写入 0 个，冲突 0 个",
+    conflict:
+      "交付：conflict\n已写入 1 个，冲突 1 个\n  conflict a.txt\n  applied b.txt",
+    applied: "交付：applied\n已写入 1 个，冲突 0 个\n  applied a.txt",
+    legacyNested: "交付：applied",
+    rejected: "交付命令被拒绝：unknown run",
+    failed: "交付命令失败：写入失败",
+    unknown: "交付命令结果未知：未说明原因",
+    noStatus: "交付：结果未核实（回执里没有交付状态）",
+    unverified: true,
+    rejectedStatus: null,
+    conflictOperations: [
+      { path: "a.txt", status: "conflict" },
+      { path: "b.txt", status: "applied" },
+    ],
+  });
+  // 命令没完成时任何一行都不许出现"交付："。
+  for (const key of ["rejected", "failed", "unknown"]) {
+    assert.doesNotMatch(actual[key], /交付：/);
+  }
 });

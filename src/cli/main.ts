@@ -6,7 +6,14 @@ import { serviceTransport } from "../frontend/service-transport.js";
 import { createService } from "../backend/service.js";
 import { EventStream } from "../backend/event-stream.js";
 import { FrontendClient, CLI_CLIENT_ID } from "../frontend/client.js";
-import { legacyWatch, pickPendingRequest, startRun, type StartedRunLine } from "../frontend/cli-shell.js";
+import {
+  formatDeliveryReceipt,
+  legacyWatch,
+  pickPendingRequest,
+  readDeliveryReceipt,
+  startRun,
+  type StartedRunLine,
+} from "../frontend/cli-shell.js";
 import type { RequestRef } from "../core/contracts.js";
 import type { ClientReceipt } from "../frontend/contracts.js";
 import { agentLabel } from "./agents.js";
@@ -514,29 +521,22 @@ async function main(): Promise<void> {
               }
               return paths;
             })();
-      // resultOf 已经返回 receipt.result；再取一层 .result 会得到 undefined。
-      const result = resultOf(
-        await client.send(
-          decision === "approve"
-            ? {
-                type: "delivery.approve",
-                runId,
-                ...(selectedPaths ? { selectedPaths } : {}),
-              }
-            : { type: "delivery.reject", runId },
-        ),
+      // 脚本入口：命令没完成就是硬错误，照旧抛出；业务状态与逐项明细交给
+      // 共用的格式化器，交互入口读同一份。
+      const receipt = await client.send(
+        decision === "approve"
+          ? {
+              type: "delivery.approve",
+              runId,
+              ...(selectedPaths ? { selectedPaths } : {}),
+            }
+          : { type: "delivery.reject", runId },
       );
-      // 服务给的回执是扁平的 { runId, status, operations: 条数 }；旧的嵌套
-      // { delivery: { status } } 形状已不再产出，两种都读以免换接时断裂。
-      const delivery = asRecord(result.delivery);
-      const status = typeof result.status === "string" ? result.status : String(delivery.status ?? "unknown");
-      const operations = Array.isArray(result.operations)
-        ? (result.operations as Array<{ status: string; path: string }>)
-        : [];
-      emit({ ok: status !== "blocked", result }, [
-        `deliver ${String(result.decision)}: ${status}`,
-        ...operations.map((op) => `  ${op.status} ${op.path}`),
-      ]);
+      if (receipt.status !== "completed") {
+        throw new Error(receipt.detail ?? `${receipt.type} ${receipt.status}`);
+      }
+      const view = readDeliveryReceipt(receipt);
+      emit({ ok: view.status !== "blocked", result: receipt.result }, formatDeliveryReceipt(receipt));
       return;
     }
 

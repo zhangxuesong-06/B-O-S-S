@@ -7,7 +7,11 @@ import { serviceTransport } from "../frontend/service-transport.js";
 import { createService } from "../backend/service.js";
 import { EventStream } from "../backend/event-stream.js";
 import { FrontendClient, CLI_CLIENT_ID } from "../frontend/client.js";
-import { decideDelivery, legacyWatch } from "../frontend/cli-shell.js";
+import {
+  decideDelivery,
+  formatDeliveryReceipt,
+  legacyWatch,
+} from "../frontend/cli-shell.js";
 import { agentLabel } from "./agents.js";
 import { runGoalWizard, runSetup, type WizardPrompt } from "./setup.js";
 import { lastWorkspace, loadProjectState } from "./settings.js";
@@ -117,10 +121,7 @@ export async function runHome(): Promise<void> {
           if (viewed.delivery.status === "pending") {
             const receipt = await decideDelivery(client, last.runId, prompt);
             if (receipt) {
-              const delivery = (
-                receipt.result?.result as { delivery?: { status?: string } } | undefined
-              )?.delivery?.status;
-              console.log(`交付：${delivery ?? receipt.status}`);
+              for (const line of formatDeliveryReceipt(receipt)) console.log(line);
             }
           }
         }

@@ -1562,3 +1562,142 @@ test("home_menu_rereads_project_state_every_loop", async () => {
     child.kill();
   }
 });
+
+test("home_delivery_preview_defers_and_rejects_through_the_real_menu", async () => {
+  // 菜单 2 走真实路径：先看清单，暂不处理不发任何命令，拒绝才发 delivery.reject。
+  // 回执显示业务状态，不能把命令状态 completed 当成交付状态。
+  const { mkdtemp, mkdir, readFile, writeFile } = await import("node:fs/promises");
+  const { projectIdFor } = await import("../dist/cli/settings.js");
+  const root = await mkdtemp(path.join(os.tmpdir(), "boss-t14-delivery-"));
+  const project = path.join(root, "project");
+  const appData = path.join(root, "appdata");
+  const projectId = projectIdFor(project);
+  const dataDir = path.join(appData, "B-O-S-S", "projects", projectId);
+  await mkdir(project, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  await writeFile(path.join(project, "a.txt"), "old-a\n", "utf8");
+
+  const createdAt = "2026-01-01T00:00:00.000Z";
+  const previewPath = path.join(root, "preview.json");
+  await writeFile(
+    previewPath,
+    JSON.stringify({
+      items: [{ relativePath: "a.txt", mode: "replace", status: "ready" }],
+      deletions: [],
+    }),
+    "utf8",
+  );
+  await writeFile(
+    path.join(dataDir, "project.json"),
+    JSON.stringify({
+      version: 1,
+      projectId,
+      root: project,
+      dataDir,
+      settings: { filePolicy: "auto", delegation: "auto", memberInput: false, concurrency: 2 },
+      agent: {
+        candidateId: "cand_a",
+        product: "OpenCode",
+        executable: "C:/opencode.exe",
+        argv: ["acp"],
+        transport: "acp",
+        version: "2.3.0",
+        profile: "default",
+        identityHash: "cand_a",
+        selectedAt: createdAt,
+        requestedModel: "magpie/m",
+      },
+      leadAgent: null,
+      daemon: { instanceId: "d1", createdAt },
+      graphs: {},
+      runs: {
+        run_1: {
+          runId: "run_1",
+          graphId: "tg_1",
+          revision: 1,
+          status: "completed",
+          pendingRequests: [],
+          createdAt,
+          mode: "live",
+          reason: null,
+          delivery: { previewPath, pending: 1, deletions: 0, status: "pending" },
+        },
+      },
+    }),
+    "utf8",
+  );
+
+  const child = spawn(process.execPath, [cli], {
+    cwd: root,
+    env: { ...process.env, BOSS_DATA_DIR: "", LOCALAPPDATA: appData },
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let output = "";
+  child.stdout.on("data", (chunk) => {
+    output += String(chunk);
+  });
+  child.stderr.on("data", (chunk) => {
+    output += String(chunk);
+  });
+  const exited = new Promise((resolve) => {
+    child.on("exit", (code) => resolve(code));
+  });
+  const menuCount = () => (output.match(/选择 \[1-4\/q\]：/g) ?? []).length;
+  const choiceCount = () => (output.match(/写回方式：/g) ?? []).length;
+  const waitUntil = async (predicate, label) => {
+    for (let index = 0; index < 400; index += 1) {
+      if (predicate()) return;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(`timed out waiting for ${label}; output so far:\n${output}`);
+  };
+
+  try {
+    await waitUntil(() => menuCount() >= 1, "the first menu");
+
+    // 第一次：看清单后选 3（暂不处理）——一个命令都不许发，文件不许变。
+    child.stdin.write("2\n");
+    await waitUntil(() => choiceCount() >= 1, "the delivery choice prompt");
+    child.stdin.write("3\n");
+    await waitUntil(() => menuCount() >= 2, "the second menu");
+    const afterDefer = output;
+
+    // 第二次：选 4（拒绝交付）——只有这条才发 delivery.reject。
+    child.stdin.write("2\n");
+    await waitUntil(() => choiceCount() >= 2, "the second delivery choice prompt");
+    child.stdin.write("4\n");
+    await waitUntil(() => menuCount() >= 3, "the third menu");
+
+    child.stdin.write("q\n");
+    const code = await Promise.race([
+      exited,
+      new Promise((resolve) => setTimeout(() => resolve("timeout"), 15_000)),
+    ]);
+
+    assert.deepEqual(
+      {
+        previewShown: afterDefer.includes("待写回 1 个文件"),
+        itemShown: afterDefer.includes("替换 a.txt"),
+        deferAnnounced: afterDefer.includes("暂不处理"),
+        rejected: output.includes("交付：denied"),
+        // 命令状态不得当成交付状态显示。
+        noCommandStatusAsDelivery: !output.includes("交付：completed"),
+        fileUntouched: await readFile(path.join(project, "a.txt"), "utf8"),
+        exited: code,
+      },
+      {
+        previewShown: true,
+        itemShown: true,
+        deferAnnounced: true,
+        rejected: true,
+        noCommandStatusAsDelivery: true,
+        fileUntouched: "old-a\n",
+        exited: 0,
+      },
+    );
+  } finally {
+    child.stdin.end();
+    child.kill();
+  }
+});

@@ -13,6 +13,7 @@ import { FrontendClient, CLI_CLIENT_ID } from "../frontend/client.js";
 import {
   createDecisionPrompter,
   decideDelivery,
+  formatDeliveryReceipt,
   legacyWatch,
   startRun,
   type StartRunOutcome,
@@ -316,10 +317,7 @@ export async function runGoalWizard(
   }
   const receipt = await decideDelivery(client, outcome.runId, prompt, autoApprove);
   if (receipt) {
-    // 服务给扁平 { status }；旧的嵌套 { delivery: { status } } 也读。
-    const flat = typeof receipt.result?.status === "string" ? receipt.result.status : null;
-    const nested = (receipt.result?.delivery as { status?: string } | undefined)?.status;
-    console.log(`交付：${flat ?? nested ?? receipt.status}`);
+    for (const line of formatDeliveryReceipt(receipt)) console.log(line);
   }
 }
 
