@@ -163,12 +163,15 @@ const lastWorkspaceFile = (): string => {
 export async function rememberWorkspace(root: string): Promise<void> {
   const file = lastWorkspaceFile();
   await mkdir(path.dirname(file), { recursive: true });
+  // 同目录临时文件 + 原子替换：写失败时旧记录保持完整，不会被半截 JSON
+  // 覆盖成“没有最近工作区”。
+  const temp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   await writeFile(
-    file,
-    `${JSON.stringify({ root: path.resolve(root), updatedAt: new Date().toISOString() }, null, 2)}
-`,
+    temp,
+    `${JSON.stringify({ root: path.resolve(root), updatedAt: new Date().toISOString() }, null, 2)}\n`,
     "utf8",
   );
+  await rename(temp, file);
 }
 
 export async function lastWorkspace(): Promise<string | null> {
@@ -218,11 +221,24 @@ export async function loadProjectState(
   dataDir = dataDirFor(root),
 ): Promise<ProjectState> {
   const resolvedRoot = path.resolve(root);
-  await mkdir(dataDir, { recursive: true });
+  const file = stateFile(dataDir);
+  let text: string | null = null;
   try {
-    const text = await readFile(stateFile(dataDir), "utf8");
-    return JSON.parse(text) as ProjectState;
-  } catch {
+    text = await readFile(file, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // 只有“文件确实不存在”才初始化新状态；权限被拒/磁盘错误必须保留原
+    // 文件并给出诊断，不能用一个空状态把旧项目覆盖掉。
+    if (code !== "ENOENT") {
+      throw new Error(
+        `cannot read project state at ${file}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+  if (text === null) {
+    await mkdir(dataDir, { recursive: true });
     const state: ProjectState = {
       version: 1,
       projectId: projectIdFor(resolvedRoot),
@@ -236,6 +252,44 @@ export async function loadProjectState(
     await saveProjectState(state);
     return state;
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new Error(
+      `project state at ${file} is corrupted JSON: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  const record = parsed as Partial<ProjectState> | null;
+  if (
+    record === null ||
+    typeof record !== "object" ||
+    Array.isArray(record) ||
+    typeof record.projectId !== "string" ||
+    typeof record.root !== "string" ||
+    typeof record.dataDir !== "string" ||
+    typeof record.graphs !== "object" ||
+    record.graphs === null ||
+    typeof record.runs !== "object" ||
+    record.runs === null
+  ) {
+    throw new Error(`project state at ${file} has an invalid shape`);
+  }
+  // 数据根错配：这份状态不属于调用方指定的根/数据目录，直接报诊断而不是
+  // 静默读写别处项目。
+  if (path.resolve(record.root) !== resolvedRoot) {
+    throw new Error(
+      `project state at ${file} belongs to root ${record.root}, not ${resolvedRoot}`,
+    );
+  }
+  if (path.resolve(record.dataDir) !== path.resolve(dataDir)) {
+    throw new Error(
+      `project state at ${file} belongs to dataDir ${record.dataDir}, not ${dataDir}`,
+    );
+  }
+  return record as ProjectState;
 }
 
 /**

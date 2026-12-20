@@ -1968,6 +1968,29 @@ const nullableModel = (payload: Record<string, unknown>): string | null =>
 const checkProjectOpen: PayloadCheck<"project.open"> = (payload) => ({
   root: nonEmpty(payload.root, "payload.root"),
 });
+const checkAgentChoice = (
+  value: unknown,
+  path: string,
+): { candidateId: string; model: string | null } => {
+  const record = requiredRecord(value, path);
+  return {
+    candidateId: nonEmpty(record.candidateId, `${path}.candidateId`),
+    model: nullableString(record.model, `${path}.model`),
+  };
+};
+const checkProjectConfigure: PayloadCheck<"project.configure"> = (payload) => {
+  const out: BackendPayloads["project.configure"] = {
+    member: checkAgentChoice(payload.member, "payload.member"),
+  };
+  // 省略 lead 与显式 null 是两种意图：前者沿用目标项目原值，后者解除绑定。
+  if ("lead" in payload && payload.lead !== undefined) {
+    out.lead =
+      payload.lead === null
+        ? null
+        : checkAgentChoice(payload.lead, "payload.lead");
+  }
+  return out;
+};
 const checkAgentRefresh: PayloadCheck<"agent.refresh"> = () => ({});
 const checkAgentSelect: PayloadCheck<"agent.select"> = (payload) => ({
   candidateId: nonEmpty(payload.candidateId, "payload.candidateId"),
@@ -2030,6 +2053,7 @@ const checkWorkspaceInit: PayloadCheck<"workspace.init"> = (payload) => ({
 /** 命令名到 payload 校验的映射。未登记的命令名在更早一步就被拒绝。 */
 const PAYLOAD_CHECKS: { [K in BackendCommandName]: PayloadCheck<K> } = {
   "project.open": checkProjectOpen,
+  "project.configure": checkProjectConfigure,
   "agent.refresh": checkAgentRefresh,
   "agent.select": checkAgentSelect,
   "agent.add": checkAgentAdd,

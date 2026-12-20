@@ -32,7 +32,12 @@ import type {
   SnapshotQuery,
 } from "../core/contracts.js";
 import type { ProjectState } from "../cli/settings.js";
-import { dataDirFor, loadProjectState, saveProjectState } from "../cli/settings.js";
+import {
+  dataDirFor,
+  loadProjectState,
+  rememberWorkspace,
+  saveProjectState,
+} from "../cli/settings.js";
 import {
   answerRun,
   confirmTask,
@@ -43,7 +48,7 @@ import {
   runTask,
 } from "../cli/tasks.js";
 import { addManualAgent, importPreferences, writePreferences } from "../cli/preferences.js";
-import { selectAgent } from "../cli/agents.js";
+import { agentFromChoice, selectAgent } from "../cli/agents.js";
 import { initWorkspace } from "../cli/workspace.js";
 import { auditReleasePackage } from "../cli/release.js";
 import {
@@ -516,6 +521,7 @@ export class BackendService {
     if (
       !BACKGROUND_COMMANDS.has(command.type) &&
       !SIDECAR_COMMANDS.has(command.type) &&
+      !PRE_SAVED_COMMANDS.has(command.type) &&
       !TERMINAL_COMMANDS.has(command.type)
     ) {
       await this.#deps.saveState(state);
@@ -549,6 +555,82 @@ export class BackendService {
             runCount: Object.keys(state.runs).length,
           },
           detail: null,
+        };
+      }
+      case "project.configure": {
+        // 成员与（可选）只读 Lead 一次保存（B3）。根由服务构造参数绑定。
+        // 正在运行的运行冻结了原绑定：重配会破坏活动运行，先拒绝并说明。
+        const activeRun = Object.values(state.runs).find(
+          (run) =>
+            (run.status === "running" || run.status === "awaiting_user") &&
+            run.mode !== "synthetic",
+        );
+        if (activeRun) {
+          throw new Error(
+            `cannot reconfigure while run ${activeRun.runId} is ${activeRun.status}; finish or cancel it first`,
+          );
+        }
+        const { discoverAgents } = await import("../cli/agents.js");
+        const candidates = this.#discoverCandidates
+          ? await this.#discoverCandidates()
+          : await discoverAgents();
+        const memberChoice = payload.member as {
+          candidateId: string;
+          model: string | null;
+        };
+        const memberAgent = await agentFromChoice(candidates, memberChoice);
+        const hasLead =
+          Object.prototype.hasOwnProperty.call(payload, "lead") &&
+          payload.lead !== undefined;
+        let selectedLead: typeof memberAgent | null | undefined;
+        if (hasLead) {
+          selectedLead =
+            payload.lead === null
+              ? null
+              : await agentFromChoice(
+                  candidates,
+                  payload.lead as { candidateId: string; model: string | null },
+                );
+        }
+        const finalLead =
+          hasLead ? selectedLead ?? null : state.leadAgent ?? null;
+        // 两个选择都校验通过后才写：新状态副本先落盘，失败时旧项目原样保留。
+        const nextState: ProjectState = {
+          ...state,
+          agent: memberAgent,
+          leadAgent: finalLead,
+        };
+        await this.#deps.saveState(nextState);
+        // 最近目录是独立副作用：写失败不回滚已保存的项目，只如实报告
+        // remembered:false；重试同一条命令会再次尝试记录。
+        let remembered = true;
+        let rememberedError: string | undefined;
+        try {
+          await rememberWorkspace(nextState.root);
+        } catch (error) {
+          remembered = false;
+          rememberedError = error instanceof Error ? error.message : String(error);
+        }
+        const refOf = (agent: NonNullable<typeof finalLead> | typeof memberAgent) => ({
+          agentId: agent.candidateId,
+          product: agent.product,
+          version: agent.version,
+          model: agent.requestedModel ?? null,
+          executable: agent.executable,
+          argv: [...agent.argv],
+        });
+        return {
+          result: {
+            projectId: nextState.projectId,
+            root: nextState.root,
+            member: refOf(memberAgent),
+            lead: finalLead ? refOf(finalLead) : null,
+            remembered,
+            ...(rememberedError ? { rememberedError } : {}),
+          },
+          detail: remembered
+            ? "project configured"
+            : `project configured; recent workspace not updated: ${rememberedError}`,
         };
       }
       case "agent.refresh": {
@@ -1279,8 +1361,19 @@ const SIDECAR_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "request.deny",
 ]);
 
+/**
+ * 自己在处理函数内完成持久化的命令。
+ *
+ * `project.configure` 要先校验两个选择再把一份完整状态落盘，成功后才更新
+ * 最近目录；派发层不能再保存一次（会绕过失败时保留旧项目的语义）。
+ */
+const PRE_SAVED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
+  "project.configure",
+]);
+
 export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "project.open",
+  "project.configure",
   "agent.refresh",
   "agent.select",
   "agent.add",

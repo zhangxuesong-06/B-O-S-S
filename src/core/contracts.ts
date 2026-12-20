@@ -453,6 +453,7 @@ export const FRONTEND_CAPABILITIES = [
  */
 export const BACKEND_COMMAND_NAMES = [
   "project.open",
+  "project.configure",
   "agent.refresh",
   "agent.select",
   "agent.add",
@@ -515,6 +516,12 @@ export interface ProjectSnapshot {
   dataDir: string;
   /** 当前生效的项目设置。 */
   settings: ProjectSettingsSnapshot;
+}
+
+/** 配置向导提交的候选与模型选择（B3）。 */
+export interface AgentChoice {
+  candidateId: string;
+  model: string | null;
 }
 
 /** 用户为本项目选定的一个 Agent 及它实际使用的模型。 */
@@ -1016,6 +1023,14 @@ export interface AttemptTarget {
 /** 每种命令的 payload。校验后的 payload 只保留这里列出的字段。 */
 export interface BackendPayloads {
   "project.open": { root: string };
+  /**
+   * 一次保存成员与（可选）只读 Lead 的配置（B3）。根由服务构造参数绑定。
+   * `lead` 省略沿用目标项目原值，`null` 解除绑定，对象重新选择。
+   */
+  "project.configure": {
+    member: AgentChoice;
+    lead?: AgentChoice | null;
+  };
   "agent.refresh": Record<string, never>;
   "agent.select": { candidateId: string; model: string | null; role: "member" | "lead" };
   "agent.add": { executable: string; product: string | null; model: string | null; role: "member" | "lead" };

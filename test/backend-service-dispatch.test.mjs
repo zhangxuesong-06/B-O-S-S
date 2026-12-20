@@ -1095,3 +1095,310 @@ test("run_start_failure_before_and_after_started_reports_the_new_run_only", asyn
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("configure_clears_lead_only_on_explicit_null", async () => {
+  const { createService } = await import("../dist/backend/service.js");
+  const { loadProjectState, lastWorkspace } = await import("../dist/cli/settings.js");
+  const dir = await mkdtemp(path.join(testTmpRoot(), "boss-b3-configure-"));
+  const previousLocal = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = path.join(dir, "appdata");
+  try {
+    const root = path.join(dir, "project");
+    const dataDir = path.join(dir, "data");
+    await mkdir(root, { recursive: true });
+    const memberEntry = path.join(dir, "opencode.exe");
+    const leadEntry = path.join(dir, "dsh.exe");
+    await writeFile(memberEntry, "member binary", "utf8");
+    await writeFile(leadEntry, "lead binary", "utf8");
+    const candidates = [
+      {
+        id: "cand_b3_member",
+        product: "OpenCode",
+        kind: "agent",
+        sources: ["fixture"],
+        launcher: memberEntry,
+        entrypoint: memberEntry,
+        arguments: null,
+        entryState: "present",
+        version: "2.5.1",
+      },
+      {
+        id: "cand_b3_lead",
+        product: "DeepSeek Harness",
+        kind: "agent",
+        sources: ["fixture"],
+        launcher: leadEntry,
+        entrypoint: leadEntry,
+        arguments: null,
+        entryState: "present",
+        version: "0.2.2",
+      },
+    ];
+    const service = createService({
+      root,
+      dataDir,
+      now,
+      discoverCandidates: async () => candidates,
+    });
+    const projectId = (await service.snapshot()).projectId;
+
+    // 1) 同时保存成员与 Lead。
+    const first = await service.submit({
+      commandId: "b3_configure_1",
+      type: "project.configure",
+      projectId,
+      payload: {
+        member: { candidateId: "cand_b3_member", model: "m-one" },
+        lead: { candidateId: "cand_b3_lead", model: null },
+      },
+    });
+    assert.equal(first.status, "completed", first.detail ?? "");
+    assert.equal(first.result.projectId, projectId);
+    assert.equal(first.result.root, path.resolve(root));
+    assert.equal(first.result.member.agentId, "cand_b3_member");
+    assert.equal(first.result.member.model, "m-one");
+    assert.equal(first.result.member.executable, memberEntry);
+    assert.deepEqual(first.result.member.argv, ["acp"]);
+    assert.equal(first.result.lead.agentId, "cand_b3_lead");
+    assert.equal(first.result.lead.executable, leadEntry);
+    assert.equal(first.result.remembered, true);
+    assert.equal(await lastWorkspace(), path.resolve(root));
+    let disk = JSON.parse(await readFile(path.join(dataDir, "project.json"), "utf8"));
+    assert.equal(disk.agent.candidateId, "cand_b3_member");
+    assert.equal(disk.leadAgent.candidateId, "cand_b3_lead");
+
+    // 2) 省略 lead：沿用目标项目原值，不是解除绑定。
+    const keep = await service.submit({
+      commandId: "b3_configure_2",
+      type: "project.configure",
+      projectId,
+      payload: { member: { candidateId: "cand_b3_member", model: "m-two" } },
+    });
+    assert.equal(keep.status, "completed", keep.detail ?? "");
+    assert.equal(keep.result.lead.agentId, "cand_b3_lead");
+    assert.equal(keep.result.member.model, "m-two");
+    disk = JSON.parse(await readFile(path.join(dataDir, "project.json"), "utf8"));
+    assert.equal(disk.leadAgent.candidateId, "cand_b3_lead");
+    assert.equal(disk.agent.requestedModel, "m-two");
+
+    // 3) 显式 null 才解除 Lead。
+    const cleared = await service.submit({
+      commandId: "b3_configure_3",
+      type: "project.configure",
+      projectId,
+      payload: {
+        member: { candidateId: "cand_b3_member", model: null },
+        lead: null,
+      },
+    });
+    assert.equal(cleared.status, "completed", cleared.detail ?? "");
+    assert.equal(cleared.result.lead, null);
+    disk = JSON.parse(await readFile(path.join(dataDir, "project.json"), "utf8"));
+    assert.equal(disk.leadAgent, null);
+
+    // 4) 旧项目没有 leadAgent 字段：只配置成员仍可用，结果 lead 为 null。
+    const oldRoot = path.join(dir, "old-project");
+    const oldDataDir = path.join(dir, "old-data");
+    await mkdir(oldRoot, { recursive: true });
+    const oldState = await loadProjectState(oldRoot, oldDataDir);
+    delete oldState.leadAgent;
+    await writeFile(
+      path.join(oldDataDir, "project.json"),
+      JSON.stringify(oldState, null, 2),
+      "utf8",
+    );
+    const oldService = createService({
+      root: oldRoot,
+      dataDir: oldDataDir,
+      now,
+      discoverCandidates: async () => candidates,
+    });
+    const oldProjectId = (await oldService.snapshot()).projectId;
+    const oldReceipt = await oldService.submit({
+      commandId: "b3_configure_old",
+      type: "project.configure",
+      projectId: oldProjectId,
+      payload: { member: { candidateId: "cand_b3_member", model: null } },
+    });
+    assert.equal(oldReceipt.status, "completed", oldReceipt.detail ?? "");
+    assert.equal(oldReceipt.result.lead, null);
+    const oldDisk = JSON.parse(
+      await readFile(path.join(oldDataDir, "project.json"), "utf8"),
+    );
+    assert.equal(oldDisk.agent.candidateId, "cand_b3_member");
+    assert.equal(oldDisk.leadAgent ?? null, null);
+  } finally {
+    if (previousLocal === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = previousLocal;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("invalid_second_choice_keeps_previous_project", async () => {
+  const { createService } = await import("../dist/backend/service.js");
+  const { lastWorkspace } = await import("../dist/cli/settings.js");
+  const dir = await mkdtemp(path.join(testTmpRoot(), "boss-b3-invalid-"));
+  const previousLocal = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = path.join(dir, "appdata");
+  try {
+    const rootA = path.join(dir, "project-a");
+    const rootB = path.join(dir, "project-b");
+    await mkdir(rootA, { recursive: true });
+    await mkdir(rootB, { recursive: true });
+    const memberEntry = path.join(dir, "opencode.exe");
+    await writeFile(memberEntry, "member binary", "utf8");
+    const candidates = [
+      {
+        id: "cand_b3_member",
+        product: "OpenCode",
+        kind: "agent",
+        sources: ["fixture"],
+        launcher: memberEntry,
+        entrypoint: memberEntry,
+        arguments: null,
+        entryState: "present",
+        version: "2.5.1",
+      },
+    ];
+    const serviceA = createService({
+      root: rootA,
+      dataDir: path.join(dir, "data-a"),
+      now,
+      discoverCandidates: async () => candidates,
+    });
+    const projectIdA = (await serviceA.snapshot()).projectId;
+    const okA = await serviceA.submit({
+      commandId: "b3_a_ok",
+      type: "project.configure",
+      projectId: projectIdA,
+      payload: { member: { candidateId: "cand_b3_member", model: null } },
+    });
+    assert.equal(okA.status, "completed", okA.detail ?? "");
+    assert.equal(await lastWorkspace(), path.resolve(rootA));
+
+    const dataDirB = path.join(dir, "data-b");
+    const serviceB = createService({
+      root: rootB,
+      dataDir: dataDirB,
+      now,
+      discoverCandidates: async () => candidates,
+    });
+    const projectIdB = (await serviceB.snapshot()).projectId;
+    const before = JSON.parse(
+      await readFile(path.join(dataDirB, "project.json"), "utf8"),
+    );
+    const failed = await serviceB.submit({
+      commandId: "b3_b_invalid",
+      type: "project.configure",
+      projectId: projectIdB,
+      payload: {
+        member: { candidateId: "cand_b3_member", model: null },
+        lead: { candidateId: "cand_missing", model: null },
+      },
+    });
+    assert.equal(failed.status, "failed");
+    assert.match(failed.detail, /unknown agent: cand_missing/);
+    const afterFailure = JSON.parse(
+      await readFile(path.join(dataDirB, "project.json"), "utf8"),
+    );
+    assert.deepEqual(afterFailure.agent ?? null, before.agent ?? null);
+    assert.equal(afterFailure.leadAgent ?? null, before.leadAgent ?? null);
+    // 失败的配置不会改写最近工作区。
+    assert.equal(await lastWorkspace(), path.resolve(rootA));
+  } finally {
+    if (previousLocal === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = previousLocal;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("configure_reports_remember_failure_without_losing_the_saved_project", async () => {
+  const { createService } = await import("../dist/backend/service.js");
+  const dir = await mkdtemp(path.join(testTmpRoot(), "boss-b3-remember-"));
+  const previousLocal = process.env.LOCALAPPDATA;
+  // 让最近目录的父路径变成一个文件：rememberWorkspace 写不进去，但项目状态
+  // 已经成功保存。
+  const blockingFile = path.join(dir, "not-a-directory");
+  await writeFile(blockingFile, "x", "utf8");
+  process.env.LOCALAPPDATA = blockingFile;
+  try {
+    const root = path.join(dir, "project");
+    const dataDir = path.join(dir, "data");
+    await mkdir(root, { recursive: true });
+    const entry = path.join(dir, "opencode.exe");
+    await writeFile(entry, "member binary", "utf8");
+    const service = createService({
+      root,
+      dataDir,
+      now,
+      discoverCandidates: async () => [
+        {
+          id: "cand_b3_member",
+          product: "OpenCode",
+          kind: "agent",
+          sources: ["fixture"],
+          launcher: entry,
+          entrypoint: entry,
+          arguments: null,
+          entryState: "present",
+          version: "2.5.1",
+        },
+      ],
+    });
+    const projectId = (await service.snapshot()).projectId;
+    const receipt = await service.submit({
+      commandId: "b3_remember_fail",
+      type: "project.configure",
+      projectId,
+      payload: { member: { candidateId: "cand_b3_member", model: null } },
+    });
+    assert.equal(receipt.status, "completed", receipt.detail ?? "");
+    assert.equal(receipt.result.remembered, false);
+    assert.equal(typeof receipt.result.rememberedError, "string");
+    assert.match(receipt.detail, /recent workspace not updated/);
+    const disk = JSON.parse(
+      await readFile(path.join(dataDir, "project.json"), "utf8"),
+    );
+    assert.equal(disk.agent.candidateId, "cand_b3_member");
+  } finally {
+    if (previousLocal === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = previousLocal;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("load_project_state_keeps_corrupt_file_and_reports_the_diagnostic", async () => {
+  const { loadProjectState } = await import("../dist/cli/settings.js");
+  const dir = await mkdtemp(path.join(testTmpRoot(), "boss-b3-corrupt-"));
+  try {
+    const root = path.join(dir, "project");
+    const dataDir = path.join(dir, "data");
+    await mkdir(root, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    const file = path.join(dataDir, "project.json");
+    await writeFile(file, "{ not json", "utf8");
+    await assert.rejects(
+      () => loadProjectState(root, dataDir),
+      /corrupted JSON/,
+    );
+    // 原文件没有被空状态覆盖。
+    assert.equal(await readFile(file, "utf8"), "{ not json");
+
+    // 根不匹配：保留原文件并报告错配。
+    const other = path.join(dir, "other");
+    await mkdir(other, { recursive: true });
+    const good = await loadProjectState(root, path.join(dir, "good-data"));
+    await assert.rejects(
+      () => loadProjectState(other, path.join(dir, "good-data")),
+      /belongs to root/,
+    );
+    assert.equal(
+      JSON.parse(
+        await readFile(path.join(dir, "good-data", "project.json"), "utf8"),
+      ).projectId,
+      good.projectId,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
