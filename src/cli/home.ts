@@ -57,10 +57,12 @@ export async function runHome(): Promise<void> {
     ask(rl, question, fallback);
   // 菜单本身读项目状态；任务流程与交付一律经前端客户端发命令。
   // 客户端必须先打开（取快照并订阅），否则 send() 会因未绑定项目而拒绝。
-  const client = new FrontendClient(
+  let client = new FrontendClient(
     serviceTransport(createService({ root: state.root, events: new EventStream() })),
     { client: CLI_CLIENT_ID },
   );
+  // 当前会话绑定的根：重配成功后换成新根，不依赖最近目录是否写成功。
+  let activeRoot = remembered;
   try {
     await client.open();
     for (;;) {
@@ -68,7 +70,7 @@ export async function runHome(): Promise<void> {
       // 进菜单时读的那份就过期了——任务数、最近运行（以及选项 2 用的
       // `last`）都会停在进入时的旧值。服务自己每条命令都重读状态，这里
       // 与它保持同一份数据。
-      const current = await loadProjectState(remembered);
+      const current = await loadProjectState(activeRoot);
       const last = latestRun(current);
       console.log("");
       console.log("==============================================");
@@ -128,10 +130,32 @@ export async function runHome(): Promise<void> {
         continue;
       }
       if (choice === "3") {
-        rl.close();
+        // 重配：目录给当前根作**默认值**（仍可改），只保存不启动任务。
+        // 旧实现传固定 `workspace`，等于不让换目录，而且保存后直接冲进首任务。
+        // 取消或失败都回到原菜单；只有保存成功才换绑新根的客户端。
+        // 提问函数要传下去：两个 readline 抢同一个 stdin 会互相吃掉输入。
+        // 传了 `ask` 之后向导不会再自建接口，所以菜单这层也不必先关——
+        // 先 close 再把 prompt 递进去，等于递给它一个已关闭的接口。
         await client.close();
-        await runSetup({ workspace: state.root });
-        return;
+        const result = await runSetup({
+          defaultWorkspace: current.root,
+          configureOnly: true,
+          ask: prompt,
+        });
+        if (result.root === null) {
+          console.log("回到主菜单（配置未改动）。");
+        } else {
+          activeRoot = result.root;
+          client = new FrontendClient(
+            serviceTransport(createService({ root: activeRoot, events: new EventStream() })),
+            { client: CLI_CLIENT_ID },
+          );
+          await client.open();
+          if (!result.remembered) {
+            console.log("项目已保存，但最近目录没有更新：重启仍会打开旧目录。");
+          }
+        }
+        continue;
       }
 
       // 默认按 1 处理：直接输入目标。

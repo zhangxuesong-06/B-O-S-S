@@ -26,7 +26,12 @@ import {
 } from "./agents.js";
 import { chooseFromList, createKeyReader, keyPickAvailable, type KeyReader } from "./key-pick.js";
 import { discoverModels, type ModelProvider } from "./model-catalog.js";
-import { loadProjectState, rememberWorkspace, type ProjectState } from "./settings.js";
+import {
+  loadProjectState,
+  rememberWorkspace,
+  saveProjectState,
+  type ProjectState,
+} from "./settings.js";
 
 const ask = async (
   rl: ReturnType<typeof createInterface>,
@@ -248,6 +253,30 @@ export interface SetupOptions {
   leadId?: string;
   model?: string | null;
   workspace?: string;
+  /**
+   * 目录提示的默认值；仍可改。
+   *
+   * 与 `workspace` 的区别：`workspace` 是固定参数（跳过问目录），这个只是
+   * 默认值。重配时传当前根目录，用户改成另一个目录就是换项目。
+   */
+  defaultWorkspace?: string;
+  /** 只保存配置，不启动首个任务。 */
+  configureOnly?: boolean;
+  /**
+   * 候选来源（测试注入）；缺省时扫描本机。
+   *
+   * 向导的逻辑（取消、换目录、Lead 三选一）不该依赖本机装了什么——扫描是
+   * 另一条已单独验收的路径。
+   */
+  candidates?: Candidate[];
+  /** 模型目录来源（测试注入）；缺省时问工具自身。 */
+  models?: ModelProvider[];
+  /**
+   * 提问函数（测试注入）；缺省时用自己的 readline。
+   *
+   * 向导的分支（取消、换目录、Lead 三选一）要能脱离终端验证。
+   */
+  ask?: WizardPrompt;
   goal?: string;
   autoApprove?: boolean;
 }
@@ -321,39 +350,94 @@ export async function runGoalWizard(
   }
 }
 
-export async function runSetup(options: SetupOptions = {}): Promise<void> {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
+/**
+ * 向导的结果。`root` 为 null 表示**没有保存任何东西**（取消、认不出的输入、
+ * 没有可启动的 Agent）。
+ *
+ * 取消必须发生在任何写入之前：边选边写的话，取消会留下半套配置（B 的目录
+ * 已记住、成员已改，Lead 还没选），用户以为取消了却已经换了项目。
+ */
+export interface SetupResult {
+  /** 保存成功后的项目根；没有保存时为 null。 */
+  root: string | null;
+  /** 最近目录是否更新成功。 */
+  remembered: boolean;
+}
+
+/** 没有保存任何东西时的返回值。 */
+const NONE: SetupResult = { root: null, remembered: false };
+
+export async function runSetup(options: SetupOptions = {}): Promise<SetupResult> {
+  const rl = options.ask ? null : createInterface({ input: process.stdin, output: process.stdout });
+  // 注入的提问函数直接用；否则走自己的 readline。
+  const askUser: WizardPrompt = async (question, fallback) => {
+    if (options.ask) return options.ask(question, fallback);
+    if (options.yes) return fallback;
+    return ask(rl as ReturnType<typeof createInterface>, question, fallback);
+  };
   try {
     console.log("");
-    console.log("==============================================");
-    console.log("  B-O-S-S 首次运行向导");
+    console.log(
+      options.configureOnly
+        ? "  B-O-S-S 重新配置"
+        : "  B-O-S-S 首次运行向导",
+    );
     console.log("==============================================");
     console.log("");
 
-    const prompt = async (question: string, fallback: string): Promise<string> =>
-      options.yes ? fallback : ask(rl, question, fallback);
+    const prompt = askUser;
 
     console.log("正在扫描本机 Agent…");
-    const candidates = await discoverAgents();
+    const candidates = options.candidates ?? (await discoverAgents());
     const entries = candidates
       .filter((candidate) => candidate.kind !== "unknown")
       .map((candidate) => ({ candidate, launchable: summarize(candidate).launchable }));
     const launchable = entries.filter((entry) => entry.launchable);
     if (launchable.length === 0) {
       console.log("没有找到可启动的 Agent。请先安装并登录 OpenCode 或 DeepSeek Harness，再运行本向导。");
-      if (!options.yes) await ask(rl, "按回车退出…");
-      return;
+      if (!options.yes) await askUser("按回车退出…", "");
+      return NONE;
     }
+
+    // ── 收集阶段：只读不写 ────────────────────────────────────────────
+    // 目录先问：重配要能换目录，而旧实现把当前根当固定参数传进来，等于不让换。
+    const defaultWorkspace =
+      options.defaultWorkspace ??
+      options.workspace ??
+      path.join(os.homedir(), "Documents", "B-O-S-S Workspace");
+    const workspace = options.workspace
+      ? options.workspace
+      : await prompt(`工作目录（默认 ${defaultWorkspace}）：`, defaultWorkspace);
+    // 空白输入不等于换目录：空串会让 mkdir 落到当前目录，记住的也是当前目录。
+    if (!workspace.trim()) {
+      console.log("目录为空，已取消：没有改动任何配置。");
+      return NONE;
+    }
+    const root = path.resolve(workspace);
+
+    // 目标项目已有什么：成员与 Lead 都从这里读，供"沿用"与"解除绑定"用。
+    const target = await loadProjectState(root);
+
     printAgents(launchable);
     console.log("");
-    const pick = Number(
-      await prompt(`选择成员 Agent [1-${launchable.length}]（默认 1）：`, "1"),
+    const pickAnswer = await prompt(
+      `选择成员 Agent [1-${launchable.length}]（0 取消，默认 1）：`,
+      "1",
     );
+    // 取消要发生在任何写入之前。
+    if (pickAnswer.trim() === "0") {
+      console.log("已取消：没有改动任何配置。");
+      return NONE;
+    }
     const byId = options.agentId
       ? launchable.find((entry) => entry.candidate.id === options.agentId)
       : undefined;
+    const pick = Number(pickAnswer);
     const member = byId ?? launchable[Math.min(Math.max(pick, 1), launchable.length) - 1];
-    if (!member) return;
+    if (!member) {
+      console.log("没有选中成员：没有改动任何配置。");
+      return NONE;
+    }
     const memberSummary = summarize(member.candidate);
     console.log("");
     console.log("已选成员：");
@@ -362,42 +446,35 @@ export async function runSetup(options: SetupOptions = {}): Promise<void> {
     console.log(`  候选：${member.candidate.id}`);
     const model =
       options.model ??
-      (await chooseModel(
-        member.candidate.product,
-        memberSummary.entry ?? "",
-        prompt,
-        // 只有真实 TTY 且非 `--yes` 才按键选择；其余情况一律走数字输入，
-        // 否则会打穿无人值守与既有测试。工厂延迟到目录确认非空才调用。
-        keyPickAvailable({ input: process.stdin, yes: options.yes })
-          ? () => createKeyReader(process.stdin)
-          : undefined,
-      ));
+      (options.models
+        ? await chooseFromCatalog(member.candidate.product, options.models, prompt)
+        : await chooseModel(
+            member.candidate.product,
+            memberSummary.entry ?? "",
+            prompt,
+            // 只有真实 TTY 且非 `--yes` 才按键选择；其余情况一律走数字输入，
+            // 否则会打穿无人值守与既有测试。工厂延迟到目录确认非空才调用。
+            keyPickAvailable({ input: process.stdin, yes: options.yes })
+              ? () => createKeyReader(process.stdin)
+              : undefined,
+          ));
 
-    const workspace = options.workspace
-      ? options.workspace
-      : await prompt(
-          `工作目录（默认 ${path.join(os.homedir(), "Documents", "B-O-S-S Workspace")}）：`,
-          path.join(os.homedir(), "Documents", "B-O-S-S Workspace"),
-        );
-    await mkdir(workspace, { recursive: true });
-    const state = await loadProjectState(workspace);
-    await rememberWorkspace(workspace);
-
-    const chosenMember = await selectAgent(state, member.candidate.id, {
-      candidates,
-      model: model || null,
-    });
-    console.log(`成员：${agentLabel(chosenMember)}`);
-
-    const leads = launchable.filter((entry) => /dsh|deepseek/i.test(entry.candidate.product));
-    let leadNote = "未选择只读 Lead（单人体任务不需要）";
-    if (options.leadId) {
+    // Lead 三选一：沿用目标项目原值 / 解除绑定 / 另选。
+    // 旧实现的 "0 跳过" 落在 `undefined` 分支上，而 `selectAgent` 从不清空，
+    // 所以选 0 之后旧 Lead 还在——用户以为解除了。
+    let lead: { candidate: Candidate; model: string | null } | null | undefined;
+    if (options.leadId !== undefined) {
       const leadEntry = launchable.find((entry) => entry.candidate.id === options.leadId);
-      if (leadEntry) {
-        await selectAgent(state, leadEntry.candidate.id, { candidates, role: "lead" });
-        leadNote = `Lead：${agentLabel(state.leadAgent ?? null)}`;
-      }
-    } else if (leads.length > 0 && !options.yes) {
+      lead = leadEntry ? { candidate: leadEntry.candidate, model: null } : null;
+    } else if (options.yes) {
+      lead = undefined;
+    } else {
+      const leads = launchable.filter((entry) => /dsh|deepseek/i.test(entry.candidate.product));
+      const current = target.leadAgent ?? null;
+      console.log("");
+      console.log(`目标项目当前 Lead：${agentLabel(current)}`);
+      console.log("  0. 沿用目标项目当前设置");
+      console.log("  1. 解除绑定（不配只读 Lead）");
       leads.forEach((entry, index) => {
         const summary = summarize(entry.candidate);
         console.log(
@@ -406,24 +483,69 @@ export async function runSetup(options: SetupOptions = {}): Promise<void> {
             ` — ${summary.entry ?? "(无入口)"} [${entry.candidate.id}]`,
         );
       });
-      const leadPick = await ask(
-        rl,
-        "选择只读 Lead（输 0 跳过，默认 1）：",
-        "1",
+      const leadPick = await askUser(
+        "选择只读 Lead（0 沿用，1 解除，Lx 另选；默认 0）：",
+        "0",
       );
-      if (leadPick !== "0") {
-        const index = Math.min(Math.max(Number(leadPick) || 1, 1), leads.length) - 1;
-        const lead = leads[index];
-        if (lead) {
-          await selectAgent(state, lead.candidate.id, {
-            candidates,
-            role: "lead",
-          });
-          leadNote = `Lead：${agentLabel(state.leadAgent ?? null)}`;
+      if (leadPick === "0") lead = undefined;
+      else if (leadPick === "1") lead = null;
+      else if (/^l\d+$/i.test(leadPick)) {
+        const index = Number(leadPick.slice(1)) - 1;
+        const chosen = leads[index];
+        // 认不出的编号不猜：既不能当成沿用（用户想换），也不能当成解除。
+        if (!chosen) {
+          console.log(`无法识别 Lead 编号「${leadPick}」：没有改动任何配置。`);
+          return NONE;
         }
+        lead = { candidate: chosen.candidate, model: null };
+      } else {
+        console.log(`无法识别「${leadPick}」：没有改动任何配置。`);
+        return NONE;
       }
     }
-    console.log(leadNote);
+
+    // ── 落盘阶段 ──────────────────────────────────────────────────────
+    await mkdir(root, { recursive: true });
+    const state = await loadProjectState(root);
+    const chosenMember = await selectAgent(state, member.candidate.id, {
+      candidates,
+      model: model || null,
+    });
+    console.log(`成员：${agentLabel(chosenMember)}`);
+
+    if (lead === null) {
+      state.leadAgent = null;
+      await saveProjectState(state);
+      console.log("Lead：已解除绑定");
+    } else if (lead) {
+      const chosenLead = await selectAgent(state, lead.candidate.id, {
+        candidates,
+        role: "lead",
+        model: lead.model,
+      });
+      console.log(`Lead：${agentLabel(chosenLead)}`);
+    } else {
+      console.log(`Lead：沿用目标项目当前设置（${agentLabel(state.leadAgent ?? null)}）`);
+    }
+
+    // 最近目录单独写：它失败不影响项目本身，但要如实告诉用户重启会回到旧目录。
+    let remembered = true;
+    try {
+      await rememberWorkspace(root);
+    } catch (error) {
+      remembered = false;
+      console.log(
+        `项目已保存，但最近目录没有更新：重启仍会打开旧目录。` +
+          `原因：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    // 只保存不启动任务：重配不该被强推进首任务。
+    if (options.configureOnly) {
+      console.log("");
+      console.log(`配置已保存。工作目录：${root}`);
+      return { root, remembered };
+    }
 
     const goal = options.goal
       ? options.goal
@@ -434,7 +556,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<void> {
     // 任务流程全部经前端客户端发命令。真后端没有 discover 注入口，`agent.refresh`
     // 会自己再扫一次——结果等价，只是多一次扫描。
     const client = new FrontendClient(
-      serviceTransport(createService({ root: workspace, events: new EventStream() })),
+      serviceTransport(createService({ root, events: new EventStream() })),
       { client: CLI_CLIENT_ID },
     );
     try {
@@ -445,20 +567,22 @@ export async function runSetup(options: SetupOptions = {}): Promise<void> {
     }
     console.log("");
     console.log("完成。以后可以双击桌面「B-O-S-S」快捷方式打开主界面。");
-    console.log(`工作目录：${workspace}`);
-    if (!options.yes) await ask(rl, "按回车退出…");
+    console.log(`工作目录：${root}`);
+    if (!options.yes) await askUser("按回车退出…", "");
+    return { root, remembered };
   } catch (error) {
     // 双击入口没有父终端可保留输出：出错时先打印原因并停住，避免窗口一闪而过。
     console.error("");
     console.error(`启动失败：${error instanceof Error ? error.message : String(error)}`);
     if (!options.yes) {
       try {
-        await ask(rl, "按回车退出…");
+        await askUser("按回车退出…", "");
       } catch {
         // stdin 已关闭（自动化/管道）：直接退出。
       }
     }
+    return NONE;
   } finally {
-    rl.close();
+    rl?.close();
   }
 }
