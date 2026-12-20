@@ -1,0 +1,58 @@
+# TO-FRONTEND 2026-12-20：B1–B4 完成与集成清单
+
+后端分支 `backend/contracts-snapshot-events` 已完成 B1、B2、B3、B4 并推送。请按**父提交顺序**拣选：
+
+| 顺序 | 提交 | 父提交 | 内容 |
+| --- | --- | --- | --- |
+| 1 | `e473713` | `1e0e9b9` | B1 启动预检与服务启动信号；B2 团队冷启动许可证据、`toolPaths` 与决定投递 |
+| 2 | `7da06e0` | `e473713` | B1+B2 工作记录（文档） |
+| 3 | `da7c3c1` | `7da06e0` | B3 `project.configure`：契约、校验、一次保存/显式解绑、严格项目状态加载 |
+| 4 | `7ce5465` | `da7c3c1` | B4 `streams(runId?)`、未知运行快照、串行视图写入器、窗格/请求差量事件 |
+| 5 | `6653429` | `7ce5465` | B3/B4 工作记录与计划文档 |
+
+若分支上还没有后端文档提交 `1e0e9b9` 的同内容提交，先拣选 `cac605d..1e0e9b9` 中的文档提交再接上表；代码文件与父提交一致。
+
+## 给 F1（配置向导）
+
+新增命令 `project.configure`（共享契约与后端校验均已有提交 `da7c3c1`）：
+
+```ts
+type AgentChoice = { candidateId: string; model: string | null };
+type ConfigurePayload = { member: AgentChoice; lead?: AgentChoice | null };
+type ConfigureResult = {
+  projectId: string;
+  root: string;
+  member: AgentRef;
+  lead: AgentRef | null;
+  remembered: boolean;
+  rememberedError?: string;
+};
+```
+
+- `member` 必填；`lead` **省略**沿用目标项目原绑定，显式 `null` 才解除绑定。
+- 校验失败/候选失效返回失败回执，旧项目与最近工作区不变。
+- 存在活动非合成运行时拒绝重配并说明原因。
+- 项目状态已保存但最近工作区写入失败时回执成功且 `remembered: false`、带 `rememberedError`。
+- `project.json` 损坏或根目录错配会保留原文件并返回诊断，不再静默清空。
+
+## 给 F3 / F4（观察与请求管理）
+
+- `BackendService.streams(runId?: string): boolean`：不传仍表示本进程有事件通道；传 `runId` 只在本通道启动过该运行时为 true，独立观察进程必须为 false 并退回快照轮询。
+- `snapshot({ runId })` 对未知运行返回 `run: null`、空窗格与空请求（不会退回最近一次运行）。
+- `run.start` 事件现为真实差量：
+  - `pane.joined` 负载含完整 `pane`（与快照同形的 `PaneSnapshot`）；
+  - `pane.entry` 只发新增条目，不重复历史；
+  - `pane.status` 只在状态变化时发；
+  - `request.created` 只在请求新增时发一次（`payload.requestRef` + `payload.paneId`）；
+  - `request.decided` 在 `request.approve/deny/answer` 成功后按原引用发（`payload.decision`，answer 带 `text`）；
+  - 未被决定而消失的请求发 `request.closed`；
+  - 最终节点/待决/交付状态先持久化并补齐差量，再发 `run.finished`。
+- `view.json` 写入改为串行原子发布（唯一临时文件 + 同目录替换），同屏与独立观察者不会读到半帧或旧帧覆盖终态。
+
+## 验证
+
+- B3 相关 100 项：98 通过 / 2 跳过。
+- B4 相关 69 项与 B1–B4 合并回归 106 项：全通过。
+- B4 目标测试已做反证：将 `streams(runId)` 退回只查事件通道后复现红灯，恢复后 sha256 一致。
+
+后续按计划开始 B5（多成员并行前的请求隔离、重试身份与跨进程决定锁）。
