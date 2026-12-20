@@ -46,7 +46,23 @@ export class RunViewWriter {
       try {
         await mkdir(path.dirname(this.file), { recursive: true });
         await writeFile(temp, text, "utf8");
-        await rename(temp, this.file);
+        // Windows 上读者/杀毒/索引器短暂持有目标文件时 rename 会偶发 EPERM/
+        // EBUSY；短暂重试而不是把一帧好视图误记为失败。
+        let renamed = false;
+        let lastError: unknown = null;
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          try {
+            await rename(temp, this.file);
+            renamed = true;
+            break;
+          } catch (error) {
+            lastError = error;
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") break;
+            await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+          }
+        }
+        if (!renamed) throw lastError;
         this.#published += 1;
       } catch (error) {
         this.#failures += 1;
