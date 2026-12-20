@@ -40,6 +40,14 @@
 
 ## 工作记录
 
+### 2026-12-20 — 全量回归稳定性修正与全套结果
+
+- `view-writer` 在 Windows 高并发读写压力下把 rename 瞬时失败重试窗口加大（最多 25 次、指数上限 80ms），
+  避免整套测试并行时偶发 EPERM/EBUSY 把一帧好视图误记为失败；`seedFromRun` 对缺失 base run 保留
+  `has no delivery preview` 兼容措辞并补充 unknown 说明。
+- 本后端树完整 `npm.cmd test`（含 pretest 重建）：**384 项，369 通过 / 0 失败 / 15 跳过**（跳过项为需真实
+  外部入口或现场环境的既有用例）。提交 `c38c58e`。
+
 ### 2026-12-20 — B8 交付整组预检、拒绝种子隔离与修订后迟到决定（`793c2db`）
 
 - **交付前整组预检**：`deliverRun/applySoloChanges` 在写任何文件前核对全部选中项：存在性、预览状态

@@ -104,3 +104,12 @@ type ConfigureResult = {
 
 - F6 续办样本：`delivery.approve` 选中的任一文件在预览后发生用户修改时，回执 `status: conflict`、`operations: []`，不写其他文件；`baseFrom` 指向 denied/conflict 运行会明确失败；approved 后重启重放同 commandId 只生效一次。
 - 尚留待后续卡：artifact.preview、verification.run、并行调度、运行中 revision 持久化。
+
+
+## 最终稳定性提交
+
+| 顺序 | 提交 | 父提交 | 内容 |
+| --- | --- | --- | --- |
+| 11 | 见 `git log` 最新（fix: harden view rename retries...） | `661881f` | 视图写入重试窗口与 baseFrom 缺失兼容措辞 |
+
+后端本树 `npm.cmd test` 全量：384 项，369 通过 / 0 失败 / 15 跳过。
