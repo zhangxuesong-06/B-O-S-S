@@ -50,7 +50,7 @@ export class RunViewWriter {
         // EBUSY；短暂重试而不是把一帧好视图误记为失败。
         let renamed = false;
         let lastError: unknown = null;
-        for (let attempt = 0; attempt < 6; attempt += 1) {
+        for (let attempt = 0; attempt < 25; attempt += 1) {
           try {
             await rename(temp, this.file);
             renamed = true;
@@ -58,8 +58,8 @@ export class RunViewWriter {
           } catch (error) {
             lastError = error;
             const code = (error as NodeJS.ErrnoException).code;
-            if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") break;
-            await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+            if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES" && code !== "ENOENT") break;
+            await new Promise((resolve) => setTimeout(resolve, Math.min(80, 5 * (attempt + 1))));
           }
         }
         if (!renamed) throw lastError;

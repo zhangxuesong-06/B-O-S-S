@@ -543,7 +543,7 @@ async function seedFromRun(
   baseRunId: string,
 ): Promise<Seed> {
   const run = state.runs[baseRunId];
-  if (!run) throw new Error(`unknown base run: ${baseRunId}`);
+  if (!run) throw new Error(`run ${baseRunId} has no delivery preview (unknown base run)`);
   if (run.status !== "completed") {
     throw new Error(`base run ${baseRunId} is ${run.status}; only a completed run can seed a followup`);
   }
