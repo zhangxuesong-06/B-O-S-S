@@ -6,7 +6,10 @@
 
 ## 当前进度
 
+> **集成状态**　B1–B8 已有的实现和测试已接入本地前端，下一步做 F3。请先看下方首条工作记录，历史拣选指令已失效。
+
 > **2026-12-20 接手入口**　先读 [前端 F1–F6](docs/superpowers/plans/2026-12-20-frontend-local-workflow.md)。下方“无待办”指此前的契约迁移。本轮以用户在本机完成实际任务为准。
+> **2026-12-20 接手入口**　先读 [后端 B1–B8](docs/superpowers/plans/2026-12-20-backend-local-workflow.md)。下表记录历史分项进度。本轮优先打通本机用户实际使用的团队入口和持续观察。
 
 > T01–T25 已完成；T26 待实机。写范围与越界拒绝、独立测试验收、运行中同屏、启动失败、未写回 CSV 上追加 TSV（前置门）均已实测；安装包含 VC 运行库、INSTALL.md、T26 手册/自检/证据工具。
 > 前后端架构 Task 6（前端部分）已落地：契约已切到 `src/core/contracts.ts`（`766603c`，前端不再有任何类型定义副本），客户端、视图、终端窗格、`cli-shell.ts`、`run watch` 视图来源、向导走命令均已落地；CLI 三处入口已改走真后端 `createService`（过渡桥接 `bridge.ts` 不再被入口使用）。全量 360 项 347 通过 / 0 失败 / 13 跳过。
@@ -43,6 +46,18 @@
 
 ## 工作记录
 
+### 2026-12-20 — 前端已接入后端至 `d7d81c5`，向导改用一次配置命令
+
+**接手位置**　以 `frontend/task6-cli-client` 的 `21837c5` 加本地改动为准。`97a4e5c..d7d81c5` 的源码与测试已一次接入，**不要重拣 22 条提交**。查阅 [后端接口与集成边界](docs/TO-FRONTEND-2026-12-20.md) 和 [前端后续计划](docs/superpowers/plans/2026-12-20-frontend-local-workflow.md)。旧文中“等 B3”和历史拣选顺序反映当时状态。
+
+- **源码核对**　22 条中 9 条涉及代码，13 条只涉及文档。16 个源码文件和 13 个测试文件来自限定 `src test` 的净增量。28 个文件与 `d7d81c5` 逐字节一致。`test/T14.test.mjs` 只补入后端的 6 行许可目标，去掉这 6 行可逐字节还原前端 `21837c5`。未用整个后端目录覆盖前端。
+- **配置与交付**　`src/frontend/contracts.ts`、`src/cli/setup.ts`、`src/cli/home.ts` 接通 `project.configure`。省略 Lead 沿用目标项目，传 `null` 解除，传对象另选。无效选择不写入，活动运行由服务拒绝重配，最近目录更新失败时保留已保存的新根。取消不提前建档或关闭旧客户端。F2 预览和选择保留，正文预览仍等 `artifact.preview`。
+- **验证**　首次集成回归 158 项中 157 通过、1 跳过。加强 `test/f1-reconfigure.test.mjs` 后先复现 4 处失败，接线后 9/9 通过。全套首次 470 通过、2 失败、15 跳过。两项 T25 失败源于 Windows PowerShell 载入不兼容的 Archive 模块，两个 ZIP 都含清单且 CRC 正常。只为测试进程指定系统模块路径，`npm.cmd test` 最终 **487 项，472 通过、0 失败、15 跳过**。报告在 `E:\boss-test-tmp\integration-retest-21837c5-d7d81c5-a91ba8f0.log`。
+- **菜单复验**　`dist/cli/main.js` 在 `E:\boss-test-tmp\boss-menu-after-cancel-SDxabJ` 运行真实菜单，使用模拟待交付记录。本机扫描后选择新根，输入 0 取消选人，再用菜单 2 拒绝交付，唯一回执 `delivery.reject / completed`，界面显示 `denied`，原文件未变且只存在原项目。没有使用真实模型或更新桌面安装版。
+- **本机发现与仅保存**　`E:\boss-test-tmp\boss-f1-real-fx1zTy` 隔离了应用数据和新目录。`runSetup` 的提示由脚本回答，模型目录传空列表，实际扫描本机并选择 OpenCode。后端二次发现匹配同一候选，仅 1 条 `project.configure / completed` 回执，`remembered=true`。无任务图、无运行、项目目录为空。未请求模型推理。
+- **记录归并**　集成树维护汇总记录，后端提供增量证据。以 `21837c5`、`d7d81c5` 为来源，前端备份 `E:\boss-backups\worklog-mine-before-b-picks.md` 与前端 Git 原文相同。按两份原文逐行取非空行出现次数的较大值，仅还原两个标题级别后核验 2,159 行次，缺失 0。12 月 16 日安装补入再次安装的 4 行，Task 9 保留后端实现及前端集成两项工作，12 月 9 日已存在的续记只留一份。
+- **下一个任务 F3**　透传 `streams(runId)`，用第二进程验证工具事件、待办、用户决定、零待决和终态。后端提供按运行判断的能力，前端仍在 `service-transport.ts` 丢弃参数。后续只从 `d7d81c5` 之后核对新增差异。此次没有生成合并提交，不能用分支祖先关系推断是否已经接入。
+
 ### 2026-12-20 — F1：菜单 3 能真正换目录、保存配置和解除 Lead
 
 - **旧行为（复现过三处）**：① `home.ts` 把 `state.root` 当固定 `workspace` 传进 `runSetup`，目录那一步直接跳过——等于不让换目录；② Lead 的“0 跳过”落在 `undefined` 分支，而 `selectAgent` 从不清空，选 0 之后旧 Lead 还在；③ 保存后一定进首任务，只想定配置也被推进任务流程。
@@ -71,13 +86,185 @@
 - **接着做 F3、F4**。独立观察进程新建的事件流无法证明可收到原运行更新。与 B4 验证第二个终端能看见工具事件、待决、决定和终态，再接入主菜单同屏管理。F5、F6 分别对接图确认和追加修正。成员默认只读。
 - 本轮核对代码与历史实测并编写指导。12 月 18 日安装版 OpenCode 单人审批和写回为回归基线。下一次从新包复验时记录包哈希、两端提交、运行编号、决定回执和实际写回文件。团队首次启动与跨进程持续刷新仍待联调。
 
+### 2026-12-20 — 全量回归稳定性修正与全套结果
+
+- `view-writer` 在 Windows 高并发读写压力下把 rename 瞬时失败重试窗口加大（最多 25 次、指数上限 80ms），
+  避免整套测试并行时偶发 EPERM/EBUSY 把一帧好视图误记为失败；`seedFromRun` 对缺失 base run 保留
+  `has no delivery preview` 兼容措辞并补充 unknown 说明。
+- 本后端树完整 `npm.cmd test`（含 pretest 重建）：**384 项，369 通过 / 0 失败 / 15 跳过**（跳过项为需真实
+  外部入口或现场环境的既有用例）。提交 `c38c58e`。
+
+### 2026-12-20 — B8 交付整组预检、拒绝种子隔离与修订后迟到决定（`793c2db`）
+
+- **交付前整组预检**：`deliverRun/applySoloChanges` 在写任何文件前核对全部选中项：存在性、预览状态
+  ready、路径不逃出用户工作区、候选源文件哈希等于 afterSha256、目标当前哈希仍匹配 beforeSha/创建条件；
+  任一项失败整组冲突拒绝（operations 为空、一个字节不写）。落盘阶段仍逐项复核并写 journal。
+- **续办种子校验**：`seedFromRun` 校验来源运行同项目/已存在预览/已完成/预览根等于项目根；
+  denied/conflict 旧交付直接拒绝启动后续，已写回的交付从当前目录取（空种子）；未写回只复用 ready
+  且源文件哈希匹配的条目，并记录 `prerequisiteHashes`；`deliverRun` 按哈希核对前置是否已写回。
+  血缘/followup 中 denied/stale 产物不进入依赖与 `requiresWriteAuthorization`。
+- **修订后迟到决定**：验证 activateRevision 后旧 ref 的 `isPermissionAuthorized` 为 false，旧 revision
+  再次激活返回 ERR_REVISION_MISMATCH（新增 T15 `late_decision_after_revision_is_rejected`）。
+- **测试**：新增 `changed_target_detected_before_apply`（改坏一个目标整组零写入、文件保留用户内容）、
+  `restart_repeats_delivery_receipt_without_second_write`（重启服务重放同一 commandId 不二次写入/回执
+  一致）、`denied_seed_never_enters_followup`（播拒绝产物不入依赖、baseFrom 拒绝运行不能作种子）。
+  B8 相关 delivery-selection/T15/T16/T19/T21/T24 共 **25 项全通过**；T14/T08 等先前回归通过。
+  仍留待后续：artifact.preview（真实产物清单/受限文本 diff）、verification.run 重跑证据、交付拒绝后
+  旧批准复活语义、并行调度与跨进程修订持久化。
+
+### 2026-12-20 — B7 执行器跟随确认图的角色、范围与非 CSV 路径（`e47ebba`）
+
+- **节点身份去模板化**：`graph-team` 不再依赖 `spec/implement/cases` 固定节点名，按确认图的
+  角色（lead/analysis → implementation → test-author → verification）排序与选择节点；节点可叫
+  `design/build/checks/accept`。分析节点、实现节点、测试节点按角色运行，缺少实现/测试时如实失败。
+- **测试产物与组合**：宿主验收只运行测试节点自己改动的测试文件，路径规则从固定 `tests/` 泛化为
+  `test/tests/checks` 或 `*.test.* / *.spec.*`（支持 `checks/convert.test.cjs`、`lib/*.test.js`）；
+  同一节点重试时替换验证组合里的旧尝试，旧产物不再混入验收/交付。
+- **测试**：`T24` 新增 `non_csv_paths_follow_confirmed_graph`（确认图节点 design/build/checks/accept，
+  产物 `lib/convert.js` 与 `checks/convert.test.cjs`，断言 changed 列表、验证副本内容与无 `src/export/`）；
+  T24 原有 CSV/重试/越界/宿主仅跑测试文件用例继续通过；`T24` 相关回归 17 项全通过（含 B1–B6 变更）。
+
+### 2026-12-20 — B6 图版本、草稿修订与确认页数据（`45514ec`）
+
+- **确认必须针对调用者看到的版本**：服务 `task.confirm` 把 payload.revision 传给 `confirmTask`；
+  `confirmTask` 在写入前核对 `graph.revision === expectedRevision`，旧版本确认明确失败
+  （detail 含 `revision`）且不改状态，图仍为 draft。`confirm()` 底层仍检查版本与阻塞项。
+- **`task.update` 草稿修订**：契约/校验支持 `{graphId, revision, goal?, delegation?, changes?}`
+  （changes 每项可改 readScopes/writeScopes/acceptance）。只有 draft 可改；版本不匹配、已确认图、
+  空更新、未知节点、越界范围、空验收、未知图、lead-only 与独立复核冲突都在落盘前拒绝并保持旧草稿。
+  成功后 revision+1、清空 hash/state 回到 draft，清除已解决的阻塞项并刷新 preview；返回
+  `{ task: TaskSummary, daemonCount: 1 }`，detail 给出新版本号。已确认图不可原地改写。
+- **草稿解释与模板**：`task.create` 接受 `template: "auto"` 及可选 `delegation`；`auto` 按目标
+  解析为明确模板（独立复核/验收/实现/转换/新增等走 change-and-verify；文档标题类走 single-edit）。
+  `draftPlan` 不再让项目默认 auto 抹掉模板的 required 或文本/字段要求的独立复核；要求独立复核时
+  记录 `requiresIndependentReview`，lead-only 会给出 INDEPENDENT_REVIEW_CONFLICT，Lead 自报独做保留
+  LEAD_SOLO_CONFLICT。草稿 preview（mode/nodeCount/reasons/requiresConfirmation/clarifications）随图保存。
+- **快照供确认页渲染**：`TaskGraphSnapshot` 增加可选 preview、delegation、finalAcceptance、
+  requiresIndependentReview；节点补充 inputs/outputs/acceptance/approvalOperations/allowFileApproval、
+  permissionProfile/workspacePolicy/tempDir/owner 与只含公开标识的 suggestedConfig（不含凭据/环境）。
+  读模型从项目当前选中的 Agent/Lead 计算建议配置（未选为 null），后端契约校验保留这些字段。
+- **测试与反证**：新增 T09 `lead_claim_cannot_remove_required_review`、`small_document_change_uses_one_session`；
+  dispatch 新增 `confirm_rejects_old_graph_revision`（覆盖旧版本确认、空更新、未知节点、越界路径、
+  缺验收、未知图、lead-only 冲突、已确认冻结）。相关套件 backend-service/dispatch/T09/T10/runtime-registry/
+  read-model 共 **155 项全通过**。反证：把 confirmTask 退回忽略调用者版本后目标测试变红，恢复 sha256 一致。
+
+### 2026-12-20 — B5 多成员并发前的请求隔离、重试身份与决定锁（`c7b4956`，附 `b4ce060`）
+
+- **重试与版本身份（`c7b4956`）**：`solo-run` 接收并在 Assignment/Route/`start.plan` 中使用真实确认图引用
+  `{ graphId, revision, hash }`、节点输入 `inputArtifactIds`、权限档、独立 `tempDir`（缺省保留独立场景
+  夹具身份）；`graph-team` 导出 `attemptRouteFor(revision,nodeId,ordinal)`，首次执行保留确定性身份
+  `att_<node>_<rev>` / `sess_<node>_<rev>`，同一节点重试获得新尝试号/会话号。`runGraphTask` 与
+  `runGraphTeam` 共用该分配器；重试前通过 `onAttemptRoute` 更新并持久化绑定（`bindings[nodeId]`），
+  `attemptHistory` 保留历史尝试；读模型 fallback 优先使用绑定的真实身份，`node.attemptIds` 并入历史。
+  `graph-team` 在 `finally` 中按尝试号注销中止控制器，异常不遗留句柄。
+- **按尝试维护待决**：新增 `AttemptPendingTracker`，按 `route.attemptId` 分别保存待决、空数组只清该尝试、
+  聚合所有活跃尝试；`runGraphTask` 不再在 `onNode(running)` 清空整个 `pendingRequests`，运行状态按
+  聚合结果决定 `awaiting_user/running`。`runGraphTeam.onPending` 支持新 `(route,pending)` 形式并按函数
+  参数个数兼容旧 `(pending)` 单节点回调；尝试结束（含异常/中止）只清理自己的待决。
+- **跨进程决定与冲突（`c7b4956`）**：`recordSoloPermit/Answer`、`appendSoloDecision` 在同一文件锁
+  （`<file>.lock`，独占创建+过期清理+等待上限）内读改写，并改同目录唯一临时文件原子替换；
+  `decideRun/answerRun` 每条按请求寻址的决定先通过 SQLite `openStore`（运行目录 `requests.db`）
+  `reserveRequest + decideOnce` 登记占用：相同答案重放返回原结果且不重复投递，相异答案报冲突，
+  已关闭/过期拒绝；写决定文件前 `markOutboxSent`、成功后 `markOutboxConfirmed`，中途失败保留 sent
+  供恢复按待核实处理。
+- **停止句柄按尝试定位**：服务 `#aborts` 键改为 `runId:nodeId:attemptId`，`attempt.stop` 精确查找；
+  旧尝试号被拒绝（`late stop refused` / 过期尝试），不落同节点新尝试；运行属主是其他存活进程时
+  明确返回跨进程控制通道不可用，属主已退出时单独报告；`run.cancel` 仍按运行前缀停止全部尝试。
+- **附带修复（`b4ce060`）**：视图写入器在 Windows 上对目标文件短暂被占用时的 rename 偶发
+  EPERM/EBUSY/EACCES 做短重试，避免把好视图误记为写入失败。
+- **测试与反证**：B5 验收套件（run-identity / request-addressing / attempt-stop / run-control /
+  scope-quota-runtime / team-decisions / T08）共 **31 项全通过**；新增 `revision_two_and_retry_get_new_routes`、
+  `clearing_b_keeps_a_pending`、`cross_process_decision_writes_do_not_lose_updates`、
+  `decide_run_registers_conflicts_and_returns_the_original_same_answer`、`late_stop_cannot_target_new_attempt`。
+  回归 `backend-service/dispatch/capability-evidence/T14` 106 项（105 通过/1 跳过）、`T24+scope-gate` 17 项全通过。
+  反证：将重试 ordinal 固定为 1、`attempt.stop` 退回按 `runId:nodeId` 找键后，两项目标测试均变红；
+  恢复后 `sha256sum -c` 一致并重编译。
+
+### 2026-12-20 — B3 配置一次保存与 B4 运行持续观察（`da7c3c1`、`7ce5465`）
+
+- **B3 `project.configure`（`da7c3c1`）**：新增契约 `AgentChoice { candidateId, model: string | null }` 与命令
+  `project.configure`，负载 `{ member: AgentChoice; lead?: AgentChoice | null }`。服务根目录由构造参数绑定；
+  省略 `lead` 沿用目标项目原 `leadAgent`，显式 `null` 才解除绑定；候选/模型/第二次选择任一步失效时
+  旧项目与最近工作区都不变。校验全部通过后先落盘完整项目状态，再单独更新最近工作区（原子临时文件+替换）；
+  最近目录写入失败返回 `remembered: false` 与 `rememberedError`，项目配置已保存不丢。结果形状
+  `{ projectId, root, member: AgentRef, lead: AgentRef | null, remembered, rememberedError? }`。存在非合成
+  活动运行时拒绝重配并给出原因。`loadProjectState` 只在 `ENOENT` 时初始化空状态；损坏 JSON、访问错误、
+  根目录错配保留原文件并返回诊断。`agentFromChoice` 从 `selectAgent` 拆出供复用。
+- **B4 运行持续观察（`7ce5465`）**：
+  - `BackendService.streams(runId?)`：未指定运行仍报告本进程有事件通道；指定运行时只对本次通道启动过的
+    运行返回 true，独立观察进程返回 false（退回快照跟随）。
+  - `snapshotSource`：查询未知 `runId` 原样传给读模型，返回 `run: null` 与空窗格/请求，不再退回最近一次运行。
+  - `RunViewWriter`（`src/app/view-writer.ts`）：同一 `view.json` 串行队列，发布时立即序列化不可变文本，
+    唯一临时文件同目录 rename 替换；失败保留上一份好视图并记录诊断；`drain()` 等队列排空。单人任务、
+    图团队与 `saveSoloView`/`writeView` 都走它，`onPending` 前先等当前帧落盘，终态等待队列。
+  - `run.start` 到窗格/请求的差量事件：新窗格发 `pane.joined`（负载含完整读模型 `PaneSnapshot`），
+    新条目发 `pane.entry`，状态变化发 `pane.status`，不重复历史；待决请求按 `requestKey` 发
+    `request.created`、决定命令发 `request.decided`（按原引用），未决定而消失的发 `request.closed`；
+    `run.finished` 前从磁盘读取最终视图/状态补齐终态并保证最终节点、待决、交付已持久化。
+  - 已完成的测试根 `run.start` 5 秒兜底定时器在启动成功后清除，事件循环不被空挂 5 秒。
+- **测试与反证**：B3 相关 `backend-service-dispatch`、`receipt-shapes`、`backend-service`、`T02`、`T03`
+  共 100 项（98 通过 / 2 跳过）；新增 `configure_clears_lead_only_on_explicit_null`、
+  `invalid_second_choice_keeps_previous_project`、`configure_reports_remember_failure_without_losing_the_saved_project`、
+  `load_project_state_keeps_corrupt_file_and_reports_the_diagnostic` 与 `project_configure_returns_member_lead_refs_and_remembered`。
+  B4 相关 `backend-event-stream`、`backend-read-model`、`event-persistence`、`recovery` 共 69 项全通过；
+  新增 `independent_observer_sees_new_frames_before_finish`（独立服务 B 在 A 等许可时从快照看到请求、工具消息和
+  最终状态；`b.streams(runId) === false`；未知运行返回缺失；事件全部过契约校验且无历史重复、终态顺序正确）
+  与 `view_writer_serialises_frames_and_keeps_last_good_on_failure`。B1/B2/B3/B4 合并回归 106 项全通过。
+  反证：将 `streams(runId)` 退回只查 `#events` 后目标测试变红；恢复后 `sha256sum -c` 一致并重编译。
+- **前端集成提交顺序**：按历史顺序拣选 `e473713`（B1+B2）→ `7da06e0`（B1+B2 工作记录）→
+  `da7c3c1`（B3，含 `project.configure` 契约/校验/服务/测试）→ `7ce5465`（B4，含 `streams(runId?)`、
+  未知运行快照、视图写入器与差量事件）。B3/B4 只改后端边界文件与 `src/cli/{agents,settings,tasks}.ts`，
+  未改前端边界；F1 可直接按 `project.configure` 负载提交，F3 用 `streams(runId)` 判断是否退回轮询。
+
+### 2026-12-20 — B1 启动预检与 B2 冷启动许可能力（`e473713`）
+
+- **B1 启动预检（`preflightRun`）**：`runTask` / 服务 `run.start` 在登记运行和启动端口前按图形态与
+  已选岗位预检。`change-and-verify` 四节点（spec/implement/cases/verify）按实际节点/岗位校验；缺
+  Lead、只选 Lead（缺成员/执行器）、未知节点/岗位、文献图、空图都返回具体可操作原因，零次误启动、
+  不改草图；成员与 Lead 都未选仍走合成引导（`mode: synthetic`），不把引导当正式执行。显式
+  `BOSS_TEAM_FAKE/LIVE` 测试入口保留。
+- **B1 服务启动信号**：`run.start` 改成 `started / failed` 信号，`onStarted` 前的异常立即返回具体原因
+  （不再等 5 秒超时）；已启动后的异常按本次 runId 落盘 `failed`、清空待决、补记节点 `failed` 结果、
+  注销该运行中止控制器并发 `run.finished`，不再用同图旧运行顶替；`node.status` 归属本次运行。
+- **B2 许可预检**：从 `runSelectedAgent` 提炼 `preflightPermissionCapability`（单人/团队写岗位/图节点
+  共用），按 `configId/version/profile/identityHash` 复用已验证证据（同一配置第二岗位命中缓存），
+  冷启动在受管临时副本做一次拒绝往返并按项目串行写证据；并发探测按身份合并。`runGraphTeam` 的
+  节点启动依赖 `permissionPreflight` 由 `runGraphTask` 提供；探测失败时 `runSoloAgent` 在第一条
+  许可请求立即拒绝、给出阻塞原因并以 blocked 收尾（零待决、不等 180/240 秒）。
+- **B2 权限请求目标与投递**：`toolPaths` 不再要求路径含分隔符，相对路径也参与 `writeScopes` 检查；
+  文件许可无法解析目标时直接拒绝，不按空目标放行；决定 `port.send` 异常按 unknown 处理并记录
+  “待核实”，不自动重发决定。
+- **测试**：`backend-service-dispatch` 新增 `team_without_lead_never_runs_first_node`、
+  `run_start_failure_before_and_after_started_reports_the_new_run_only`；`capability-evidence` 新增
+  `team_first_write_probes_before_permission`（实测 `probes=1`、writer 待决时快照含 `approve`、决定
+  恰好投递一次、换版本/profile/指纹重新探测）与
+  `team_probe_failure_blocks_immediately_with_no_pending_requests`。两处反证（关闭预检、关闭证据缓存）
+  目标测试变红后恢复 sha256 一致。相关套件：dispatch / capability-evidence / request-addressing /
+  scope-gate / write-authority / T12 / run-identity / team-decisions / run-control 共 **67 项全通过**。
+
+### 2026-12-20 — 后端后续指导与本机联调顺序
+
+- [后端任务卡和验收步骤](docs/superpowers/plans/2026-12-20-backend-local-workflow.md) · [前端配套任务](../B-O-S-S/docs/superpowers/plans/2026-12-20-frontend-local-workflow.md)。核查点为后端 `1e0e9b9`、前端 `f2e0b99`。本树维护共享契约、应用服务、派工、权限、工作区及 `src/cli/tasks.ts`，前端树集成打包。
+- **先做 B1、B2**。修正多节点缺 Lead 时可能走单人首节点的分流。让团队写岗位在首次运行时取得与单人同标准的原生许可能力证据。以全新项目直接从已选双配置验证，记录一次性原生决定和最终待决数。
+- **B3、B4 与前端同步**。给 F1 提供配置保存、解绑和失败样本，给 F3/F4 提供按运行判断的事件能力、连续视图和终态。B5 先处理多成员待办覆盖、重试身份及跨进程决定竞争。B6 冻结用户看到的图版本。B7 再开放按依赖并行，B8 处理续办、修正及逐文件交付。
+- 本轮核对代码与历史实测并编写指导。12 月 18 日安装版单人回归见下一条。新接口均为待实施提案。下一次按卡片回写构建和测试结果、交给前端的提交顺序、回执样本与同包现场运行编号。
+
 ### 2026-12-18 — 桌面安装版通过本机交互验收
+
+> **主菜单验收**　`run_547fa495` 修改 `hello.txt`。本条和下方后端核查共用同一次运行及最终安装包 `9B5F7211…`，只计一次。
 
 - 桌面快捷方式指向 `D:\Apps\B-O-S-S\boss.cmd`，日常工作区为 `D:\B-O-S-S Workspace`。本机沿用已选的 OpenCode 2.5.1，单人任务选菜单 1，菜单 2 可回看。运行时先确认工具操作，结束后再决定是否把改动写回工作目录。
 - 基于前端 `a187169` 打包，包含 `fbef13f` 的 `workspace init` 回执修复。最终 ZIP 为 `dist-package/boss-0.1.0-internal-20261218.zip`，91,810,042 字节，SHA-256 `9B5F72119F53689AC28D8FFB0B6DF34E51A58983FADEC5237202876D9DC4E547`。本条是打包后的外部记录。随包自检 7/7 通过，报告在 `D:\DSH WorkSpace\B-O-S-S\.package-check-b68dcb0c\selfcheck-report.json`。已备份旧版差异文件至 `E:\boss-test-tmp\boss-prior-f0185014`，更新安装目录后 686 个文件逐个匹配清单。安装版用 MinGit 2.56.1 在临时目录完成 `workspace init`，返回首提交 `3a408b6`，分支 main 干净。
 - 使用安装版无参数入口、相同成员模型设置和独立临时目录 `.home-live-a69cee57`。沙箱内首次启动遇到 `JSON-RPC connection closed`，普通用户环境下运行 `run_547fa495-f540-4362-b9f9-606ff4496696` 成功。手动在主菜单分别输入两次 `y`。第一次许可后，副本的 `hello.txt` 已改为 `BOSS menu verified`，原文件仍为 `hello`。第二次批准写回后读取原文件确认新内容，回到菜单再按 2 显示 `completed`、`applied`、待应用 0 项。
 - 前端 `FrontendClient` 经进程内 `serviceTransport` 连接 `createService`，双方契约版本均为 1。运行时快照中 `pane_lead` 有 `approve`，前端提交一次 `request.approve`，后端投递 ACP、消费决定，另一次 `delivery.approve` 应用 1 个文件。前端集成树包含与后端工作树一致的核心运行模块。另一次独立 CLI 运行 `run_232a893e-bef2-4746-b37a-b4afb3650039` 验证了跨进程决定与 README 写回，详见文末同日记录。
 - 此次验收范围为本机 OpenCode 单人任务。仅以 `--role lead` 选定入口时会提示先配置成员。运行回看中副本路径可能显示 `工作区 null`。多成员和独立 VM 留待后续验收。
+
+#### 2026-12-18 — 本机安装版主菜单与后端实际联调
+
+- 后端 `244077b` 与集成树 `a187169` 的 `src/backend`、`src/core`、`src/app`、`src/adapters`、`src/workspace`、`src/terminal` 和 `src/cli/tasks.ts` 内容一致。桌面运行集成树构建的 `D:\Apps\B-O-S-S\boss.cmd`，通过进程内服务衔接前端。契约版本为 1/1。`workspace.init` 返回扁平结果，前端 `fbef13f` 修正读取方式，安装版已用 MinGit 完成一次临时建仓及首提交。
+- 在普通用户权限下，安装版主菜单用已有 OpenCode 2.5.1 配置运行 `run_547fa495-f540-4362-b9f9-606ff4496696`。测试项目和数据分别在 `D:\DSH WorkSpace\B-O-S-S\.home-live-a69cee57` 下的 `project` 和 `data`。同目录沙箱尝试曾报 `JSON-RPC connection closed`。
+- 快照在 `awaiting_user` 时显示 `pane_lead` 的 `observe/stop/revoke/approve`。完整请求键为 `["proj_a43e81600b10","run_547fa495-f540-4362-b9f9-606ff4496696",1,"edit","att_edit_1","sess_edit_1","permit",1,"0"]`。主菜单一次确认，`request.approve` 回执 1 条且 `completed`，`decisions.json` 中 `permits` 为空。批准交付前原文件为 `hello`，副本为 `BOSS menu verified`。再确认交付后，`delivery.approve` 回执 1 条且 `completed`，原文件已核对，最终待决 0、写回 1、待应用 0。
+- 最终 `boss-0.1.0-internal-20261218.zip` 的 SHA-256 为 `9B5F72119F53689AC28D8FFB0B6DF34E51A58983FADEC5237202876D9DC4E547`，7 项自检通过，安装目录 686 个文件匹配清单。本条为包外验收记录。此前独立 CLI 运行见文末同日条目。本轮以本机单人交付为准，多成员及独立 VM 后续复验。
 
 ### 2026-12-16 — 主菜单每轮重读项目状态（后端报的前端缺陷）
 
@@ -93,6 +280,10 @@
   产出 686 文件包（91.8MB，契约 1/1，`terminalHost {available:true, version:"0.1.0"}`，含 `boss-conpty.exe`）；
   解压验证 `boss.cmd --help` / `--json settings show` 正常，安装到 `D:\Apps\B-O-S-S`（不装 C 盘；
   安装器写桌面与开始菜单「B-O-S-S」快捷方式），ConPTY 实测安装版 `boss.cmd` 无参数启动进入主菜单并正常退出。
+  `97a4e5c` 由前端拣选为 `884fc32`、`home.ts` 状态刷新修复为 `0b14971` 后再次从共享树重打包并覆盖安装；本机新建干净工作区
+  `D:\B-O-S-S Workspace`，用安装版 `boss.cmd agent select` 选中 OpenCode 2.5.1（模型
+  `magpie/aihub-gpt/gpt-6.2-sol`）并 `rememberWorkspace`，安装版无参数启动确认主菜单显示该工作区/成员，
+  已打开可见控制台窗口。
 - **实跑发现缺陷**：安装版 `boss.cmd agent select <id>` 报
   `Cannot read properties of undefined (reading 'executable')`——服务 `agent.select` / `agent.add` 回执只给
   扁平 `candidateId`/`product`，而前端 CLI 读 `result.agent` 的完整 SelectedAgent（executable/argv/version/
@@ -371,6 +562,40 @@ T26 8/8。
 `contract_version` 一项当时没验到（12-09 的包早于 `23f3fd3`），后端重打包后 7/7 补上。
 
 **验证。** 全量 **375 项 362 通过 / 0 失败 / 13 跳过**；T26 8/8。
+
+### 2026-12-15 — 前后端架构 Task 9（可做部分）：回执持久化、重启对账、包证据与架构验收行（后端）
+
+分支 `backend/contracts-snapshot-events`。Task 7 的终端宿主（ConPTY）、终端会话元数据与接管租约仍按此前裁定推迟，
+所以先做不依赖它的部分。
+
+**9a 命令回执持久化（`cc8d467`）。** `CommandReceiptLedger` 能导出/恢复 `LedgerState`（回执 + 已受理命令指纹）。
+新增 `src/backend/receipt-store.ts`：一条命令一个文件 `<dataDir>/receipts/<sha256(commandId)>.json`（原子写），
+`createService` / `BackendService` 构造时恢复账本——重启后同一个 commandId 同内容重放返回原回执、不执行第二次；
+同 ID 换内容仍按 `ERR_COMMAND_ID_REUSED` 拒绝（指纹也恢复了）。受理即落盘；崩溃遗留的 `accepted` 回执按属主进程
+判活：属主死了标 `failed` + `ERR_RECEIPT_INTERRUPTED`（重放不重新执行），属主活着原样保留。
+
+**9b 重启对账（`cc8d467`）。** 新 `src/backend/recovery.ts`：登记运行记 `ownerPid`；`snapshotSource` 每次读状态对账——
+`running` / `awaiting_user` 且属主进程已不在的运行标 `failed`，`reason` 写明 interrupted + pid，`pendingRequests`
+清空（等待方已死，留着会被误认为可批准），条数记进 `run.recovery`，并写回 project.json。属主还活着（同进程后台
+运行、另一个客户端进程在跑）不动；合成运行（未选 Agent 的 awaiting_user 终态）永不改。已知限制：PID 被复用时会
+保守地保持"运行中"。
+
+**9c 包证据（`26b1be2`）。** `tools/package-evidence.mjs` 从将要打包的 `dist/` 读 `BACKEND_CONTRACT_VERSION` /
+`FRONTEND_CONTRACT_VERSION`（本树无前端构建时如实 null）/ 终端宿主版本（尚未实现 → `{ available: false, version: null }`）；
+`manifest.json` 与打包摘要带 `contract` 与 `terminalHost`；`t26-selfcheck` 增加 `contract_version` 检查（清单与包内代码一致）。
+
+**9d 架构验收行（`c8a2d96`）。** `release-audit.ts` 新增 4 条架构验收行（`snapshot-reload`、`command-authorization`、
+`structured-and-terminal-panes`、`manual-takeover`），证据规则与 16 项 T26 相同（live / 非 testOnly / 同构建哈希）；
+`architectureRows` 可选，缺省时报告 `architecture: null`、结论不变。`windows-acceptance.json` 模板带 4 行（两条结构化
+必需；两条终端行 `required: false`——依赖 Task 7，不阻塞 v0.1）。`t26-evidence.mjs` 接受架构 id（写
+`ARCH/<id>/report.json`）；`collectArchitectureRows` 装配；`docs/t26-runbook.md` 加第 3 节。
+
+**验证。** 新 `test/recovery.test.mjs` 8 项、`test/package-evidence.test.mjs` 3 项、T26 扩展（模板 4 行 + 架构审计 +
+CLI 透传 + 证据工具）。三处反证（关回执恢复 / 不写 status / 架构门槛失效）各自变红后恢复。后端全套 **313 项 300 通过 /
+0 失败 / 13 跳过**（约 50s）。
+
+**仍待：** Task 9 的终端会话元数据 / 接管租约（等 Task 7）；Windows VM 实跑 T26 证据（需用户环境）；Task 7/8/10 未做。
+`run.pause/resume/cancel/retry` 等仍如实返回 failed。
 
 
 ### 2026-12-15 — 前后端架构 Task 4–5 与事件持久化（后端）
@@ -2748,6 +2973,8 @@ T06 投影：`{"views":["interactive","observe","result"],"headlessOnlyApprovalV
 
 ### 2026-12-18 — 用户可用性闭环：OpenCode 单节点审批与初始化入口
 
+> **独立 CLI 验收**　`run_232a893e` 写回 `README.md`。下方后端核查补充同一运行的请求和能力证据。表中 `57AD204B…` 为重打包前的历史值，最终安装包见上方主菜单验收。
+
 **目标**：把当前 E 盘前端工作树推进到本机用户可以完成“初始化工作区、发现 Agent、创建任务、批准原生文件许可、查看运行状态、批准交付”的程度，并核对前后端真实联调。
 
 **本轮修正**
@@ -2790,3 +3017,45 @@ T06 投影：`{"views":["interactive","observe","result"],"headlessOnlyApprovalV
 - `conversation.reply` 尚未通过独立原生证据探测。当前已验证的是 `permission.native`。
 - 多成员真实分工、DSH 适配、断线恢复和跨平台运行仍不影响本机单节点首版的基本使用，但尚未宣称完成。
 **包证据更正**：上表中的 ZIP 大小和 SHA-256 是工作记录追加前生成的历史包证据。由于内部包包含 `WORKLOG.md`，追加本条记录会改变包字节，最终交付包不再沿用该历史哈希。最终包的大小和 SHA-256 以本轮所有工作记录完成后重新打包并独立计算的结果为准，工作区代码、`dist` 和真实运行证据不受影响。
+
+#### 2026-12-18 — 后端联调完成：能力证据、原生审批和请求键闭环
+
+**目标**：从后端视角核对本机单节点首版是否已经能被用户正常使用，并记录前端修正与后端服务的配合边界。
+
+**后端核查结果**
+
+- `src/backend/service.ts` 的 `snapshotSource` 默认读取并重评估 `capability-evidence.json`，快照不会因为待决请求刚出现才临时增加 `approve` 能力。
+- `src/app/capability-probe.ts` 对当前实际 OpenCode 入口执行受管临时副本的原生许可往返。真实现场写入 `permission.native=verified`，并绑定配置 ID、版本、profile 和 identityHash。
+- `src/cli/tasks.ts` 在单节点启动前按实际 `state.agent` 建立绑定，使用 `pane_lead`、`cfg_cand_c0ea...` 和 `allowFileApproval=true`。`single-edit` 的空 `approvalOperations` 不再阻断文件许可。
+- `src/app/solo-run.ts` 与服务命令使用完整 `RequestRef` 生成同一个 `requestKey`。用户批准只写入目标请求，等待器只消费这个键，消费后决定文件中的 `permits` 为空，旧无键队列不会误领决定。
+- `src/backend/read-model.ts` 将真实窗格、请求、能力和待决状态投影到快照。真实运行在 `awaiting_permission` 时显示 1 个待决请求，批准后变为 `running`，结束时变为 `completed` 且待决数为 0。
+
+**真实后端证据**
+
+- OpenCode 2.5.1 入口为 `C:\\Users\\HUAWEI\\AppData\\Local\\Programs\\ai.opencode.desktop\\resources\\opencode-cli.exe`，协议入口为 `acp`。
+- 真实运行编号为 `run_232a893e-bef2-4746-b37a-b4afb3650039`，临时项目为 `D:\\DSH WorkSpace\\B-O-S-S\\.smoke-live`。
+- 请求引用为 `projectId=proj_37c391afc675`、`nodeId=edit`、`attemptId=att_edit_1`、`sessionId=sess_edit_1`、`kind=permit`、`connectionEpoch=1`、`nativeId=0`，窗格为 `pane_lead`。
+- 能力证据位置为 `D:\\DSH WorkSpace\\B-O-S-S\\.smoke-live-data\\capability-evidence.json`。记录 `cfg_cand_c0ea2fa778f064ee`、版本 `2.5.1`、profile `default`、identityHash `sha256:435545fa956faebbe10314a73258dc50100a0f7420d3868c9e54254fea4e6e37`，能力状态为 `verified`。
+- 用户批准后原生调用继续执行，服务返回 `completed`，`pendingRequests=[]`，交付阶段将 `README.md` 应用成功，`applied=1`、`conflicted=0`。决定文件最终只保留空的 `permits`，表示该决定已经被目标等待器消费。
+
+**验证**
+
+| 项目 | 命令 | 状态 |
+| --- | --- | --- |
+| 后端类型检查 | `node_modules\\.bin\\tsc --noEmit -p tsconfig.json` | pass |
+| 前端能力与控制回归 | `node --test test/capability-evidence.test.mjs test/run-control.test.mjs test/request-addressing.test.mjs`，临时目录使用 D 盘 | 15 pass / 0 fail |
+| 正式编译 | `npm.cmd run build` | pass |
+| ZIP 包自检 | `node t26-selfcheck.mjs ...` | pass，7 项机械检查全部通过 |
+
+**前后端协作结论**
+
+- 前端只负责 `FrontendClient`、CLI/TUI、快照和事件展示、审批/停止/交付命令。前端修正了 `workspace init` 对扁平回执的多解包问题，避免首次初始化就报错。
+- 后端负责 Agent 启动、ACP 读写、能力证据、请求登记、权限校验、决定投递、运行状态、交付预览和工作区写回。
+- 本轮运行证明前端的批准命令和后端的权限验证、请求寻址、ACP 原生回传、快照更新以及交付写回是同一条闭环。当前可把本机单节点 OpenCode 视为可用入口。
+
+**遗留与阻塞**
+
+- 独立 Windows 11 虚拟机的安装包验收、无系统 Git 场景和 DSH 真实会话尚未在本轮重新取证。
+- `conversation.reply`、多成员真实协作、断线重连和跨平台适配仍是后续验收项。
+- E 盘当前环境对部分测试临时目录存在 `EPERM`。把 `BOSS_TEST_TMP` 指到 D 盘后，审批相关 15 项回归全部通过。两条读模型测试仍因固定使用 `D:\\d` 的测试夹具而被环境拒绝，未据此判定源码失败。
+**包证据更正**：前端工作记录中的 ZIP 大小和 SHA-256 属于工作记录追加前生成的历史包。内部包包含 `WORKLOG.md`，因此记录更新会改变包字节。最终交付包以所有工作记录完成后重新打包并独立计算的结果为准。
