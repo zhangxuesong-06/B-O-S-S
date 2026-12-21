@@ -31,6 +31,8 @@ export type InputEffect =
   | { type: "searchEnd"; query: string | null }
   | { type: "selectApproval"; delta: number }
   | { type: "activateApproval"; approval: ApprovalView | null }
+  /** 管理区的决定：按完整引用发出，命令由调用方构造。 */
+  | { type: "decide"; action: "approve" | "reject" | "answer"; approval: ApprovalView }
   | { type: "redraw" };
 
 export interface InputState {
@@ -139,6 +141,18 @@ export function handleKey(
     if (hit.text === "j" || hit.text === "k") {
       const delta = hit.text === "j" ? 1 : -1;
       return { effects: scrollEffects(state, delta, context), state: next };
+    }
+    // 管理区焦点下的决定键：y 批准、n 拒绝、a 进入回答。
+    // 只在选中了一条待办时生效；窗格焦点下按这些键不是决定。
+    if (context.focus === "management" && state.selected >= 0) {
+      const approval = context.approvals[state.selected];
+      const decide =
+        hit.text === "y" ? "approve" : hit.text === "n" ? "reject" : hit.text === "a" ? "answer" : null;
+      if (approval && decide) {
+        effects.push({ type: "decide", action: decide, approval });
+        effects.push({ type: "redraw" });
+        return { effects, state: next };
+      }
     }
     if (hit.text === " ") {
       effects.push({ type: "browse", action: { type: "expand", paneId: context.activePaneId } });

@@ -5290,3 +5290,100 @@ test("dashboard_stop_entry_follows_owner_reachable_and_stable_codes", async () =
   });
 });
 
+test("the_tui_management_keys_send_decisions_by_full_reference", async () => {
+  // 管理区的 y 发批准命令，按完整引用寻址；窗格焦点下按 y 不是决定。
+  const { PassThrough } = await import("node:stream");
+  const { watchTui, clientViewSource } = await import("../dist/cli/watch-tui.js");
+  const { FrontendClient } = await import("../dist/frontend/client.js");
+  const permit = requestRef({
+    nodeId: "implement",
+    attemptId: "att_impl_1",
+    sessionId: "sess_impl",
+    nativeId: "0",
+  });
+  const snapshot = snapshotFixture({
+    run: runHeader({ status: "awaiting_user", unresolvedRequests: 1 }),
+    panes: [
+      paneSnapshot({
+        paneId: "pane_impl",
+        nodeId: "implement",
+        attemptId: "att_impl_1",
+        sessionId: "sess_impl",
+        pendingApprovals: [
+          { ref: permit, title: "写入 lib/convert.js", command: "edit", scope: "lib/" },
+        ],
+      }),
+    ],
+    requests: [
+      {
+        request: permit,
+        paneId: "pane_impl",
+        kind: "permit",
+        text: "写入 lib/convert.js",
+        command: "edit",
+        scope: "lib/",
+        status: "pending",
+      },
+    ],
+  });
+  const transport = fakeTransport(snapshot, []);
+  transport.setReceipt(() => ({
+    status: "completed",
+    result: { runId: "run_1", decision: "approve", file: "decisions/run_1.json" },
+  }));
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  const input = new PassThrough();
+  input.isTTY = true;
+  input.setRawMode = () => input;
+  const output = new PassThrough();
+  output.isTTY = true;
+  output.columns = 60;
+  output.rows = 16;
+  const written = [];
+  output.on("data", (chunk) => {
+    written.push(String(chunk));
+  });
+
+  const source = clientViewSource(client, "run_1");
+  const running = watchTui(source, { input, output });
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  await pause(120);
+
+  const TAB = String.fromCharCode(9);
+  const DOWN = String.fromCharCode(27) + "[B";
+  // 窗格焦点下按 y：不是决定，不发命令。
+  input.write("y");
+  await pause(80);
+  const beforeTab = transport.calls.execute.length;
+  // 切到管理区，选中第一条，再批准。
+  input.write(TAB);
+  await pause(80);
+  input.write(DOWN);
+  await pause(80);
+  input.write("y");
+  await pause(250);
+
+  const decisions = transport.calls.execute.filter((e) => e.type === "request.approve");
+  input.write("q");
+  await running;
+
+  assert.deepEqual(
+    {
+      paneFocusSentNothing: beforeTab === 0,
+      decisionCount: decisions.length,
+      decisionCarriesFullRef: decisions[0]?.payload?.request ?? null,
+      // 回执反馈画进画面，不靠 console.log。
+      feedbackShown: written.some((chunk) => chunk.includes("已记录")),
+    },
+    {
+      paneFocusSentNothing: true,
+      decisionCount: 1,
+      decisionCarriesFullRef: permit,
+      feedbackShown: true,
+    },
+  );
+  await client.close();
+});

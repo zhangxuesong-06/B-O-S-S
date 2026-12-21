@@ -12,9 +12,11 @@
 import { readFile } from "node:fs/promises";
 
 import type { FrontendClient } from "../frontend/client.js";
+import type { ClientReceipt } from "../frontend/contracts.js";
 import { listApprovals, type ApprovalView, type ManagementAction } from "../ui/management.js";
 import { renderView, type ViewState } from "../ui/transcript.js";
 import { handleKey, initialInputState } from "./dashboard-input.js";
+import { describeDecision } from "../ui/decision-feedback.js";
 import {
   fitColumns,
   lineWidth as lineWidthOf,
@@ -44,6 +46,12 @@ export interface ViewSource {
   browse?(action: ManagementAction): void;
   /** 当前待决请求，供管理区移动选中项与查看。 */
   approvals?(): ApprovalView[];
+  /**
+   * 在管理区对一条待办做决定：按完整引用构造并发送命令。
+   *
+   * 返回命令回执，由调用方用 `describeDecision` 说给用户听。
+   */
+  act?(action: ManagementAction): Promise<ClientReceipt[]>;
 }
 
 /** 文件来源：读不到（运行尚未写出第一帧）时返回 null。 */
@@ -84,6 +92,9 @@ export function clientViewSource(client: FrontendClient, runId: string): ViewSou
     },
     approvals(): ApprovalView[] {
       return listApprovals(client.view);
+    },
+    act(action: ManagementAction): Promise<ClientReceipt[]> {
+      return client.act(action);
     },
     close(): void {
       // 客户端的生命周期由创建它的一方负责；这里不关闭它。
@@ -189,6 +200,16 @@ export function snapshotViewSource(client: FrontendClient, runId: string): ViewS
     approvals(): ApprovalView[] {
       return listApprovals(client.view);
     },
+    async act(action: ManagementAction): Promise<ClientReceipt[]> {
+      // 观察器自己持有浏览状态；决定命令按完整引用发出，不改本地状态。
+      if (last) capture(last);
+      const receipts = await client.act(action);
+      if (last) {
+        capture(client.view);
+        last = apply(client.view);
+      }
+      return receipts;
+    },
     close(): void {
       closed = true;
     },
@@ -272,6 +293,15 @@ export async function watchTui(
   let inputState = initialInputState();
   /** 控制器要求重绘；下一轮循环立即画。 */
   let redraw = false;
+  /** 上一条命令的反馈行；画在底部，替代会被下一帧盖掉的 console.log。 */
+  let feedback: string[] = [];
+  /**
+   * 回答文本草稿。
+   *
+   * 文本输入阶段还没接进控制器，所以现在恒为空串——空白回答不会产生命令，
+   * `describeDecision` 会如实报"没有发出命令"，而不是替用户编一个答案。
+   */
+  const answerDraft = "";
   const onKey = (chunk: Buffer | string): void => {
     const text = chunk.toString();
     const context = {
@@ -318,6 +348,33 @@ export async function watchTui(
           // 查看选中待办：当前只把焦点留在管理区，命令由调用方按完整引用发出。
           redraw = true;
           break;
+        case "decide": {
+          // 管理区的决定：按完整引用构造命令。批准/拒绝只用于许可，
+          // 澄清只能用回答——种类不符时不产生命令，由 describeDecision 报"没有发出命令"。
+          const { approval } = effect;
+          const action: ManagementAction =
+            effect.action === "answer"
+              ? { type: "answer", requestRef: approval.request, text: answerDraft }
+              : { type: effect.action, requestRef: approval.request };
+          void (async () => {
+            const receipts = (await view.act?.(action)) ?? [];
+            const receipt = receipts[0] ?? null;
+            const outcome = describeDecision(
+              effect.action,
+              approval.title,
+              receipt,
+              receipts.length === 0
+                ? approval.request.kind === "ask" && effect.action !== "answer"
+                  ? "澄清请求只能用回答处理"
+                  : "当前授权下无法发出这条命令"
+                : undefined,
+            );
+            // 回执写进画面底部：全屏模式下 console.log 会被下一帧盖掉。
+            feedback = outcome.lines;
+            redraw = true;
+          })();
+          break;
+        }
         case "redraw":
           redraw = true;
           break;
@@ -370,7 +427,11 @@ export async function watchTui(
       const hint =
         inputState.mode === "search"
           ? `搜索：${inputState.search}_（Enter 确认，Esc 取消）`
-          : "Tab 切焦点  方向键翻阅  / 搜索  Enter 查看  q 退出";
+          : "Tab 切焦点  方向键翻阅  / 搜索  y 批准  n 拒绝  q 退出";
+      // 反馈行画在提示之上：全屏模式下 console.log 会被下一帧盖掉。
+      if (feedback.length > 0) {
+        for (const line of feedback) out.write(`\n${fitLine(line, columns)}`);
+      }
       out.write(`\n${hint}`);
       // 有按键要求重绘时不睡满一轮：用户按键后要立刻看到结果。
       if (redraw) {
