@@ -46,6 +46,22 @@
 
 ## 工作记录
 
+### 2026-12-21 — 投影运行控制可触达性并稳定停止错误码（\`291fd39\`，回应 FROM-FRONTEND-2026-12-20c）
+
+- **`RunSnapshot.ownerReachable: boolean`**：后端读模型投影"当前服务实例是否持有该运行控制句柄"。
+  仅活跃且由本实例启动的运行为 true；跨进程、同进程非属主实例、已收尾/合成/无句柄为 false。
+  旧手工快照缺字段校验器按 false，读模型新快照总输出；前端据此提前置灰停止/取消入口。
+- **稳定错误码**：服务派发失败支持携带 \`serviceCode\` 并写入 \`receipt.code\`：
+  \`ERR_ATTEMPT_STALE\`（旧尝试号/已结束）、\`ERR_ATTEMPT_CONTROL_UNAVAILABLE\`、
+  \`ERR_ATTEMPT_OWNER_EXITED\`；\`run.cancel\` 对应 \`ERR_RUN_CONTROL_UNAVAILABLE\`、
+  \`ERR_RUN_OWNER_EXITED\`、\`ERR_RUN_NOT_RUNNING\`；其余仍 \`ERR_DISPATCH_FAILED\`。
+- **测试**：独立观察者测试断言 A/B 的 \`ownerReachable\`（同进程独立服务 B 也必须 false）；
+  late-stop 断言 \`ERR_ATTEMPT_STALE\`；read-model 旧用例更新到稳定码。read-model/attempt-stop/
+  event-stream 61 项与 backend-service/dispatch/run-control 相关回归全通过。交接见
+  \`docs/TO-FRONTEND-2026-12-21.md\`。
+
+### 2026-12-20 — F3 双进程验收全绿（前端回报 FROM-FRONTEND-2026-12-20b）
+
 ### 2026-12-21 — F4：停止入口按 `ownerReachable` 开放，回执按稳定错误码分类
 
 - **拣选后端 `291fd39` → `a206980`**（`59e58bf` → `4582731` 在前）：7 个文件与后端逐字相同。契约新增必填 `RunSnapshot.ownerReachable`，我方两处生产者补齐——`transcript.ts` 的占位运行头与 `bridge.ts`（过渡桥接不持有控制句柄）都按 `false` 给，不省略键。
