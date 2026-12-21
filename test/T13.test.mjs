@@ -5190,12 +5190,10 @@ test("the_tui_drives_browsing_through_the_input_controller", async () => {
   await client.close();
 });
 
-test("dashboard_stop_feedback_reports_unavailable_owners_honestly", async () => {
-  // 跨进程属主没有控制通道时后端如实报不可用；前端不能假装已请求停止。
-  // 停止是异步的：请求已受理 ≠ 已停，收尾后是"阻塞（用户停止）"不是失败。
-  const { describeStop, canRequestStop, cancellablePanes } = await import(
-    "../dist/ui/stop-feedback.js"
-  );
+
+test("dashboard_stop_entry_follows_owner_reachable_and_stable_codes", async () => {
+  // 入口由 ownerReachable 与活跃状态决定；回执按稳定错误码分类，不靠 detail 文本。
+  const { describeStop, canRequestStop, cancellablePanes } = await import("../dist/ui/stop-feedback.js");
   const receipt = (over = {}) => ({
     commandId: "c1",
     type: "run.cancel",
@@ -5207,36 +5205,45 @@ test("dashboard_stop_feedback_reports_unavailable_owners_honestly", async () => 
     result: null,
     ...over,
   });
+  const runHeaderWith = (over = {}) => ({
+    ...runHeader(),
+    ownerReachable: true,
+    ...over,
+  });
 
-  const view = createViewState(
+  const reachable = createViewState(
     [
       { ...pane("pane_impl", "implementation"), capabilities: ["observe", "stop"] },
       { ...pane("pane_cases", "test-author"), capabilities: ["observe"] },
       { ...pane("pane_spec", "analysis") },
     ],
-    runHeader(),
+    runHeaderWith({ status: "running" }),
+  );
+  const unreachable = createViewState(
+    [{ ...pane("pane_impl", "implementation"), capabilities: ["observe", "stop"] }],
+    runHeaderWith({ status: "running", ownerReachable: false }),
+  );
+  const finished = createViewState(
+    [{ ...pane("pane_impl", "implementation"), capabilities: ["observe", "stop"] }],
+    runHeaderWith({ status: "completed" }),
   );
 
   const actual = {
-    canStopImpl: canRequestStop(view.panes[0]),
-    cannotStopCases: canRequestStop(view.panes[1]),
+    canStopImpl: canRequestStop(reachable.panes[0], reachable),
+    cannotStopCases: canRequestStop(reachable.panes[1], reachable),
     // 没登记能力时按未登记处理，不替后端判断。
-    unknownCapability: canRequestStop(view.panes[2]),
-    cancellable: cancellablePanes(view).map((p) => p.id),
-    noCommand: describeStop("attempt", "实现 · OpenCode", null, "窗格 pane_cases 没有 stop 能力"),
-    unavailable: describeStop(
-      "attempt",
-      "实现 · OpenCode",
-      receipt({
-        status: "rejected",
-        detail: "attempt.stop is unavailable: run run_1 is owned by process 4242 and there is no cross-process control channel",
-      }),
-    ),
-    refused: describeStop(
-      "run",
-      "run_1",
-      receipt({ status: "rejected", code: "ERR_STALE", detail: "no running attempt for run run_1" }),
-    ),
+    unknownCapability: canRequestStop(reachable.panes[2], reachable),
+    // 属主不可达：入口不给。
+    unreachable: canRequestStop(unreachable.panes[0], unreachable),
+    // 运行已结束：入口不给。
+    finished: canRequestStop(finished.panes[0], finished),
+    cancellable: cancellablePanes(reachable).map((p) => p.id),
+    noCommand: describeStop("attempt", "实现", null, "窗格 pane_cases 没有 stop 能力"),
+    stale: describeStop("attempt", "实现", receipt({ status: "rejected", code: "ERR_ATTEMPT_STALE", detail: "late stop refused" })),
+    unavailable: describeStop("attempt", "实现", receipt({ status: "rejected", code: "ERR_ATTEMPT_CONTROL_UNAVAILABLE", detail: "owned by process 4242" })),
+    ownerExited: describeStop("run", "run_1", receipt({ status: "failed", code: "ERR_RUN_OWNER_EXITED", detail: "owner exited" })),
+    notRunning: describeStop("run", "run_1", receipt({ status: "rejected", code: "ERR_RUN_NOT_RUNNING", detail: "no running attempt" })),
+    refused: describeStop("run", "run_1", receipt({ status: "rejected", code: "ERR_DISPATCH_FAILED", detail: "别的原因" })),
     unknown: describeStop("run", "run_1", receipt({ status: "unknown" })),
     requested: describeStop("run", "run_1", receipt({ result: { runId: "run_1", stopped: 2 } })),
   };
@@ -5245,35 +5252,41 @@ test("dashboard_stop_feedback_reports_unavailable_owners_honestly", async () => 
     canStopImpl: true,
     cannotStopCases: false,
     unknownCapability: true,
+    unreachable: false,
+    finished: false,
     cancellable: ["pane_impl", "pane_spec"],
     noCommand: {
       feedback: "no-command",
-      lines: ["停止 实现 · OpenCode没有发出命令：窗格 pane_cases 没有 stop 能力"],
+      lines: ["停止 实现没有发出命令：窗格 pane_cases 没有 stop 能力"],
+    },
+    stale: {
+      feedback: "stale",
+      lines: ["停止 实现未生效：这个尝试已经不是当前尝试，或已经结束。", "请刷新后重新选择要停的成员。"],
     },
     unavailable: {
       feedback: "unavailable",
-      lines: [
-        "停止 实现 · OpenCode不可用：attempt.stop is unavailable: run run_1 is owned by process 4242 and there is no cross-process control channel",
-        "运行由另一个进程持有，本窗口没有控制通道；请到发起它的那个窗口停止。",
-      ],
+      lines: ["停止 实现不可用：运行由另一个进程持有，本窗口没有控制通道。", "请到发起它的那个窗口停止。"],
+    },
+    ownerExited: {
+      feedback: "owner-exited",
+      lines: ["取消运行 run_1不可用：持有它的进程已经退出，这次尝试无法再被停止。", "运行会被记为中断，不需要再手动停止。"],
+    },
+    notRunning: {
+      feedback: "stale",
+      lines: ["取消运行 run_1未生效：这个尝试已经不是当前尝试，或已经结束。", "请刷新后重新选择要停的成员。"],
     },
     refused: {
       feedback: "refused",
-      lines: ["取消运行 run_1未被接受（ERR_STALE）：no running attempt for run run_1"],
+      lines: ["取消运行 run_1未被接受（ERR_DISPATCH_FAILED）：别的原因"],
     },
     unknown: {
-      feedback: "refused",
-      lines: [
-        "取消运行 run_1的结果未知：无法确认后端是否已请求停止。",
-        "不要直接重试：先用同一 commandId 重放核验回执。",
-      ],
+      feedback: "unknown",
+      lines: ["取消运行 run_1的结果未知：无法确认后端是否已请求停止。", "不要直接重试：先用同一 commandId 重放核验回执。"],
     },
     requested: {
       feedback: "requested",
-      lines: [
-        "取消运行 run_1已请求（中止 2 个尝试）",
-        "停止是异步的：运行收尾后会显示为“阻塞（用户停止）”，不是失败。",
-      ],
+      lines: ["取消运行 run_1已请求（中止 2 个尝试）", "停止是异步的：运行收尾后会显示为“阻塞（用户停止）”，不是失败。"],
     },
   });
 });
+

@@ -46,6 +46,14 @@
 
 ## 工作记录
 
+### 2026-12-21 — F4：停止入口按 `ownerReachable` 开放，回执按稳定错误码分类
+
+- **拣选后端 `291fd39` → `a206980`**（`59e58bf` → `4582731` 在前）：7 个文件与后端逐字相同。契约新增必填 `RunSnapshot.ownerReachable`，我方两处生产者补齐——`transcript.ts` 的占位运行头与 `bridge.ts`（过渡桥接不持有控制句柄）都按 `false` 给，不省略键。
+- **入口按后端建议**：`canStop = run.ownerReachable === true && (status running 或 awaiting_user)`，再叠窗格能力。属主不可达或运行已结束时入口不给——用户不用点了才知道做不到。
+- **回执按稳定错误码分类**（不再靠 detail 文本猜）：`ERR_ATTEMPT_STALE`/`ERR_RUN_NOT_RUNNING` → “未生效，请刷新重选”；`ERR_*_CONTROL_UNAVAILABLE` → “属主在别的进程”；`ERR_*_OWNER_EXITED` → “属主进程已退出，运行会被记为中断”；其余仍是“未被接受”。
+- **测试**：T13 那条停止测试改写为 `dashboard_stop_entry_follows_owner_reachable_and_stable_codes`（入口三态 + 六种回执）。**反证**：去掉 `ownerReachable` 判断后不可达时仍给入口，测试变红；恢复后 sha256 逐字节一致。
+- **验证**：T13 86/86；全量 **503 项 488 通过 / 0 失败 / 15 跳过**。
+
 ### 2026-12-20 — F4：停止与取消的入口与反馈
 
 - 前端已拣选 `6bb194d` → `2ac7b39`、`b809066` → `6be9e96` 并推送；拣后 `src/cli/settings.ts` 与

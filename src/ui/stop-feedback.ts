@@ -5,9 +5,14 @@
  * `run.cancel` 取消整次运行。中止后编排层以 `blocked` + "stopped by user" 收尾，
  * 不是 `failed`——用户主动停的，界面不能显示成成员失败。
  *
- * 入口按窗格能力开放（`stop`），但**能不能真的触达由后端决定**：跨进程属主
- * 没有控制通道时后端如实报"不可用"，前端不能假装已经请求停止。快照不带
- * `ownerPid`，所以前端无法预先区分，只能提交后看回执。
+ * 入口由两件事共同决定：窗格有 `stop` 能力，且快照的 `ownerReachable` 为真。
+ * 后者表示本服务实例持有这次运行的控制句柄；跨进程属主、已收尾或合成运行为
+ * false——界面据此提前置灰，而不是提交后才知道不可达。
+ *
+ * 回执按**稳定错误码**分类，不靠 detail 文本猜：
+ * - `ERR_ATTEMPT_STALE` / `ERR_RUN_NOT_RUNNING`：目标已不是当前尝试或已结束；
+ * - `ERR_ATTEMPT_CONTROL_UNAVAILABLE` / `ERR_RUN_CONTROL_UNAVAILABLE`：属主在别的进程；
+ * - `ERR_ATTEMPT_OWNER_EXITED` / `ERR_RUN_OWNER_EXITED`：属主进程已退出。
  */
 
 import type { ClientReceipt } from "../frontend/contracts.js";
@@ -17,7 +22,10 @@ import type { UiPane, ViewState } from "./transcript.js";
 export type StopFeedback =
   | "no-command"
   | "refused"
+  | "stale"
   | "unavailable"
+  | "owner-exited"
+  | "unknown"
   | "requested";
 
 export interface StopOutcome {
@@ -25,21 +33,40 @@ export interface StopOutcome {
   lines: string[];
 }
 
-/** 窗格是否允许发出停止请求；缺能力记录时按未登记处理，不替后端判断。 */
-export const canRequestStop = (pane: UiPane): boolean =>
-  pane.capabilities === undefined || pane.capabilities.includes("stop");
+/** 运行是否还在能停的状态。 */
+const ACTIVE_STATUSES = new Set(["running", "awaiting_user"]);
 
-/** 运行里是否还有可停的窗格；没有就不给"取消整轮"的入口。 */
+/**
+ * 停止入口是否可给。
+ *
+ * 后端建议：`run?.ownerReachable === true && (status running 或 awaiting_user)`。
+ * 没登记能力时按未登记处理，不替后端判断。
+ */
+export const canRequestStop = (pane: UiPane, state: ViewState): boolean => {
+  const run = state.run;
+  if (!run || run.ownerReachable !== true) return false;
+  if (!ACTIVE_STATUSES.has(run.status)) return false;
+  return pane.capabilities === undefined || pane.capabilities.includes("stop");
+};
+
+/** 运行里可停的窗格；没有就不给“取消整轮”的入口。 */
 export const cancellablePanes = (state: ViewState): UiPane[] =>
-  state.panes.filter((pane) => canRequestStop(pane));
+  state.panes.filter((pane) => canRequestStop(pane, state));
 
-/** 后端说"不可用"的判据：跨进程属主没有控制通道，或属主已退出。 */
-const isUnavailable = (detail: string): boolean => /unavailable/i.test(detail);
+/** 稳定错误码 → 反馈种类。 */
+const CODE_FEEDBACK: Record<string, StopFeedback> = {
+  ERR_ATTEMPT_STALE: "stale",
+  ERR_RUN_NOT_RUNNING: "stale",
+  ERR_ATTEMPT_CONTROL_UNAVAILABLE: "unavailable",
+  ERR_RUN_CONTROL_UNAVAILABLE: "unavailable",
+  ERR_ATTEMPT_OWNER_EXITED: "owner-exited",
+  ERR_RUN_OWNER_EXITED: "owner-exited",
+};
 
 /**
  * 把停止请求的回执说成用户能看懂的话。
  *
- * "已请求"不等于"已停"：中止是异步的，编排层收尾后运行才变成 blocked。
+ * “已请求”不等于“已停”：中止是异步的，编排层收尾后运行才变成 blocked。
  * 这里只说请求已受理，停止证据由运行状态给出。
  */
 export function describeStop(
@@ -58,24 +85,43 @@ export function describeStop(
   }
   if (receipt.status === "rejected" || receipt.status === "failed") {
     const detail = receipt.detail ?? "";
-    if (isUnavailable(detail)) {
+    const code = receipt.code ?? null;
+    const kind = code ? CODE_FEEDBACK[code] : undefined;
+    if (kind === "stale") {
       return {
-        feedback: "unavailable",
+        feedback: "stale",
         lines: [
-          `${head}不可用：${detail}`,
-          "运行由另一个进程持有，本窗口没有控制通道；请到发起它的那个窗口停止。",
+          `${head}未生效：这个尝试已经不是当前尝试，或已经结束。`,
+          "请刷新后重新选择要停的成员。",
         ],
       };
     }
-    const code = receipt.code ? `（${receipt.code}）` : "";
+    if (kind === "unavailable") {
+      return {
+        feedback: "unavailable",
+        lines: [
+          `${head}不可用：运行由另一个进程持有，本窗口没有控制通道。`,
+          "请到发起它的那个窗口停止。",
+        ],
+      };
+    }
+    if (kind === "owner-exited") {
+      return {
+        feedback: "owner-exited",
+        lines: [
+          `${head}不可用：持有它的进程已经退出，这次尝试无法再被停止。`,
+          "运行会被记为中断，不需要再手动停止。",
+        ],
+      };
+    }
     return {
       feedback: "refused",
-      lines: [`${head}未被接受${code}${detail ? `：${detail}` : ""}`],
+      lines: [`${head}未被接受${code ? `（${code}）` : ""}${detail ? `：${detail}` : ""}`],
     };
   }
   if (receipt.status === "unknown") {
     return {
-      feedback: "refused",
+      feedback: "unknown",
       lines: [
         `${head}的结果未知：无法确认后端是否已请求停止。`,
         "不要直接重试：先用同一 commandId 重放核验回执。",
