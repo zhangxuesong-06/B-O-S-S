@@ -5189,3 +5189,91 @@ test("the_tui_drives_browsing_through_the_input_controller", async () => {
   );
   await client.close();
 });
+
+test("dashboard_stop_feedback_reports_unavailable_owners_honestly", async () => {
+  // 跨进程属主没有控制通道时后端如实报不可用；前端不能假装已请求停止。
+  // 停止是异步的：请求已受理 ≠ 已停，收尾后是"阻塞（用户停止）"不是失败。
+  const { describeStop, canRequestStop, cancellablePanes } = await import(
+    "../dist/ui/stop-feedback.js"
+  );
+  const receipt = (over = {}) => ({
+    commandId: "c1",
+    type: "run.cancel",
+    acceptedAt: "2026-01-01T00:00:00.000Z",
+    completedAt: "2026-01-01T00:00:01.000Z",
+    status: "completed",
+    detail: null,
+    code: null,
+    result: null,
+    ...over,
+  });
+
+  const view = createViewState(
+    [
+      { ...pane("pane_impl", "implementation"), capabilities: ["observe", "stop"] },
+      { ...pane("pane_cases", "test-author"), capabilities: ["observe"] },
+      { ...pane("pane_spec", "analysis") },
+    ],
+    runHeader(),
+  );
+
+  const actual = {
+    canStopImpl: canRequestStop(view.panes[0]),
+    cannotStopCases: canRequestStop(view.panes[1]),
+    // 没登记能力时按未登记处理，不替后端判断。
+    unknownCapability: canRequestStop(view.panes[2]),
+    cancellable: cancellablePanes(view).map((p) => p.id),
+    noCommand: describeStop("attempt", "实现 · OpenCode", null, "窗格 pane_cases 没有 stop 能力"),
+    unavailable: describeStop(
+      "attempt",
+      "实现 · OpenCode",
+      receipt({
+        status: "rejected",
+        detail: "attempt.stop is unavailable: run run_1 is owned by process 4242 and there is no cross-process control channel",
+      }),
+    ),
+    refused: describeStop(
+      "run",
+      "run_1",
+      receipt({ status: "rejected", code: "ERR_STALE", detail: "no running attempt for run run_1" }),
+    ),
+    unknown: describeStop("run", "run_1", receipt({ status: "unknown" })),
+    requested: describeStop("run", "run_1", receipt({ result: { runId: "run_1", stopped: 2 } })),
+  };
+
+  assert.deepEqual(actual, {
+    canStopImpl: true,
+    cannotStopCases: false,
+    unknownCapability: true,
+    cancellable: ["pane_impl", "pane_spec"],
+    noCommand: {
+      feedback: "no-command",
+      lines: ["停止 实现 · OpenCode没有发出命令：窗格 pane_cases 没有 stop 能力"],
+    },
+    unavailable: {
+      feedback: "unavailable",
+      lines: [
+        "停止 实现 · OpenCode不可用：attempt.stop is unavailable: run run_1 is owned by process 4242 and there is no cross-process control channel",
+        "运行由另一个进程持有，本窗口没有控制通道；请到发起它的那个窗口停止。",
+      ],
+    },
+    refused: {
+      feedback: "refused",
+      lines: ["取消运行 run_1未被接受（ERR_STALE）：no running attempt for run run_1"],
+    },
+    unknown: {
+      feedback: "refused",
+      lines: [
+        "取消运行 run_1的结果未知：无法确认后端是否已请求停止。",
+        "不要直接重试：先用同一 commandId 重放核验回执。",
+      ],
+    },
+    requested: {
+      feedback: "requested",
+      lines: [
+        "取消运行 run_1已请求（中止 2 个尝试）",
+        "停止是异步的：运行收尾后会显示为“阻塞（用户停止）”，不是失败。",
+      ],
+    },
+  });
+});
