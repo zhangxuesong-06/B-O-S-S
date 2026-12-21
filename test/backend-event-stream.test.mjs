@@ -541,6 +541,10 @@ test("independent_observer_sees_new_frames_before_finish", async () => {
     const runId = started.result.runId;
     assert.equal(serviceA.streams(runId), true);
     assert.equal(serviceB.streams(runId), false);
+    // ownerReachable 只对持有控制句柄的本服务实例为 true；独立服务 B 即使
+    // 同进程也不可停止，界面据此提前置灰而不是提交后才失败。
+    assert.equal((await serviceA.snapshot({ runId })).run.ownerReachable, true);
+    assert.equal((await serviceB.snapshot({ runId })).run.ownerReachable, false);
 
     let observed = null;
     for (let attempt = 0; attempt < 120; attempt += 1) {
@@ -553,6 +557,7 @@ test("independent_observer_sees_new_frames_before_finish", async () => {
     }
     assert.ok(observed, "independent observer must see the pending request before finish");
     assert.equal(observed.run.runId, runId);
+    assert.equal(observed.run.ownerReachable, false);
     assert.equal(observed.requests.length, 1);
     const pendingRef = observed.requests[0].request;
     const key = requestKey(pendingRef);
@@ -584,6 +589,7 @@ test("independent_observer_sees_new_frames_before_finish", async () => {
 
     const finalSnapshot = await serviceB.snapshot({ runId });
     assert.equal(finalSnapshot.run.status, "completed");
+    assert.equal(finalSnapshot.run.ownerReachable, false);
     assert.deepEqual(finalSnapshot.requests, []);
 
     const emitted = eventsA.snapshotBuffer();

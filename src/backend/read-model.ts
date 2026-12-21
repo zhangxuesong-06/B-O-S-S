@@ -70,6 +70,11 @@ export interface SnapshotInput {
   revision?: number;
   /** 时钟。 */
   now?: () => string;
+  /**
+   * 本快照的生产者是否持有该运行的控制句柄（B5/F4）。读模型自身不持有
+   * 句柄；由服务注入，缺省 false（没有证据就不声称可以停止）。
+   */
+  canControlRun?: (run: ProjectRunState) => boolean;
   /** 命令回执；服务层传入，读模型不自己持有。 */
   receipts?: BackendSnapshot["receipts"];
   /**
@@ -155,7 +160,9 @@ export function buildSnapshot(input: SnapshotInput): BackendSnapshot {
     },
     configs: configsWithEvidence(input, selected, terminalRecords),
     graph,
-    run: selected ? runOf(state, selected) : null,
+    run: selected
+      ? runOf(state, selected, input.canControlRun?.(selected) === true)
+      : null,
     runs: Object.values(state.runs).map(listItemOf),
     nodes,
     authorisations,
@@ -356,6 +363,7 @@ const runStatusOf = (status: ProjectRunState["status"]): RunStatus => status;
 const runOf = (
   state: ProjectState,
   run: ProjectRunState,
+  ownerReachable = false,
 ): RunSnapshot => ({
   runId: run.runId,
   graphId: run.graphId,
@@ -381,6 +389,7 @@ const runOf = (
       }
     : null,
   verification: verificationOf(run),
+  ownerReachable,
   reason: run.reason ?? null,
 });
 

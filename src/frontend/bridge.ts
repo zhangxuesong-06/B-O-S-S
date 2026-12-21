@@ -192,6 +192,8 @@ const headerOf = (state: ProjectState, run: ProjectRunState): RunSnapshot => {
     createdAt: run.createdAt,
 
     verification: run.verification ?? null,
+    // 过渡桥接不持有运行的控制句柄：停止入口一律不可达，按 false 给。
+    ownerReachable: false,
     // 团队运行的结果记录原样带给前端展示；展开成匿名对象以满足索引签名。
     team: evidence ?? null,
   };

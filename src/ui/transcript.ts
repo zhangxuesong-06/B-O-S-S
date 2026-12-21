@@ -344,6 +344,8 @@ const emptyRunSnapshot = (): RunSnapshot => ({
   createdAt: "",
   viewPath: null,
   verification: null,
+  // 还没有运行：没有控制句柄可谈，按"不可触达"给，不省略键。
+  ownerReachable: false,
   reason: null,
   team: null,
 });

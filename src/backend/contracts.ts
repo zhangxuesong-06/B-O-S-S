@@ -667,6 +667,11 @@ const assertRun = (value: unknown, path: string): RunSnapshot | null => {
       record.verification === null || record.verification === undefined
         ? null
         : assertVerification(record.verification, `${path}.verification`),
+    // 旧快照可能没有该字段：缺省按 false（无法证明可触达就不声称可停）。
+    ownerReachable:
+      record.ownerReachable === undefined
+        ? false
+        : requiredBoolean(record.ownerReachable, `${path}.ownerReachable`),
     // 失败原因：可以没有（正常运行时为 null），但给了就必须是非空字符串。
     reason:
       record.reason === null || record.reason === undefined
