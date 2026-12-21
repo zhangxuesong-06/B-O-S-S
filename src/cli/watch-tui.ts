@@ -12,7 +12,9 @@
 import { readFile } from "node:fs/promises";
 
 import type { FrontendClient } from "../frontend/client.js";
+import { listApprovals, type ApprovalView, type ManagementAction } from "../ui/management.js";
 import { renderView, type ViewState } from "../ui/transcript.js";
+import { handleKey, initialInputState } from "./dashboard-input.js";
 import {
   fitColumns,
   lineWidth as lineWidthOf,
@@ -33,6 +35,15 @@ export interface ViewSource {
    * 存在"画成"等待窗格"会让用户一直等一个永远不会来的东西。
    */
   notice?(): string | null;
+  /**
+   * 施加一次浏览动作（滚动、搜索、展开、切焦点）。
+   *
+   * 观察器的视图每次从快照重建，所以浏览状态必须由来源自己持有；没有这个
+   * 入口，控制器产生的浏览动作就没有地方落。
+   */
+  browse?(action: ManagementAction): void;
+  /** 当前待决请求，供管理区移动选中项与查看。 */
+  approvals?(): ApprovalView[];
 }
 
 /** 文件来源：读不到（运行尚未写出第一帧）时返回 null。 */
@@ -67,6 +78,12 @@ export function clientViewSource(client: FrontendClient, runId: string): ViewSou
     },
     async read(): Promise<ViewState | null> {
       return client.view;
+    },
+    browse(action: ManagementAction): void {
+      client.browse(action);
+    },
+    approvals(): ApprovalView[] {
+      return listApprovals(client.view);
     },
     close(): void {
       // 客户端的生命周期由创建它的一方负责；这里不关闭它。
@@ -160,6 +177,18 @@ export function snapshotViewSource(client: FrontendClient, runId: string): ViewS
       await pending;
       return last;
     },
+    browse(action: ManagementAction): void {
+      // 观察器自己持有浏览状态：先记下，再改本帧，下一次重载后由 apply 恢复。
+      if (last) capture(last);
+      client.browse(action);
+      if (last) {
+        capture(client.view);
+        last = apply(client.view);
+      }
+    },
+    approvals(): ApprovalView[] {
+      return listApprovals(client.view);
+    },
     close(): void {
       closed = true;
     },
@@ -209,32 +238,96 @@ export const lineWidth = (text: string): number => lineWidthOf(text);
 export const fitLine = (text: string, columns: number): string =>
   fitColumns(text, columns);
 
-export async function watchTui(source: string | ViewSource): Promise<void> {
-  if (!process.stdout.isTTY || !process.stdin.isTTY) {
+/** 终端输入输出；缺省用 `process.stdin` / `process.stdout`。 */
+export interface TuiIo {
+  input: NodeJS.ReadStream & { setRawMode?: (value: boolean) => unknown };
+  output: NodeJS.WriteStream;
+}
+
+/**
+ * 观察器。
+ *
+ * `io` 可注入：测试里改动 `process.stdin`（resume、raw mode、emit）会干扰同
+ * 一个进程里其它测试的发现，实测让 7 条原有测试不再执行。注入后测试用自己
+ * 的流，不碰真实终端。
+ */
+export async function watchTui(
+  source: string | ViewSource,
+  io?: TuiIo,
+): Promise<void> {
+  const out = io?.output ?? process.stdout;
+  const input = io?.input ?? process.stdin;
+  if (!out.isTTY || !input.isTTY) {
     throw new Error("--tui 需要交互式终端");
   }
   const view: ViewSource =
     typeof source === "string" ? fileViewSource(source) : source;
   await view.start();
-  const out = process.stdout;
-  const input = process.stdin;
   let stopped = false;
   const stop = (): void => {
     stopped = true;
   };
+  // 键盘只交给输入控制器：它决定这次按键是退出、切焦点、浏览还是输入文本。
+  // 两处都判按键就会出现"这里 q 退出、那里 q 是文本"的错位。
+  let inputState = initialInputState();
+  /** 控制器要求重绘；下一轮循环立即画。 */
+  let redraw = false;
   const onKey = (chunk: Buffer | string): void => {
     const text = chunk.toString();
-    // 按完整序列判断，不能用 `includes`：
-    // - 方向键、功能键的序列都以 ESC 开头（`\u001b[A`、`\u001b[5~`），
-    //   `includes(ESC)` 会让每按一次方向键就退出，同屏界面没法翻阅；
-    // - `includes("q")` 会让任何含 q 的序列退出。
-    // 退出只认三种：单独的 `q`、Ctrl+C、单独的 Esc。
-    if (text === "q" || text === "\u0003" || text === "\u001b") {
-      stop();
-      return;
+    const context = {
+      focus: lastFocus,
+      activePaneId: lastActivePaneId,
+      approvals: view.approvals?.() ?? [],
+      paneEntryCount: lastEntryCount,
+    };
+    const result = handleKey(inputState, text, context);
+    inputState = result.state;
+    for (const effect of result.effects) {
+      switch (effect.type) {
+        case "quit":
+          stop();
+          return;
+        case "focusToggle":
+          view.browse?.({
+            type: "focus",
+            paneId: lastActivePaneId,
+            focus: lastFocus === "management" ? "transcript" : "management",
+          });
+          redraw = true;
+          break;
+        case "browse":
+          view.browse?.(effect.action);
+          redraw = true;
+          break;
+        case "searchStart":
+        case "searchUpdate":
+        case "searchEnd":
+          if (effect.type === "searchEnd" && effect.query !== null) {
+            view.browse?.({
+              type: "search",
+              paneId: lastActivePaneId,
+              query: effect.query,
+            });
+          }
+          redraw = true;
+          break;
+        case "selectApproval":
+          redraw = true;
+          break;
+        case "activateApproval":
+          // 查看选中待办：当前只把焦点留在管理区，命令由调用方按完整引用发出。
+          redraw = true;
+          break;
+        case "redraw":
+          redraw = true;
+          break;
+      }
     }
-    // 文本输入阶段由输入控制器接管；这里只负责退出键。
   };
+  // 控制器需要知道当前焦点与窗格；每轮绘制前更新。
+  let lastFocus: "transcript" | "management" = "transcript";
+  let lastActivePaneId = "";
+  let lastEntryCount = 0;
   input.setRawMode?.(true);
   input.resume();
   input.on("data", onKey);
@@ -244,6 +337,13 @@ export async function watchTui(source: string | ViewSource): Promise<void> {
     let first = true;
     while (!stopped) {
       const state = await view.read();
+      // 控制器要按当前焦点与窗格分派按键；每轮更新。
+      if (state) {
+        lastFocus = state.focus;
+        lastActivePaneId = state.activePaneId;
+        const active = state.panes.find((pane) => pane.id === state.activePaneId);
+        lastEntryCount = active ? active.entries.length : 0;
+      }
       const columns = Math.max(40, out.columns ?? 120);
       const rows = Math.max(10, out.rows ?? 32);
       const notice = view.notice?.() ?? null;
@@ -266,7 +366,17 @@ export async function watchTui(source: string | ViewSource): Promise<void> {
           .map((line) => fitLine(line, columns))
           .join("\n"),
       );
-      out.write("\nq 退出");
+      // 底部提示跟着模式走：搜索输入里 q 是普通字符，不能提示"q 退出"。
+      const hint =
+        inputState.mode === "search"
+          ? `搜索：${inputState.search}_（Enter 确认，Esc 取消）`
+          : "Tab 切焦点  方向键翻阅  / 搜索  Enter 查看  q 退出";
+      out.write(`\n${hint}`);
+      // 有按键要求重绘时不睡满一轮：用户按键后要立刻看到结果。
+      if (redraw) {
+        redraw = false;
+        continue;
+      }
       await wait(250);
     }
   } finally {

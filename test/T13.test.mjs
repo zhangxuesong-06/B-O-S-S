@@ -5115,3 +5115,77 @@ test("dashboard_input_routes_keys_by_focus_and_never_quits_on_arrows", async () 
     },
   );
 });
+
+test("the_tui_drives_browsing_through_the_input_controller", async () => {
+  // 接线：观察器的按键经控制器落成浏览动作，搜索提交后写进窗格，命令数为 0。
+  // 输入输出用注入的假流：改动 process.stdin 会干扰同进程里其它测试的发现。
+  const { PassThrough } = await import("node:stream");
+  const { watchTui, clientViewSource } = await import("../dist/cli/watch-tui.js");
+  const { FrontendClient } = await import("../dist/frontend/client.js");
+  const transport = fakeTransport(snapshotFixture({ lastSeq: 0 }), []);
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  const input = new PassThrough();
+  input.isTTY = true;
+  let rawAfter = null;
+  input.setRawMode = (value) => { rawAfter = value; return input; };
+  const output = new PassThrough();
+  output.isTTY = true;
+  output.columns = 60;
+  output.rows = 16;
+  output.on("data", () => {});
+
+  const source = clientViewSource(client, "run_1");
+  const running = watchTui(source, { input, output });
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  await pause(120);
+
+  const active = () => client.view.panes.find((p) => p.id === client.view.activePaneId);
+  const DOWN = String.fromCharCode(27) + "[B";
+  const TAB = String.fromCharCode(9);
+  const ENTER = String.fromCharCode(13);
+
+  // 方向键滚动当前窗格；Tab 切到管理区。
+  input.write(DOWN);
+  await pause(80);
+  const scrolled = active()?.scrollOffset;
+  input.write(TAB);
+  await pause(80);
+  const focusAfterTab = client.view.focus;
+
+  // 进入搜索并输入含 q 的词：不退出，提交后写进窗格。
+  input.write("/");
+  await pause(80);
+  for (const ch of ["q", "u", "e", "r", "y"]) {
+    input.write(ch);
+    await pause(40);
+  }
+  input.write(ENTER);
+  await pause(150);
+  const searchAfterCommit = active()?.search;
+
+  input.write("q");
+  await running;
+
+  assert.deepEqual(
+    {
+      scrolled,
+      focusAfterTab,
+      searchAfterCommit,
+      // 没有任何命令被发出：浏览只改本地状态。
+      commandsSent: transport.calls.execute.length,
+      // 退出时归还终端。
+      rawAfter,
+    },
+    {
+      scrolled: 1,
+      focusAfterTab: "management",
+      searchAfterCommit: "query",
+      commandsSent: 0,
+      rawAfter: false,
+    },
+  );
+  await client.close();
+});
