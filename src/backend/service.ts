@@ -34,7 +34,7 @@ import type {
   SnapshotQuery,
 } from "../core/contracts.js";
 import { requestKey } from "../core/validate.js";
-import type { ProjectState } from "../cli/settings.js";
+import type { ProjectRunState, ProjectState } from "../cli/settings.js";
 import {
   dataDirFor,
   loadProjectState,
@@ -143,6 +143,8 @@ export const snapshotSource =
     configs?: () => Promise<import("../core/contracts.js").CapabilitySet[]>;
     /** 终端宿主（Task 7）；给出时选中运行的终端窗格并入快照。 */
     terminalHost?: TerminalHost;
+    /** 运行是否由本服务实例持有控制句柄（B5/F4）。 */
+    canControlRun?: (run: ProjectRunState) => boolean;
   }) => {
   // 修订号按快照源各自计数：两个服务实例共享一个计数器会让双方的
   // expectedRevision 互相干扰。
@@ -189,6 +191,7 @@ export const snapshotSource =
       configs,
       deliveryItems,
       ...(options.terminalHost ? { terminalHost: options.terminalHost } : {}),
+      ...(options.canControlRun ? { canControlRun: options.canControlRun } : {}),
       lastSeq: options.lastSeq?.() ?? 0,
       revision,
       now,
@@ -260,6 +263,8 @@ export class BackendService {
    * 让客户端退回快照轮询。
    */
   #eventRuns = new Set<string>();
+  /** 本实例实际启动且仍在收尾前、持有 copy 控制句柄的运行。 */
+  #ownedRuns = new Set<string>();
   /** 每个运行已发布过的窗格：paneId → 状态和已发过的条目 id。 */
   #paneState = new Map<
     string,
@@ -417,6 +422,11 @@ export class BackendService {
       };
     }
     return this.#events.subscribe(afterSeq, runId);
+  }
+
+  /** 本实例是否持有这次运行的控制句柄（B5/F4 快照 ownerReachable 用）。 */
+  controlsRun(runId: string): boolean {
+    return this.#ownedRuns.has(runId);
   }
 
   /**
@@ -683,11 +693,17 @@ export class BackendService {
       return settled;
     } catch (error) {
       // 命令成立但执行失败：如实说失败与原因，不伪装成完成。
+      const serviceCode =
+        error !== null &&
+        typeof error === "object" &&
+        typeof (error as { serviceCode?: unknown }).serviceCode === "string"
+          ? ((error as { serviceCode: string }).serviceCode)
+          : "ERR_DISPATCH_FAILED";
       const settled = this.#ledger.settle(
         command.commandId,
         "failed",
         error instanceof Error ? error.message : String(error),
-        "ERR_DISPATCH_FAILED",
+        serviceCode,
       );
       this.#persist(settled);
       return settled;
@@ -1026,6 +1042,7 @@ export class BackendService {
               }),
             );
             this.#eventRuns.add(run.runId);
+            this.#ownedRuns.add(run.runId);
             runIdRef.value = run.runId;
             signalStart({ kind: "started", runId: run.runId });
           },
@@ -1065,6 +1082,7 @@ export class BackendService {
           },
         })
           .then(async (finished) => {
+            this.#ownedRuns.delete(finished.runId);
             // 终态事件之前先把最终视图与待决差量补齐：运行已经落盘，这里
             // 从磁盘读最后一次视图，确保独立观察者收到的最后一帧与快照一致。
             let finalState = state;
@@ -1101,6 +1119,7 @@ export class BackendService {
               error instanceof Error ? error.message : String(error);
             const capturedRunId = runIdRef.value;
             if (capturedRunId) {
+              this.#ownedRuns.delete(capturedRunId);
               // 已登记的运行要把终态落盘：只标内存里的 state 不够——服务
               // 命令每次从 project.json 重读；同时失效待决、注销控制器，并
               // 用**这次**运行的 runId 发终态（不能用"同图最近一次运行"，
@@ -1215,8 +1234,33 @@ export class BackendService {
           if (!controller.signal.aborted) controllers.push([key, controller]);
         }
         if (controllers.length === 0) {
-          throw new Error(
-            `no running attempt for run ${runId}; it may have finished already`,
+          const run = state.runs[runId];
+          if (
+            run &&
+            (run.status === "running" || run.status === "awaiting_user") &&
+            run.ownerPid !== undefined &&
+            run.ownerPid !== process.pid
+          ) {
+            if (processAlive(run.ownerPid)) {
+              throw Object.assign(
+                new Error(
+                  `run.cancel is unavailable: run ${runId} is owned by process ${run.ownerPid} and there is no cross-process control channel`,
+                ),
+                { serviceCode: "ERR_RUN_CONTROL_UNAVAILABLE" },
+              );
+            }
+            throw Object.assign(
+              new Error(
+                `run.cancel is unavailable: owner process ${run.ownerPid} of run ${runId} has exited`,
+              ),
+              { serviceCode: "ERR_RUN_OWNER_EXITED" },
+            );
+          }
+          throw Object.assign(
+            new Error(
+              `no running attempt for run ${runId}; it may have finished already`,
+            ),
+            { serviceCode: "ERR_RUN_NOT_RUNNING" },
           );
         }
         for (const [, controller] of controllers) controller.abort();
@@ -1246,22 +1290,34 @@ export class BackendService {
           if (run?.ownerPid !== undefined && run.ownerPid !== process.pid) {
             // 没有属主控制通道时如实说不可用，不能假装已经请求停止。
             if (processAlive(run.ownerPid)) {
-              throw new Error(
+              throw Object.assign(
+              new Error(
                 `attempt.stop is unavailable: run ${runId} is owned by process ${run.ownerPid} and there is no cross-process control channel`,
-              );
+              ),
+              { serviceCode: "ERR_ATTEMPT_CONTROL_UNAVAILABLE" },
+            );
             }
-            throw new Error(
-              `attempt.stop is unavailable: owner process ${run.ownerPid} of run ${runId} has exited; the attempt cannot be stopped`,
+            throw Object.assign(
+              new Error(
+                `attempt.stop is unavailable: owner process ${run.ownerPid} of run ${runId} has exited; the attempt cannot be stopped`,
+              ),
+              { serviceCode: "ERR_ATTEMPT_OWNER_EXITED" },
             );
           }
           const bound = run?.bindings?.[nodeId]?.attemptId;
           if (bound && bound !== attemptId) {
-            throw new Error(
-              `attempt ${attemptId} is no longer current for node ${nodeId} in run ${runId} (current attempt ${bound}); late stop refused`,
+            throw Object.assign(
+              new Error(
+                `attempt ${attemptId} is no longer current for node ${nodeId} in run ${runId} (current attempt ${bound}); late stop refused`,
+              ),
+              { serviceCode: "ERR_ATTEMPT_STALE" },
             );
           }
-          throw new Error(
-            `no running attempt for node ${nodeId} in run ${runId} (attempt ${attemptId}); it may have finished already`,
+          throw Object.assign(
+            new Error(
+              `no running attempt for node ${nodeId} in run ${runId} (attempt ${attemptId}); it may have finished already`,
+            ),
+            { serviceCode: "ERR_ATTEMPT_STALE" },
           );
         }
         controller.abort();
@@ -1753,7 +1809,17 @@ export const createService = (options: {
           ...(options.now ? { now: options.now } : {}),
           statePath: path.join(dataDir, "terminals.json"),
         }));
-  return new BackendService({
+  let service: BackendService | undefined;
+  const snapshot = snapshotSource({
+    root: options.root,
+    dataDir,
+    ...(options.now ? { now: options.now } : {}),
+    ...(events ? { lastSeq: () => events!.lastSeq } : {}),
+    ...(options.configs ? { configs: options.configs } : {}),
+    terminalHost,
+    canControlRun: (run) => service?.controlsRun(run.runId) === true,
+  });
+  service = new BackendService({
     root: options.root,
     dataDir,
     ...(options.now ? { now: options.now } : {}),
@@ -1764,13 +1830,7 @@ export const createService = (options: {
     ...(options.permissionProbe ? { permissionProbe: options.permissionProbe } : {}),
     ...(options.scopeProbe ? { scopeProbe: options.scopeProbe } : {}),
     ...(options.configs ? { configs: options.configs } : {}),
-    snapshot: snapshotSource({
-      root: options.root,
-      dataDir,
-      ...(options.now ? { now: options.now } : {}),
-      ...(events ? { lastSeq: () => events!.lastSeq } : {}),
-      ...(options.configs ? { configs: options.configs } : {}),
-      terminalHost,
-    }),
+    snapshot,
   });
+  return service;
 };

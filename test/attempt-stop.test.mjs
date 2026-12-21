@@ -428,6 +428,7 @@ test("late_stop_cannot_target_new_attempt", async () => {
       },
     });
     assert.equal(late.status, "failed", late.detail ?? "");
+    assert.equal(late.code, "ERR_ATTEMPT_STALE");
     assert.match(late.detail ?? "", /no longer current|late stop/i);
     assert.equal(retryPort.stopped, false, "late stop must not stop the new attempt");
 

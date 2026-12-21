@@ -724,6 +724,12 @@ export interface RunSnapshot {
   /** 宿主组合后的验收结果；尚未执行时为 null。 */
   verification: VerificationSnapshot | null;
   /**
+   * 本服务实例是否持有这次运行的控制句柄，能立即执行 attempt.stop /
+   * run.cancel（B5/F4）。跨进程属主或已收尾的运行为 false：界面据此提前
+   * 置灰停止入口，而不是提交后才知道不可达。
+   */
+  ownerReachable: boolean;
+  /**
    * 运行失败或阻塞的原因，原样显示给用户；正常运行时为 null。
    * 没有这个字段时，界面只能显示"失败"而说不出为什么。
    */

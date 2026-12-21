@@ -1182,7 +1182,7 @@ test("attempt_stop_can_be_issued_before_a_view_exists", async () => {
   // 过校验了（没有 ERR_UNKNOWN_NODE / ERR_PANE_OWNERSHIP）。派发时因为本进程
   // 没有正在跑的控制器而失败，那是预期：这条命令证明的是"能发出去"。
   assert.notEqual(receipt.status, "completed");
-  assert.equal(receipt.code, "ERR_DISPATCH_FAILED", `${receipt.code}: ${receipt.detail}`);
+  assert.equal(receipt.code, "ERR_ATTEMPT_STALE", `${receipt.code}: ${receipt.detail}`);
   assert.match(receipt.detail, /no running attempt for node impl in run run_1/);
 });
 
