@@ -197,6 +197,41 @@ export function describeDraft(
   };
 }
 
+/** 分工三选一。 */
+export type DelegationChoice = "auto" | "required" | "lead-only";
+
+/** 用户在确认页可选的修订动作。 */
+export type AdjustAction =
+  | { kind: "delegation"; delegation: DelegationChoice }
+  | { kind: "goal"; goal: string }
+  | { kind: "scope"; nodeId: string; writeScopes: string[] };
+
+/**
+ * 修订请求体：只带用户改的那一项。
+ *
+ * `revision` 必须是**刚显示给用户的那个版本**：后端按它比对，不一致就拒，
+ * 用户看到的是旧草案而确认的是新图。
+ */
+export function buildUpdate(
+  draft: DraftView,
+  action: AdjustAction,
+): {
+  type: "task.update";
+  graphId: string;
+  revision: number;
+  goal?: string;
+  delegation?: DelegationChoice;
+  changes?: Array<{ nodeId: string; writeScopes: string[] }>;
+} {
+  const base = { type: "task.update" as const, graphId: draft.graphId, revision: draft.revision };
+  if (action.kind === "delegation") return { ...base, delegation: action.delegation };
+  if (action.kind === "goal") return { ...base, goal: action.goal };
+  return { ...base, changes: [{ nodeId: action.nodeId, writeScopes: action.writeScopes }] };
+}
+
+/** 修订后必须重新确认：后端把图打回草稿、版本加一。 */
+export const revisionAfterUpdate = (current: number): number => current + 1;
+
 /**
  * 需不需要用户拍板。
  *

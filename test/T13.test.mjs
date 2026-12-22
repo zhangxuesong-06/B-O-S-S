@@ -5656,3 +5656,132 @@ test("draft_confirm_shows_the_plan_and_rejects_a_foreign_graph", async () => {
     },
   );
 });
+
+test("draft_adjustment_bumps_the_revision_and_confirms_the_shown_one", async () => {
+  // 调整由后端生成新版本；确认必须用**刚显示的那个版本**。
+  // 拿旧 revision 去确认会被后端拒，用户看到的草案与确认的图就不一致了。
+  const { runGoalWizard } = await import("../dist/cli/setup.js");
+  const { buildUpdate, revisionAfterUpdate } = await import("../dist/ui/draft-confirm.js");
+  const base = snapshotFixture();
+  const graphAt = (revision, mode) => ({
+    ...base.graph,
+    graphId: "tg_team",
+    revision,
+    state: "draft",
+    preview: {
+      mode: "team",
+      nodeCount: 2,
+      requiresConfirmation: true,
+      clarifications: [],
+      reasons: [],
+    },
+    delegation: { mode, minimumWorkers: 1, workerNodes: ["implement"], distinctOwners: [] },
+  });
+
+  // 第一次取图给 revision 1；调整后取图给 revision 2。
+  const transport = fakeTransport({ ...base, graph: graphAt(1, "auto") }, []);
+  let snapshotsServed = 0;
+  const inner = transport.execute.bind(transport);
+  transport.execute = async (envelope) => {
+    if (envelope.type === "run.start") {
+      transport.push(
+        backendEvent(6, "run.started", { runId: "run_new", graphId: "tg_team", revision: 2, status: "running" }, { origin: "scheduler", source: "backend" }),
+      );
+      transport.push(
+        backendEvent(7, "run.finished", { runId: "run_new", status: "completed", reason: null }, { origin: "scheduler", source: "backend" }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return inner(envelope);
+  };
+  transport.snapshots = [
+    { ...base, graph: graphAt(1, "auto") },
+    { ...base, graph: graphAt(1, "auto") },
+    { ...base, graph: graphAt(2, "required") },
+  ];
+  transport.setReceipt((envelope) => {
+    if (envelope.type === "task.create") {
+      return {
+        status: "completed",
+        result: {
+          task: {
+            graphId: "tg_team",
+            revision: 1,
+            state: "draft",
+            nodeCount: 2,
+            issues: [],
+            preview: { mode: "team", nodeCount: 2, requiresConfirmation: true, clarifications: [], reasons: [] },
+          },
+          daemonCount: 1,
+        },
+      };
+    }
+    if (envelope.type === "task.update") {
+      return {
+        status: "completed",
+        result: { task: { graphId: "tg_team", revision: 2, state: "draft", hash: null }, daemonCount: 1 },
+      };
+    }
+    if (envelope.type === "task.confirm") {
+      return { status: "completed", result: { plan: { graphId: "tg_team", revision: envelope.payload.revision, hash: "h" } } };
+    }
+    if (envelope.type === "run.start") {
+      return { status: "completed", result: { runId: "run_new", graphId: "tg_team", status: "running", background: true } };
+    }
+    return { status: "rejected", detail: `unexpected ${envelope.type}` };
+  });
+
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  // 第一轮选"调整→改分工→必须委派"，第二轮确认。
+  const answers = [
+    ["确认这张任务图", "a"],
+    ["调整什么", "2"],
+    ["分工方式", "2"],
+    ["确认这张任务图", "y"],
+  ];
+  // 确认问题出现两次：第一轮答 a（调整），第二轮答 y（确认）。
+  let confirmAsks = 0;
+  const prompt = async (question, fallback) => {
+    if (question.includes("确认这张任务图")) {
+      confirmAsks += 1;
+      return confirmAsks === 1 ? "a" : "y";
+    }
+    if (question.includes("调整什么")) return "2";
+    if (question.includes("分工方式")) return "2";
+    return fallback;
+  };
+  const log = console.log;
+  console.log = () => {};
+  try {
+    await runGoalWizard(client, "为 lib/ 增加转换函数", prompt, false, "change-and-verify");
+  } finally {
+    console.log = log;
+  }
+
+  const update = transport.calls.execute.find((e) => e.type === "task.update");
+  const confirm = transport.calls.execute.find((e) => e.type === "task.confirm");
+  await client.close();
+
+  assert.deepEqual(
+    {
+      // 调整带的是刚显示的版本。
+      updateRevision: update?.payload?.revision ?? null,
+      updateDelegation: update?.payload?.delegation ?? null,
+      // 确认用调整后**重新显示**的版本，不是创建时的。
+      confirmRevision: confirm?.payload?.revision ?? null,
+      revisionAfter: revisionAfterUpdate(1),
+      // buildUpdate 只带用户改的那一项。
+      goalOnly: buildUpdate({ graphId: "g", revision: 3, lines: [], requiresConfirmation: true, clarifications: [], blockers: [] }, { kind: "goal", goal: "新目标" }),
+    },
+    {
+      updateRevision: 1,
+      updateDelegation: "required",
+      confirmRevision: 2,
+      revisionAfter: 2,
+      goalOnly: { type: "task.update", graphId: "g", revision: 3, goal: "新目标" },
+    },
+  );
+});

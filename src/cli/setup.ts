@@ -27,7 +27,7 @@ import {
 import { chooseFromList, createKeyReader, keyPickAvailable, type KeyReader } from "./key-pick.js";
 import { discoverModels, type ModelProvider } from "./model-catalog.js";
 import { dataDirFor, loadProjectState } from "./settings.js";
-import { describeDraft } from "../ui/draft-confirm.js";
+import { buildUpdate, describeDraft } from "../ui/draft-confirm.js";
 
 const ask = async (
   rl: ReturnType<typeof createInterface>,
@@ -313,33 +313,72 @@ export async function runGoalWizard(
   const previewTask = task as { preview?: { requiresConfirmation?: boolean } };
   const hintNeedsConfirm = previewTask.preview?.requiresConfirmation === true;
   if (!autoApprove && hintNeedsConfirm) {
-    const snapshot = await client.reload({ graphId });
-    const draft = describeDraft(snapshot, graphId);
-    console.log("");
-    for (const line of draft.lines) console.log(line);
-    // 拿到的图不是刚生成的那张：不能确认，旧运行可能让旧图顶替草案。
-    if (draft.graphId !== graphId) {
-      throw new Error(`任务图对不上：要的是 ${graphId}，拿到的是 ${draft.graphId}`);
-    }
-    if (draft.blockers.length > 0) {
+    // 修订循环：每次调整由后端生成新版本，重新取图再显示；确认用**刚显示的**
+    // 版本。用户看到的草案与确认的图必须一致。
+    let confirmedRevision = revision;
+    for (let round = 0; round < 8; round += 1) {
+      const snapshot = await client.reload({ graphId });
+      const draft = describeDraft(snapshot, graphId);
       console.log("");
-      console.log("有阻塞项，请先补配 Agent、改目标或调整范围后再确认。");
-      return;
+      for (const line of draft.lines) console.log(line);
+      // 拿到的图不是刚生成的那张：不能确认，旧运行可能让旧图顶替草案。
+      if (draft.graphId !== graphId) {
+        throw new Error(`任务图对不上：要的是 ${graphId}，拿到的是 ${draft.graphId}`);
+      }
+      if (draft.blockers.length > 0) {
+        console.log("");
+        console.log("有阻塞项，请先补配 Agent、改目标或调整范围后再确认。");
+        return;
+      }
+      if (draft.clarifications.length > 0) {
+        console.log("");
+        console.log("需要先回答上面的问题；本向导暂不支持在确认页内回答。");
+        return;
+      }
+
+      const answer = (
+        await prompt("确认这张任务图并开始？[y=确认 / a=调整 / N=取消]：", "n")
+      ).trim();
+
+      if (/^y(es)?$/i.test(answer)) {
+        confirmedRevision = draft.revision;
+        break;
+      }
+      if (!/^a(djust)?$/i.test(answer)) {
+        console.log("已取消：任务图保留为草案，没有启动运行。");
+        return;
+      }
+
+      // 调整：改目标或改分工，由后端生成新版本。
+      const what = (
+        await prompt("调整什么？[1=改目标 / 2=改分工 / N=返回]：", "n")
+      ).trim();
+      let update: ReturnType<typeof buildUpdate> | null = null;
+      if (what === "1") {
+        const goalText = (await prompt("新的目标：", goal)).trim();
+        if (goalText) update = buildUpdate(draft, { kind: "goal", goal: goalText });
+      } else if (what === "2") {
+        const mode = (
+          await prompt("分工方式？[1=自动 / 2=必须委派 / 3=仅 Lead]：", "1")
+        ).trim();
+        const delegation =
+          mode === "2" ? "required" : mode === "3" ? "lead-only" : "auto";
+        update = buildUpdate(draft, { kind: "delegation", delegation });
+      }
+      if (!update) {
+        console.log("没有改动：继续显示当前草案。");
+        continue;
+      }
+
+      const updated = await client.send(update);
+      if (updated.status !== "completed") {
+        // 修订被拒（版本过期、分工与独立复核冲突等）：如实说原因，草案原样保留。
+        console.log(`调整未被接受：${updated.detail ?? updated.status}`);
+        continue;
+      }
+      console.log("已生成新版本，请重新审阅。");
     }
-    if (draft.clarifications.length > 0) {
-      console.log("");
-      console.log("需要先回答上面的问题；本向导暂不支持在确认页内回答。");
-      return;
-    }
-    const answer = (
-      await prompt("确认这张任务图并开始？[y/N]：", "n")
-    ).trim();
-    if (!/^y(es)?$/i.test(answer)) {
-      console.log("已取消：任务图保留为草案，没有启动运行。");
-      return;
-    }
-    // 确认用刚显示的图版本：snapshot.revision 与 graph.revision 是两回事。
-    const confirmedRevision = draft.revision;
+
     const confirmed = await client.send({
       type: "task.confirm",
       graphId,

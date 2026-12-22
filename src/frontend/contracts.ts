@@ -106,6 +106,8 @@ export type ClientCommand =
   | { type: "release.audit"; acceptance: string; zip: string | null; out: string | null; commandId?: string }
   | { type: "task.create"; template: TaskTemplate; goal: string; commandId?: string }
   | { type: "task.confirm"; graphId: string; revision: number; commandId?: string }
+  /** 修订草稿：后端据此生成新版本（图打回 draft、revision 加一、hash 清空）。 */
+  | ({ type: "task.update"; commandId?: string } & BackendPayloads["task.update"])
   | {
       type: "run.start";
       graphId: string;
@@ -334,6 +336,20 @@ export function assertCommandRoutable(command: ClientCommand): void {
         throw new Error(`${type}: revision must be an integer`);
       }
       return;
+    case "task.update": {
+      requireText(type, "graphId", command.graphId);
+      if (!Number.isInteger(command.revision)) {
+        throw new Error(`${type}: revision must be an integer`);
+      }
+      // 至少给出一项改动：空更新会被后端拒，在客户端就拦下。
+      const hasGoal = typeof command.goal === "string" && command.goal.length > 0;
+      const hasDelegation = typeof command.delegation === "string";
+      const hasChanges = Array.isArray(command.changes) && command.changes.length > 0;
+      if (!hasGoal && !hasDelegation && !hasChanges) {
+        throw new Error(`${type}: requires at least one of goal, delegation or changes`);
+      }
+      return;
+    }
     case "agent.select":
       requireText(type, "candidateId", command.candidateId);
       if (command.role !== "member" && command.role !== "lead") {
