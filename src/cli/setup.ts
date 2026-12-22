@@ -27,6 +27,7 @@ import {
 import { chooseFromList, createKeyReader, keyPickAvailable, type KeyReader } from "./key-pick.js";
 import { discoverModels, type ModelProvider } from "./model-catalog.js";
 import { dataDirFor, loadProjectState } from "./settings.js";
+import { describeDraft } from "../ui/draft-confirm.js";
 
 const ask = async (
   rl: ReturnType<typeof createInterface>,
@@ -305,11 +306,56 @@ export async function runGoalWizard(
   if (typeof graphId !== "string" || !graphId || typeof revision !== "number") {
     throw new Error(created.detail ?? "task.create did not return a task");
   }
-  const confirmed = await client.send({ type: "task.confirm", graphId, revision });
-  if (confirmed.status !== "completed") {
-    throw new Error(confirmed.detail ?? "task.confirm was refused");
+
+  // 确认页：把草案摊开给人看，旧向导是创建后立刻确认并启动——用户看到的图
+  // 只是通知，不是可审阅的草案。多节点待确认、含澄清或有阻塞项时必须拍板；
+  // 明确的小修改且后端判定可直接开始时保留短路径。
+  const previewTask = task as { preview?: { requiresConfirmation?: boolean } };
+  const hintNeedsConfirm = previewTask.preview?.requiresConfirmation === true;
+  if (!autoApprove && hintNeedsConfirm) {
+    const snapshot = await client.reload({ graphId });
+    const draft = describeDraft(snapshot, graphId);
+    console.log("");
+    for (const line of draft.lines) console.log(line);
+    // 拿到的图不是刚生成的那张：不能确认，旧运行可能让旧图顶替草案。
+    if (draft.graphId !== graphId) {
+      throw new Error(`任务图对不上：要的是 ${graphId}，拿到的是 ${draft.graphId}`);
+    }
+    if (draft.blockers.length > 0) {
+      console.log("");
+      console.log("有阻塞项，请先补配 Agent、改目标或调整范围后再确认。");
+      return;
+    }
+    if (draft.clarifications.length > 0) {
+      console.log("");
+      console.log("需要先回答上面的问题；本向导暂不支持在确认页内回答。");
+      return;
+    }
+    const answer = (
+      await prompt("确认这张任务图并开始？[y/N]：", "n")
+    ).trim();
+    if (!/^y(es)?$/i.test(answer)) {
+      console.log("已取消：任务图保留为草案，没有启动运行。");
+      return;
+    }
+    // 确认用刚显示的图版本：snapshot.revision 与 graph.revision 是两回事。
+    const confirmedRevision = draft.revision;
+    const confirmed = await client.send({
+      type: "task.confirm",
+      graphId,
+      revision: confirmedRevision,
+    });
+    if (confirmed.status !== "completed") {
+      throw new Error(confirmed.detail ?? "task.confirm was refused");
+    }
+    console.log(`任务 ${graphId} 已确认，开始运行…`);
+  } else {
+    const confirmed = await client.send({ type: "task.confirm", graphId, revision });
+    if (confirmed.status !== "completed") {
+      throw new Error(confirmed.detail ?? "task.confirm was refused");
+    }
+    console.log(`任务 ${graphId} 已确认，开始运行…`);
   }
-  console.log(`任务 ${graphId} 已确认，开始运行…`);
 
   const prompter = createDecisionPrompter(client, prompt, autoApprove);
   // 运行中的请求：命令执行期间到达的事件先处理，再由提示器逐个问。

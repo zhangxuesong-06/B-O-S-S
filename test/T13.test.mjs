@@ -5387,3 +5387,272 @@ test("the_tui_management_keys_send_decisions_by_full_reference", async () => {
   );
   await client.close();
 });
+
+test("draft_requires_confirmation_before_team_start", async () => {
+  // 多节点待确认、含澄清或用户取消时，绝不能直接发 run.start。
+  // 旧向导创建后立刻确认并启动——用户看到的图只是通知，不是可审阅的草案。
+  const { runGoalWizard } = await import("../dist/cli/setup.js");
+  const draft = {
+    graphId: "tg_team",
+    revision: 1,
+    state: "draft",
+    nodeCount: 3,
+    issues: [],
+    preview: {
+      mode: "team",
+      nodeCount: 3,
+      requiresConfirmation: true,
+      clarifications: [],
+      reasons: ["目标需要分工"],
+    },
+  };
+  const withTeamGraph = snapshotFixture({
+    graph: { ...snapshotFixture().graph, graphId: "tg_team", revision: 1 },
+  });
+  const runOnce = async (answer) => {
+    const transport = fakeTransport(withTeamGraph, []);
+    const inner = transport.execute.bind(transport);
+    transport.execute = async (envelope) => {
+      if (envelope.type === "run.start") {
+        // 后台运行：起始行与终态都随事件到达，否则 startRun 一直等到超时。
+        transport.push(
+          backendEvent(6, "run.started", { runId: "run_new", graphId: "tg_team", revision: 1, status: "running" }, { origin: "scheduler", source: "backend" }),
+        );
+        transport.push(
+          backendEvent(7, "run.finished", { runId: "run_new", status: "completed", reason: null }, { origin: "scheduler", source: "backend" }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return inner(envelope);
+    };
+    transport.setReceipt((envelope) => {
+      if (envelope.type === "task.create") {
+        return { status: "completed", result: { task: draft, daemonCount: 1 } };
+      }
+      if (envelope.type === "task.confirm") {
+        return { status: "completed", result: { plan: { graphId: "tg_team", revision: 1, hash: "h" } } };
+      }
+      if (envelope.type === "run.start") {
+        return { status: "completed", result: { runId: "run_new", graphId: "tg_team", status: "running", background: true } };
+      }
+      return { status: "rejected", detail: `unexpected ${envelope.type}` };
+    });
+    const client = new FrontendClient(transport);
+    await client.open();
+    transport.deliver();
+    const asked = [];
+    const prompt = async (question, fallback) => {
+      asked.push(question);
+      for (const [needle, value] of answer) {
+        if (question.includes(needle)) return value;
+      }
+      return fallback;
+    };
+    const log = console.log;
+    console.log = () => {};
+    try {
+      await runGoalWizard(client, "为 lib/ 增加转换函数并独立验收", prompt, false, "change-and-verify");
+    } finally {
+      console.log = log;
+    }
+    const types = transport.calls.execute.map((envelope) => envelope.type);
+    await client.close();
+    return { types, askedConfirmation: asked.some((q) => q.includes("确认")) };
+  };
+
+  const cancelled = await runOnce([["确认", "n"]]);
+  const confirmed = await runOnce([["确认", "y"]]);
+
+  assert.deepEqual(
+    {
+      // 取消：不发 run.start，也不发 task.confirm。
+      cancelledTypes: cancelled.types,
+      cancelledAsked: cancelled.askedConfirmation,
+      // 确认：先确认再启动。
+      confirmedTypes: confirmed.types,
+    },
+    {
+      cancelledTypes: ["task.create"],
+      cancelledAsked: true,
+      confirmedTypes: ["task.create", "task.confirm", "run.start"],
+    },
+  );
+});
+
+test("stale_graph_revision_requires_refresh", async () => {
+  // 旧图版本确认会被后端拒；向导必须保留原需求与最新草案，不能拿旧 revision 去跑。
+  const { runGoalWizard } = await import("../dist/cli/setup.js");
+  const withStaleGraph = snapshotFixture({
+    graph: { ...snapshotFixture().graph, graphId: "tg_stale", revision: 2 },
+  });
+  const transport = fakeTransport(withStaleGraph, []);
+  transport.setReceipt((envelope) => {
+    if (envelope.type === "task.create") {
+      return {
+        status: "completed",
+        result: {
+          task: {
+            graphId: "tg_stale",
+            revision: 2,
+            state: "draft",
+            nodeCount: 2,
+            issues: [],
+            preview: { mode: "team", nodeCount: 2, requiresConfirmation: true, clarifications: [], reasons: [] },
+          },
+          daemonCount: 1,
+        },
+      };
+    }
+    if (envelope.type === "task.confirm") {
+      // 后端说这个 revision 已经过期。
+      return { status: "failed", code: "ERR_DISPATCH_FAILED", detail: "revision 2 is stale; current is 3" };
+    }
+    return { status: "rejected", detail: `unexpected ${envelope.type}` };
+  });
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  const asked = [];
+  const prompt = async (question, fallback) => {
+    asked.push(question);
+    return question.includes("确认") ? "y" : fallback;
+  };
+  const log = console.log;
+  console.log = () => {};
+  let thrown = null;
+  try {
+    await runGoalWizard(client, "整理下载文件", prompt, false, "change-and-verify");
+  } catch (error) {
+    thrown = error instanceof Error ? error.message : String(error);
+  } finally {
+    console.log = log;
+  }
+  const types = transport.calls.execute.map((envelope) => envelope.type);
+  const confirm = transport.calls.execute.find((e) => e.type === "task.confirm");
+  await client.close();
+
+  assert.deepEqual(
+    {
+      // 确认被拒后绝不能启动。
+      noRunStart: !types.includes("run.start"),
+      // 确认带的是后端刚给的 revision，不是别的。
+      confirmRevision: confirm?.payload?.revision ?? null,
+      // 失败原因要带得出来。
+      thrown,
+    },
+    {
+      noRunStart: true,
+      confirmRevision: 2,
+      thrown: "revision 2 is stale; current is 3",
+    },
+  );
+});
+
+test("draft_confirm_shows_the_plan_and_rejects_a_foreign_graph", async () => {
+  // 确认页要把建议人数、理由、角色与配置、范围、审批、依赖、交付物、验收摊开；
+  // 选图查询拿回旧图时必须拒绝，不能让用户确认一张不是刚生成的图。
+  const { describeDraft } = await import("../dist/ui/draft-confirm.js");
+  const base = snapshotFixture();
+  const teamGraph = {
+    ...base.graph,
+    graphId: "tg_team",
+    revision: 3,
+    objective: "为 lib/ 增加转换函数并独立验收",
+    state: "draft",
+    nodes: [
+      {
+        nodeId: "spec",
+        title: "约定",
+        role: "analysis",
+        readScopes: ["."],
+        writeScopes: [],
+        outputs: ["输入格式与示例"],
+        acceptance: ["格式已发给两名成员"],
+        approvalOperations: [],
+      },
+      {
+        nodeId: "implement",
+        title: "实现",
+        role: "implementation",
+        readScopes: ["lib/"],
+        writeScopes: ["lib/"],
+        outputs: ["lib/convert.js"],
+        acceptance: ["转换函数通过用例"],
+        approvalOperations: ["write"],
+        allowFileApproval: true,
+        suggestedConfig: {
+          configId: "cfg_opencode",
+          agentId: "cand_opencode",
+          product: "OpenCode",
+          model: "magpie/m",
+        },
+      },
+      {
+        nodeId: "cases",
+        title: "独立测试",
+        role: "test-author",
+        readScopes: ["lib/", "checks/"],
+        writeScopes: ["checks/"],
+        outputs: ["checks/convert.test.cjs"],
+        acceptance: ["用例覆盖边界"],
+      },
+    ],
+    edges: [
+      { from: "spec", to: "implement", kind: "depends_on" },
+      { from: "implement", to: "cases", kind: "provides" },
+    ],
+    preview: {
+      mode: "team",
+      nodeCount: 3,
+      requiresConfirmation: true,
+      clarifications: [],
+      reasons: ["目标需要分工", "指令要求独立复核"],
+    },
+    delegation: { mode: "required", minimumWorkers: 2, workerNodes: ["implement", "cases"], distinctOwners: [] },
+    finalAcceptance: { mode: "user", requiredEvidence: ["差异可审阅"] },
+    requiresIndependentReview: true,
+  };
+  const snapshot = { ...base, graph: teamGraph };
+  const draft = describeDraft(snapshot, "tg_team");
+  const text = draft.lines.join("\n");
+
+  assert.deepEqual(
+    {
+      graphId: draft.graphId,
+      revision: draft.revision,
+      requiresConfirmation: draft.requiresConfirmation,
+      headcount: text.includes("建议人数：3 个节点（team）"),
+      reasons: text.includes("目标需要分工；指令要求独立复核"),
+      delegation: text.includes("分工：required，最少 2 个成员（implement、cases）"),
+      independentReview: text.includes("需要独立复核"),
+      // 节点详情：范围、配置、审批、依赖、交付物、验收。
+      scope: text.includes("可写 lib/"),
+      config: text.includes("配置：OpenCode · magpie/m（cand_opencode）"),
+      approval: text.includes("审批：write（含文件许可）"),
+      dependency: text.includes("依赖：spec  交付物：lib/convert.js"),
+      acceptance: text.includes("验收：转换函数通过用例"),
+      chain: text.includes("spec → implement（等待上游）"),
+      finalAcceptance: text.includes("验收方式：用户验收（差异可审阅）"),
+      // 旧图顶替草案：必须拒绝。
+      foreign: describeDraft(snapshot, "tg_other").blockers,
+    },
+    {
+      graphId: "tg_team",
+      revision: 3,
+      requiresConfirmation: true,
+      headcount: true,
+      reasons: true,
+      delegation: true,
+      independentReview: true,
+      scope: true,
+      config: true,
+      approval: true,
+      dependency: true,
+      acceptance: true,
+      chain: true,
+      finalAcceptance: true,
+      foreign: ["拿到的图不是刚生成的草案"],
+    },
+  );
+});
