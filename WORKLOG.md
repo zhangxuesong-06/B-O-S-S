@@ -40,6 +40,12 @@
 
 ## 工作记录
 
+### 2026-12-24 — P0 路线 A Codex 生产适配器与真实规划冒烟（`da650d7`）
+
+- **Codex 路线 A**：新增 `src/adapters/codex-server.ts`，`BOSS_CODEX_TRANSPORT=server` 时 `configFor` 选 `transport:"codex-server"`、`portFor` 走 `CodexServerPort`；每个尝试启动本机 `codex app-server --listen ws://127.0.0.1:<port> --ws-auth capability-token --ws-token-file <临时>`，等待 `/readyz`、用 Bearer token 建立 `WebSocketJsonRpcTransport`，复用既有 `CodexPort` 的 thread/turn/审批语义（配合 `306c61e` 的 method-specific approval 响应）；`RuntimeSession.nativeAttach` 给 `codex resume <thread> --remote ws://... --remote-auth-token-env BOSS_CODEX_TOKEN --no-alt-screen`，凭据仅内存/临时目录；`stop` 关 WS、杀 server、清理临时目录。隔离 `CODEX_HOME` 真实 Codex 0.180.0-alpha.5.1 实测 start 685ms 得真实 thread `01a2a726-cbf4-7b41-a7fa-90496679f0be`，stop 正常；`T04` 审批响应形状测试通过。注意 Codex 模型调用受提供方限额（usageLimitExceeded），未追加额度，live 回合/受管 TUI 全链路待复测。
+- **真实 Lead 规划生产冒烟**：`createTask` 无注入 planner、选定 OpenCode Agent 走 `OpenCodeServerPort` 真实受限规划；本机 qwen 返回含重复 candidate id `c1` 的非法提案，宿主拒绝并降级 `source:"fallback"` + `leadError:"duplicate candidate id: c1"`，保留可编辑草稿、无执行/文件改动；证据 `E:/boss-backups/p0-evidence-2026-12-24/opencode/lead-planning-fallback.json`。有效真实提案样例见 `docs/fixtures/lead-proposal-real-2026-12-24.json`。
+- **测试**：`p0-native-terminal` 新增 `server_transport_switches_select_the_route_a_adapters`，2 项通过；交接 `docs/TO-FRONTEND-2026-12-24d.md`。
+
 ### 2026-12-24 — P0 路线 A OpenCode 生产接入与受管原生 TUI（`200dd32`）
 
 - **适配器**：新增 `src/adapters/opencode-server.ts`（`OpenCodeServerPort`）。进程开关 `BOSS_OPENCODE_TRANSPORT=server` 时 `configFor` 把 OpenCode 的 transport 设为 `opencode-server`，`portFor` 路由到该适配器；启动 `opencode serve` 临时端口、解析 stdout 密码（HTTP Basic），`POST /api/session` 后 `GET` 复核真实会话目录；`/api/session/{id}/prompt`（唯一消息 id）、`/api/event` SSE 归一为 `message.delta`/`tool.update`/`permission.request`（引用绑定 `Permission.Request.id`）、permission reply（approve→once/deny→reject）、`session/interrupt`、`resume` 仅恢复已存在会话（缺失即报错不隐式新建）。`RuntimeSession.nativeAttach` 只存内存。
