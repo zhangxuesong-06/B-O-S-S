@@ -82,17 +82,20 @@ test("lead_refuses_dag", () => {
   );
   assert.throws(() => confirm(refused.graph, 1), /error|独立|graph/i);
 
-  // “整理下载”不能由 Lead 自行解释为移动文件。
+  // 目标文本不再映射到固定问题/动作：没有 Lead 提案时生成零问题的模板草稿；
+  // 真正的问题、候选方案和推荐理由由规划会话（Lead）动态给出。
   const ambiguous = draftPlan(
     { text: "帮我自动整理下载文件" },
     facts,
     preferences,
   );
-  assert.ok(
+  assert.equal(
     ambiguous.issues.some((issue) => issue.code === "NEEDS_USER_DECISION"),
+    false,
   );
-  assert.equal(ambiguous.preview.clarifications.length, 1);
-  assert.throws(() => confirm(ambiguous.graph, 1));
+  assert.deepEqual(ambiguous.preview.questions, []);
+  assert.equal(ambiguous.preview.clarifications.length, 0);
+  assert.equal(confirm(ambiguous.graph, 1).revision, 1);
 
   // 三条样例预览都能生成可编辑图。
   const literature = draftPlan(

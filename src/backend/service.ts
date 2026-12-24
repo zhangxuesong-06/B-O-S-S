@@ -76,6 +76,7 @@ import { buildSnapshot, readDeliveryItems, readRunView } from "./read-model.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { processAlive, reconcileRuns } from "./recovery.js";
 import { loadCapabilityAssessments } from "./capability-evidence.js";
+import type { LeadPlanner } from "../planning/graph.js";
 import type { TerminalHost, TerminalPaneRecord } from "../terminal/contracts.js";
 import type { ViewState } from "../ui/transcript.js";
 import { ConPtyTerminalHost } from "../terminal/host.js";
@@ -232,6 +233,8 @@ export interface ServiceOptions extends Partial<ServiceDeps> {
   scopeProbe?: import("../cli/tasks.js").RunTaskOptions["scopeProbe"];
   /** 能力评估；缺省从项目数据目录读取能力证据。 */
   configs?: () => Promise<CapabilitySet[]>;
+  /** 测试/集成注入的 Lead 动态规划器（P1）。 */
+  planner?: LeadPlanner;
 }
 
 /**
@@ -255,6 +258,7 @@ export class BackendService {
   readonly #permissionProbe: ServiceOptions["permissionProbe"];
   readonly #scopeProbe: ServiceOptions["scopeProbe"];
   readonly #configs: ServiceOptions["configs"];
+  readonly #planner: ServiceOptions["planner"];
   /**
    * 本通道实际启动过、且事件会持续推给订阅者的运行编号。
    *
@@ -335,6 +339,7 @@ export class BackendService {
     this.#permissionProbe = options.permissionProbe;
     this.#scopeProbe = options.scopeProbe;
     this.#configs = options.configs;
+    this.#planner = options.planner;
   }
 
   /** 把一条已登记的回执写盘（没有保存目录时什么也不做）。 */
@@ -921,14 +926,21 @@ export class BackendService {
             | "change-and-verify"
             | "auto",
           text("goal"),
-          typeof payload.delegation === "string"
-            ? {
-                delegation: payload.delegation as
-                  | "auto"
-                  | "required"
-                  | "lead-only",
-              }
-            : {},
+          {
+            ...(typeof payload.delegation === "string"
+              ? {
+                  delegation: payload.delegation as
+                    | "auto"
+                    | "required"
+                    | "lead-only",
+                }
+              : {}),
+            ...(typeof payload.businessGoal === "string"
+              ? { businessGoal: payload.businessGoal }
+              : {}),
+            ...(this.#planner ? { planner: this.#planner } : {}),
+            ...(this.#runPortFactory ? { portFactory: this.#runPortFactory } : {}),
+          },
         );
         return {
           // 客户端读 `result.task.graphId` / `.revision` / `.state`（向导）
@@ -973,6 +985,18 @@ export class BackendService {
                 }>,
               }
             : {}),
+          ...(Array.isArray(payload.answers)
+            ? {
+                answers: payload.answers as Array<{
+                  questionId: string;
+                  optionId?: string | null;
+                  text?: string | null;
+                }>,
+              }
+            : {}),
+        }, {
+          ...(this.#planner ? { planner: this.#planner } : {}),
+          ...(this.#runPortFactory ? { portFactory: this.#runPortFactory } : {}),
         });
         return {
           result: { task: updated, daemonCount: 1 },
@@ -1788,6 +1812,8 @@ export const createService = (options: {
   permissionProbe?: import("../cli/tasks.js").RunTaskOptions["permissionProbe"];
   /** 测试/集成注入的写边界探测；生产不传（真实探测）。 */
   scopeProbe?: import("../cli/tasks.js").RunTaskOptions["scopeProbe"];
+  /** 测试/集成注入的 Lead 动态规划器（P1）；生产不传走选定 Lead 运行时。 */
+  planner?: LeadPlanner;
   now?: () => string;
 }): BackendService => {
   const events =
@@ -1830,6 +1856,7 @@ export const createService = (options: {
     ...(options.permissionProbe ? { permissionProbe: options.permissionProbe } : {}),
     ...(options.scopeProbe ? { scopeProbe: options.scopeProbe } : {}),
     ...(options.configs ? { configs: options.configs } : {}),
+    ...(options.planner ? { planner: options.planner } : {}),
     snapshot,
   });
   return service;
