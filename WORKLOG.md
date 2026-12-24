@@ -40,6 +40,12 @@
 
 ## 工作记录
 
+### 2026-12-24 — P2 阶段汇总与后端全量回归
+
+- **全量回归**：`npm test`（pretest 强制 `npm run build`）**401 项：386 通过 / 0 失败 / 15 跳过，退出码 0**；日志 `E:/boss-test-tmp/p2-full-regression-2026-12-24.log`。覆盖 T09/T28/后端服务/派发/读模型/回执及所有既有套件。
+- **交接**：`docs/TO-FRONTEND-2026-12-24g.md` 汇总 P0/P1 交付、P2 批次状态、真实 CLI/模型证据索引、屏幕增量待确认项与未实现命令清单。`SendToSession` 仍返回 `proto.sessionNotFound`，文档为本轮交接通道。
+- **未变**：`artifact.preview`、`verification.run`、`run.pause/resume/retry`、`attempt.retry`、`member.send/input.enable/revoke` 仍如实报未实现；Codex 更强模型回合受提供方限额，未追加额度。
+
 ### 2026-12-24 — P0 OpenCode 路线 A 断线重连 REST 对账
 
 - **适配器**：`OpenCodeServerPort.resume` 在重建 server 并校验同一 session 后，先接 SSE，再 `GET message?limit=20&order=desc` 恢复最近助手文本到 `collect().finalText`（不把历史重新合成 delta 事件），`GET permission` 把仍待处理的许可按真实 permission id 重投影为 `permission.request`（`seenPermissions` 去重 REST/SSE 重复，不复活已处理许可）；404 缺失会话明确拒绝且不新建；对账失败只记录内部 stderr，不阻断连接。
