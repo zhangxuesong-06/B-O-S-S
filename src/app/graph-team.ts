@@ -58,6 +58,8 @@ export interface GraphTeamOptions {
   ) => void | Promise<void>;
   /** 每次视图帧写入后回调（B4：供服务端发布窗格/条目事件）。 */
   onView?: (view: ViewState) => void | Promise<void>;
+  onSession?: Parameters<typeof runSoloAgent>[0]["onSession"];
+  onSessionEnd?: Parameters<typeof runSoloAgent>[0]["onSessionEnd"];
   /**
    * 登记某个节点的中止控制器。
    *
@@ -386,6 +388,8 @@ export async function runGraphTeam(
         },
         timeoutMs: options.timeoutMs,
         portFactory: options.portFactory,
+        ...(options.onSession ? { onSession: options.onSession } : {}),
+        ...(options.onSessionEnd ? { onSessionEnd: options.onSessionEnd } : {}),
         abort: controller.signal,
       });
     } finally {

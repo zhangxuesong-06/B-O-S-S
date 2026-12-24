@@ -253,6 +253,8 @@ export class BackendService {
   readonly #receipts: ReceiptStore | null;
   readonly #events: EventStream | undefined;
   readonly #terminalHost: TerminalHost | undefined;
+  /** 原生适配器会话 → 受管原生 TUI 终端会话（内存；不把凭据写进状态）。 */
+  readonly #nativeTerminals = new Map<string, string>();
   readonly #runPortFactory: ServiceOptions["runPortFactory"];
   readonly #discoverCandidates: ServiceOptions["discoverCandidates"];
   readonly #permissionProbe: ServiceOptions["permissionProbe"];
@@ -1056,6 +1058,44 @@ export class BackendService {
           ...(this.#runPortFactory ? { portFactory: this.#runPortFactory } : {}),
           ...(this.#permissionProbe ? { permissionProbe: this.#permissionProbe } : {}),
           ...(this.#scopeProbe ? { scopeProbe: this.#scopeProbe } : {}),
+          onSession: async (session) => {
+            // P0 路线 A：同一真实会话的原生 TUI 由受管终端宿主启动；只把
+            // 启动参数放在内存 spec，不出现在快照或 terminals.json 中。
+            const attach = session.nativeAttach;
+            if (!attach || !this.#terminalHost) return;
+            const terminalSessionId = `${session.sessionId}_native`;
+            try {
+              await this.#terminalHost.create({
+                sessionId: terminalSessionId,
+                route: { ...session.route, sessionId: terminalSessionId },
+                paneId: `pane_${session.route.nodeId}_native`,
+                configId: session.configId,
+                product: attach.product ?? "Agent",
+                role: "terminal",
+                executable: attach.executable,
+                argv: [...attach.argv],
+                cwd: attach.cwd,
+                ...(attach.env ? { env: { ...attach.env } } : {}),
+                columns: 120,
+                rows: 32,
+              });
+              this.#nativeTerminals.set(session.sessionId, terminalSessionId);
+            } catch {
+              // 原生 TUI 窗格启动失败不影响结构化会话本身。
+            }
+          },
+          onSessionEnd: async (session) => {
+            const terminalSessionId = this.#nativeTerminals.get(session.sessionId);
+            if (!terminalSessionId) return;
+            this.#nativeTerminals.delete(session.sessionId);
+            try {
+              if (this.#terminalHost?.panes().some((pane) => pane.sessionId === terminalSessionId)) {
+                await this.#terminalHost.stop(terminalSessionId);
+              }
+            } catch {
+              // 已退出/已清理。
+            }
+          },
           onStarted: (run) => {
             events?.appendOne(
               runEvent("run.started", projectId, {
