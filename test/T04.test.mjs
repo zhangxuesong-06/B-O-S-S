@@ -333,3 +333,63 @@ test("codex_live_roundtrip", (t) => {
     ),
   );
 });
+
+test("codex_approval_response_shape_follows_method", async () => {
+  const cases = [
+    {
+      method: "item/fileChange/requestApproval",
+      params: { threadId: "thr_x", turnId: "turn_x", itemId: "item_x" },
+      approve: { decision: "accept" },
+      deny: { decision: "decline" },
+    },
+    {
+      method: "execCommandApproval",
+      params: {
+        conversationId: "thr_x",
+        callId: "call_x",
+        command: ["echo", "x"],
+        cwd: "C:/work",
+      },
+      approve: { decision: "approved" },
+      deny: { decision: "abort" },
+    },
+    {
+      method: "item/permissions/requestApproval",
+      params: {
+        threadId: "thr_x",
+        turnId: "turn_x",
+        itemId: "item_x",
+        cwd: "C:/work",
+        permissions: { fileSystem: { read: ["C:/work"] }, network: { enabled: true } },
+      },
+      approve: {
+        permissions: { fileSystem: { read: ["C:/work"] }, network: { enabled: true } },
+      },
+      deny: { permissions: { fileSystem: null, network: null }, scope: "turn" },
+    },
+  ];
+  for (const [index, item] of cases.entries()) {
+    for (const approve of [true, false]) {
+      const fake = new FakeJsonRpcTransport(`shape_${index}_${approve}`);
+      const port = codexPort(config, { transportFactory: () => fake });
+      const session = await port.start(contextFor(`sess_shape_${index}`, `att_shape_${index}`));
+      const pending = fake.emitServerRequest(9, item.method, {
+        ...item.params,
+        threadId: session.nativeSessionId,
+      });
+      // 旧版 execCommandApproval 的 params 用 conversationId；threadId 覆盖仅为
+      // 让 fixture 与线程一致，响应形状判断只看 method。
+      const event = await nextEvent(port.events(session), `approval ${item.method}`);
+      assert.equal(event.kind, "permission.request");
+      const delivered = await port.send(session, {
+        kind: "decision",
+        sessionId: session.sessionId,
+        decision: approve ? "approve" : "deny",
+        request: event.payload.requestRef,
+      });
+      assert.equal(delivered.state, "delivered");
+      assert.deepEqual(await pending, approve ? item.approve : item.deny);
+      await port.stop(session);
+    }
+  }
+});
