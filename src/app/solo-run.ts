@@ -24,6 +24,7 @@ import { acpPort } from "../adapters/acp.js";
 import { codexPort } from "../adapters/codex.js";
 import { commandPort } from "../adapters/command.js";
 import { openCodeServerPort } from "../adapters/opencode-server.js";
+import { codexServerPort } from "../adapters/codex-server.js";
 import type {
   LaunchConfig,
   RequestRef,
@@ -48,7 +49,7 @@ export interface SelectedAgent {
   product: string;
   executable: string;
   argv: string[];
-  transport: "acp" | "app-server" | "command" | "opencode-server";
+  transport: "acp" | "app-server" | "command" | "opencode-server" | "codex-server";
   version: string | null;
   profile: string;
   identityHash: string;
@@ -262,7 +263,11 @@ export const configFor = (agent: SelectedAgent): LaunchConfig => ({
     (process.env.BOSS_OPENCODE_TRANSPORT === "server" ||
       agent.transport === "opencode-server")
       ? "opencode-server"
-      : agent.transport,
+      : /codex/i.test(agent.product) &&
+          (process.env.BOSS_CODEX_TRANSPORT === "server" ||
+            agent.transport === "codex-server")
+        ? "codex-server"
+        : agent.transport,
   requestedModel: agent.requestedModel ?? null,
   ...(agent.product && /opencode/i.test(agent.product)
     ? { env: { OPENCODE_DISABLE_MODELS_FETCH: "1" } }
@@ -282,7 +287,9 @@ export const portFor = (config: LaunchConfig, factory?: (c: LaunchConfig) => Run
       ? codexPort(config)
       : config.transport === "opencode-server"
         ? openCodeServerPort(config)
-        : commandPort(config));
+        : config.transport === "codex-server"
+          ? codexServerPort(config)
+          : commandPort(config));
 
 /** 复制项目到运行目录，跳过应用数据与运行目录本身。 */
 async function copyBase(

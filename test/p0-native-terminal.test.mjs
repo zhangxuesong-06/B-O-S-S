@@ -219,3 +219,33 @@ test("service_launches_and_stops_managed_native_tui_without_leaking_env", async 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("server_transport_switches_select_the_route_a_adapters", async () => {
+  const { configFor, portFor } = await import("../dist/app/solo-run.js");
+  const previousOc = process.env.BOSS_OPENCODE_TRANSPORT;
+  const previousCx = process.env.BOSS_CODEX_TRANSPORT;
+  process.env.BOSS_OPENCODE_TRANSPORT = "server";
+  process.env.BOSS_CODEX_TRANSPORT = "server";
+  try {
+    const base = {
+      candidateId: "cand_route",
+      executable: process.execPath,
+      argv: ["acp"],
+      version: "test",
+      profile: "default",
+      identityHash: "hash_route",
+      selectedAt: new Date().toISOString(),
+    };
+    const oc = configFor({ ...base, product: "OpenCode", transport: "acp" });
+    assert.equal(oc.transport, "opencode-server");
+    assert.equal(portFor(oc).constructor.name, "OpenCodeServerPort");
+    const cx = configFor({ ...base, product: "Codex", transport: "app-server", argv: ["app-server"] });
+    assert.equal(cx.transport, "codex-server");
+    assert.equal(portFor(cx).constructor.name, "CodexServerPort");
+  } finally {
+    if (previousOc === undefined) delete process.env.BOSS_OPENCODE_TRANSPORT;
+    else process.env.BOSS_OPENCODE_TRANSPORT = previousOc;
+    if (previousCx === undefined) delete process.env.BOSS_CODEX_TRANSPORT;
+    else process.env.BOSS_CODEX_TRANSPORT = previousCx;
+  }
+});
