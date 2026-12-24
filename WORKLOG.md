@@ -40,6 +40,12 @@
 
 ## 工作记录
 
+### 2026-12-24 — P0 OpenCode 路线 A 断线重连 REST 对账
+
+- **适配器**：`OpenCodeServerPort.resume` 在重建 server 并校验同一 session 后，先接 SSE，再 `GET message?limit=20&order=desc` 恢复最近助手文本到 `collect().finalText`（不把历史重新合成 delta 事件），`GET permission` 把仍待处理的许可按真实 permission id 重投影为 `permission.request`（`seenPermissions` 去重 REST/SSE 重复，不复活已处理许可）；404 缺失会话明确拒绝且不新建；对账失败只记录内部 stderr，不阻断连接。
+- **测试**：新增 `test/p0-opencode-server.test.mjs`（2 项）+ `test/fixtures/opencode-server-fake.mjs`（真 HTTP/SSE 假服务），验证同 ID 校验、历史+实时文本、permission 去重、无 `POST /api/session`/prompt、缺失会话拒绝；`p0-opencode-server` 2/2 通过。
+- **真实实测**：隔离 XDG 下真实 OpenCode 2.5.1 `start→stop→resume` 同 ID `ses_d58ca5f50ffe4ePNO73ceEKK5k`（312ms/328ms，无模型调用）；复制含历史数据后 `resume` 恢复 `ses_d59af9eb8ffedRiVgJSlig4cBT` 的助手最终文本 `"Great! Your new file ..."`；不存在 ID 被拒。证据 `E:/boss-backups/p0-evidence-2026-12-24/opencode/resume-real-adapter.json`、`resume-history-real-adapter.json`。交接 `docs/TO-FRONTEND-2026-12-24f.md`。限制：SSE 无游标，重连窗口内的逐条 delta 不做回放。
+
 ### 2026-12-24 — P0 终端屏幕富快照增量（光标/样式格/主屏历史）
 
 - **契约**：`ScreenBuffer` 增加可选增量字段 `cursor {row,col,visible}`、`cells`（`ScreenCell`：text/width=2/fg/bg/bold/dim/italic/underline/inverse/strike）、`scrollback`；旧 `columns/rows/lines/alternateScreen` 完全保留。`assertScreen` 校验光标范围、`cells` 行列 = rows×columns、`width` 只允许 2、样式布尔与颜色可选。

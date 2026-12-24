@@ -69,6 +69,7 @@ interface ServerState {
   auth: string;
   aborts: AbortController;
   pendingSends: PendingSend[];
+  seenPermissions: Set<string>;
   finalText: string;
   stderr: string;
   stopping: boolean;
@@ -164,7 +165,21 @@ export class OpenCodeServerPort implements RuntimePort {
   async #openResumed(context: StartContext, nativeRef: string): Promise<RuntimeSession> {
     const state = await this.#openServer(context, nativeRef);
     try {
-      const verified = await this.#api(state, "GET", `/api/session/${encodeURIComponent(nativeRef)}`);
+      let verified: unknown;
+      try {
+        verified = await this.#api(state, "GET", `/api/session/${encodeURIComponent(nativeRef)}`);
+      } catch (error) {
+        const status =
+          error !== null && typeof error === "object"
+            ? (error as { status?: unknown }).status
+            : undefined;
+        if (status === 404) {
+          throw new Error(
+            `OpenCode session ${nativeRef} does not exist; refusing to create a new one implicitly`,
+          );
+        }
+        throw error;
+      }
       const data = isRecord(verified) && isRecord(verified.data) ? verified.data : null;
       if (!data || data.id !== nativeRef) {
         throw new Error(`OpenCode session ${nativeRef} does not exist; refusing to create a new one implicitly`);
@@ -179,7 +194,10 @@ export class OpenCodeServerPort implements RuntimePort {
       state.session.nativeSessionId = nativeRef;
       state.session.state = "running";
       this.#states.set(context.route.sessionId, state);
+      // 重连时先接上实时 SSE，再做 REST 对账；对账只补齐历史与未决请求，
+      // 不把整段历史合成新消息事件（避免前端重复追加）。
       void this.#consumeSse(state, context.route);
+      await this.#reconcileResumed(state, nativeRef);
       state.session.nativeAttach = {
         executable: this.#config.executable,
         argv: ["--server", state.baseUrl, "--session", nativeRef],
@@ -192,6 +210,122 @@ export class OpenCodeServerPort implements RuntimePort {
       await this.#stopChild(state);
       throw error;
     }
+  }
+
+  /**
+   * 重连后的 REST 对账：SSE 没有 Last-Event-ID，无法只靠流恢复。
+   * - message 历史恢复最近助手文本（供 collect/交付），不把整段历史合成新 delta；
+   * - permission 列表恢复未决原生请求（按 permission id 去重）；已处理的请求不会
+   *   出现在列表中，因此不会复活旧许可。
+   */
+  async #reconcileResumed(state: ServerState, nativeRef: string): Promise<void> {
+    const sessionId = encodeURIComponent(nativeRef);
+    try {
+      const messagesResponse = await this.#api(
+        state,
+        "GET",
+        `/api/session/${sessionId}/message?limit=20&order=desc`,
+      );
+      const messages =
+        isRecord(messagesResponse) && Array.isArray(messagesResponse.data)
+          ? messagesResponse.data
+          : [];
+      let historyText = "";
+      for (const item of messages) {
+        if (
+          !isRecord(item) ||
+          item.type !== "assistant" ||
+          !Array.isArray(item.content)
+        ) {
+          continue;
+        }
+        const text = item.content
+          .filter(isRecord)
+          .filter((part) => part.type === "text" && typeof part.text === "string")
+          .map((part) => (part as { text: string }).text)
+          .join("");
+        if (text) {
+          historyText = text;
+          break;
+        }
+      }
+      if (historyText) {
+        state.finalText = state.finalText
+          ? `${historyText}${state.finalText}`
+          : historyText;
+      }
+    } catch (error) {
+      if (!state.stopping) {
+        state.stderr += `\nreconcile messages: ${error instanceof Error ? error.message : String(error)}`;
+      }
+    }
+    try {
+      const permissionsResponse = await this.#api(
+        state,
+        "GET",
+        `/api/session/${sessionId}/permission`,
+      );
+      const permissions =
+        isRecord(permissionsResponse) && Array.isArray(permissionsResponse.data)
+          ? permissionsResponse.data
+          : [];
+      for (const permission of permissions) {
+        if (isRecord(permission)) this.#pushPermissionRequest(state, permission);
+      }
+    } catch (error) {
+      if (!state.stopping) {
+        state.stderr += `\nreconcile permissions: ${error instanceof Error ? error.message : String(error)}`;
+      }
+    }
+  }
+
+  #pushPermissionRequest(state: ServerState, data: Record<string, unknown>): void {
+    const permissionId = typeof data.id === "string" ? data.id : "";
+    if (!permissionId || state.seenPermissions.has(permissionId)) return;
+    state.seenPermissions.add(permissionId);
+    const route = state.session.route;
+    const ref: RequestRef = {
+      ...route,
+      kind: "permit",
+      connectionEpoch: state.session.connectionEpoch,
+      nativeId: permissionId,
+    };
+    const action = typeof data.action === "string" ? data.action : "permission";
+    const resources = Array.isArray(data.resources)
+      ? data.resources.filter((item): item is string => typeof item === "string")
+      : [];
+    const metadata = isRecord(data.metadata) ? data.metadata : {};
+    const files = Array.isArray(metadata.files) ? metadata.files : [];
+    const firstFile = files.find((item): item is Record<string, unknown> => isRecord(item));
+    const patch =
+      firstFile && typeof firstFile.patch === "string" ? firstFile.patch : null;
+    const title =
+      firstFile && typeof firstFile.file === "string"
+        ? `${action === "edit" ? "Edit" : action} ${firstFile.file}`
+        : `${action} ${resources.join(", ") || "permission"}`;
+    const rawInput =
+      action === "edit" || action === "write"
+        ? {
+            path: resources[0] ?? (firstFile?.file as string | undefined) ?? "",
+            paths: resources,
+            ...(patch ? { diff: patch } : {}),
+          }
+        : { command: resources.join(" "), resources };
+    state.queue.push(
+      this.#event(state, "permission.request", {
+        requestRef: ref,
+        nativeId: permissionId,
+        method: "permission.asked",
+        toolCall: {
+          title,
+          rawInput,
+          action,
+          resources,
+          ...(metadata.files !== undefined ? { files: metadata.files } : {}),
+          ...(data.source !== undefined ? { source: data.source } : {}),
+        },
+      }),
+    );
   }
 
   async #openServer(context: StartContext, nativeRef: string | null): Promise<ServerState> {
@@ -229,6 +363,7 @@ export class OpenCodeServerPort implements RuntimePort {
       auth: "",
       aborts: new AbortController(),
       pendingSends: [],
+      seenPermissions: new Set(),
       finalText: "",
       stderr: "",
       stopping: false,
@@ -438,50 +573,7 @@ export class OpenCodeServerPort implements RuntimePort {
       return;
     }
     if (type === "permission.asked") {
-      const permissionId = typeof data.id === "string" ? data.id : "";
-      if (!permissionId) return;
-      const ref: RequestRef = {
-        ...route,
-        kind: "permit",
-        connectionEpoch: state.session.connectionEpoch,
-        nativeId: permissionId,
-      };
-      const action = typeof data.action === "string" ? data.action : "permission";
-      const resources = Array.isArray(data.resources)
-        ? data.resources.filter((item): item is string => typeof item === "string")
-        : [];
-      const metadata = isRecord(data.metadata) ? data.metadata : {};
-      const files = Array.isArray(metadata.files) ? metadata.files : [];
-      const firstFile = files.find((item): item is Record<string, unknown> => isRecord(item));
-      const patch =
-        firstFile && typeof firstFile.patch === "string" ? firstFile.patch : null;
-      const title =
-        firstFile && typeof firstFile.file === "string"
-          ? `${action === "edit" ? "Edit" : action} ${firstFile.file}`
-          : `${action} ${resources.join(", ") || "permission"}`;
-      const rawInput =
-        action === "edit" || action === "write"
-          ? {
-              path: resources[0] ?? (firstFile?.file as string | undefined) ?? "",
-              paths: resources,
-              ...(patch ? { diff: patch } : {}),
-            }
-          : { command: resources.join(" "), resources };
-      state.queue.push(
-        this.#event(state, "permission.request", {
-          requestRef: ref,
-          nativeId: permissionId,
-          method: "permission.asked",
-          toolCall: {
-            title,
-            rawInput,
-            action,
-            resources,
-            ...(metadata.files !== undefined ? { files: metadata.files } : {}),
-            ...(data.source !== undefined ? { source: data.source } : {}),
-          },
-        }),
-      );
+      this.#pushPermissionRequest(state, data);
       return;
     }
     if (type === "permission.replied") {
