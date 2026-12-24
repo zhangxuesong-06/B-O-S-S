@@ -40,6 +40,32 @@
 
 ## 工作记录
 
+### 2026-12-24 — P0 原生 TUI 同会话验证（OpenCode 2.5.1 / Codex 0.180.0-alpha.5.1）
+
+- **验证环境**：独立临时工作区与隔离 XDG/CODEX_HOME（复制凭据配置，不改全局配置/真实项目）；证据在
+  `E:oss-backups\p0-evidence-2026-12-24\`（不含凭据文件）。
+- **OpenCode（路线 A 成立）**：`opencode serve` 隔离启动；API 创建 session、SSE 订阅、`session.prompt`、
+  `session.permission.list/reply`；原生 TUI 通过 `--server http://127.0.0.1:4399 --session <id>` 附着同一
+  session（`OPENCODE_PASSWORD`），显示已有对话/待批并在后端批准后更新；TUI 输入 prompt 进入同一 session 且
+  REST/SSE 收到；TUI 按 Enter 批准同一 edit 请求后 API 列表归零、文件改动；`session.prompt` 同 id 重放返回
+  原消息不重复、permission 已处理重放 404；不存在的 `--session` 打开时不建、首次输入后才以该 ID 建会话；
+  服务重启后同一 session 仍可打开；TUI resize(78,22) 重绘；SSE 无 cursor，重连需 REST 对账。
+- **OpenCode ACP 发现**：`acp session/new` 的 `ses_...` 在 server session list 可见、TUI 重开可见其历史，
+  但 ACP 与 server/TUI 实时事件不通（ACP prompt 只在重开 TUI 后出现，TUI prompt 不推给 ACP 连接）；因此
+  推荐 BOSS 直接管理 `opencode serve`（HTTP+SSE+permission API）作为唯一控制面，而非同时以 ACP 为主通道。
+- **Codex（路线 A 成立）**：`codex app-server --listen ws://127.0.0.1:4500 --ws-auth capability-token
+  --ws-token-file`；WS JSON-RPC initialize/thread/start/turn/start 得 `CODEX-WS-OK`；原生 TUI
+  `codex resume <threadId> --remote ws://... --remote-auth-token-env ... --no-alt-screen` 显示同一 thread
+  历史；TUI 输入 → WS 收到同一 turn 通知；WS turn/start → TUI 实时显示；`item/commandExecution/requestApproval`
+  同时到 WS 与 TUI，WS 回 `{decision:"accept"}` 后命令执行一次且 TUI 显示运行结果；重启 app-server 后同一
+  `CODEX_HOME` thread 仍可 TUI resume（历史完整）。限制：多客户端无内建单写者/单一审批，approval 响应形状
+  随方法不同（现有 `codex.ts` 一律回 accept 需修）；WS 需 token。
+- **终端基础设施审计**：`host.create` 仅测试调用、`terminal.attach` 只依赖已有记录；`screen.ts` 丢弃 SGR、
+  无样式/光标/宽字符/滚动历史且 TUI 增量重绘有残留；已向交接文档提出向后兼容可选 `cursor/cells/scrollback`
+  格式待前端确认；ConPTY resize 实测可用。
+- **交接**：`docs/TO-FRONTEND-2026-12-24.md`（能力矩阵、证据索引、推荐路线、限制、屏幕格式提案）。
+  下一步：OpenCode 路线 A 最小生产接线、修 Codex approval 形状、P1 Lead 动态规划。
+
 ### 2026-12-21 — 投影运行控制可触达性并稳定停止错误码（\`291fd39\`，回应 FROM-FRONTEND-2026-12-20c）
 
 - **`RunSnapshot.ownerReachable: boolean`**：后端读模型投影"当前服务实例是否持有该运行控制句柄"。
