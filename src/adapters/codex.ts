@@ -38,6 +38,8 @@ export interface CodexPortOptions {
 
 interface PendingCodexRequest {
   ref: RequestRef;
+  method: string;
+  params: Record<string, unknown>;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
 }
@@ -250,7 +252,7 @@ export class CodexPort implements RuntimePort {
     };
     const key = requestKey(ref);
     const promise = new Promise<unknown>((resolve, reject) => {
-      state.pending.set(key, { ref, resolve, reject });
+      state.pending.set(key, { ref, method: request.method, params, resolve, reject });
     });
     state.queue.push(
       this.#event(state, "permission.request", {
@@ -312,9 +314,24 @@ export class CodexPort implements RuntimePort {
         detail: "codex approval requests use decisions, not text answers",
       };
     }
-    pending.resolve({
-      decision: input.decision === "approve" ? "accept" : "decline",
-    });
+    const approved = input.decision === "approve";
+    let response: Record<string, unknown>;
+    if (/permissions\/requestApproval$/i.test(pending.method)) {
+      // item/permissions/requestApproval 的响应是授予的权限档案，不是 decision。
+      response = approved
+        ? {
+            permissions: isRecord(pending.params.permissions)
+              ? pending.params.permissions
+              : {},
+          }
+        : { permissions: { fileSystem: null, network: null }, scope: "turn" };
+    } else if (/^(execCommandApproval|applyPatchApproval)$/i.test(pending.method)) {
+      // 旧版 ReviewDecision 使用 approved / abort，而不是 accept / decline。
+      response = { decision: approved ? "approved" : "abort" };
+    } else {
+      response = { decision: approved ? "accept" : "decline" };
+    }
+    pending.resolve(response);
     state.pending.delete(key);
     return {
       state: "delivered",
