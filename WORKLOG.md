@@ -43,7 +43,7 @@
 ### 2026-12-24 — P0 原生 TUI 同会话验证（OpenCode 2.5.1 / Codex 0.180.0-alpha.5.1）
 
 - **验证环境**：独立临时工作区与隔离 XDG/CODEX_HOME（复制凭据配置，不改全局配置/真实项目）；证据在
-  `E:oss-backups\p0-evidence-2026-12-24\`（不含凭据文件）。
+  `E:\boss-backups\p0-evidence-2026-12-24\`（不含凭据文件）。
 - **OpenCode（路线 A 成立）**：`opencode serve` 隔离启动；API 创建 session、SSE 订阅、`session.prompt`、
   `session.permission.list/reply`；原生 TUI 通过 `--server http://127.0.0.1:4399 --session <id>` 附着同一
   session（`OPENCODE_PASSWORD`），显示已有对话/待批并在后端批准后更新；TUI 输入 prompt 进入同一 session 且
