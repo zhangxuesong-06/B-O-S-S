@@ -40,6 +40,12 @@
 
 ## 工作记录
 
+### 2026-12-24 — P0 终端屏幕富快照增量（光标/样式格/主屏历史）
+
+- **契约**：`ScreenBuffer` 增加可选增量字段 `cursor {row,col,visible}`、`cells`（`ScreenCell`：text/width=2/fg/bg/bold/dim/italic/underline/inverse/strike）、`scrollback`；旧 `columns/rows/lines/alternateScreen` 完全保留。`assertScreen` 校验光标范围、`cells` 行列 = rows×columns、`width` 只允许 2、样式布尔与颜色可选。
+- **实现**：`TerminalScreen` 新增 SGR（16/256/真彩/冒号扩展、粗体/暗/斜体/下划线/反显/删除线、重置）、宽字符占两格与覆盖整格清除、组合字符附着、`?25h/l` 光标可见、主屏滚动历史（上限 1000，备用屏不写入）、备用屏保存/恢复样式、擦除同步清样式、resize 同步样式网格。`lines` 仍为纯文本兼容旧 UI；无样式/宽字符时省略 `cells`。
+- **验证**：新增 `test/p0-screen-rich.test.mjs` 4 项；`T28` 新增 `rich_screen_fields_survive_snapshot_contract_and_malformed_cells_are_rejected`（真实 `buildSnapshot → assertBackendSnapshot` 正反证）；`T28 + p0-screen-rich` 24 项全过；既有 `T28 + T29` 回归通过。交接 `docs/TO-FRONTEND-2026-12-24e.md`。限制：滚动区/插入删除/DECAWM 未做。
+
 ### 2026-12-24 — P0 路线 A Codex 生产适配器与真实规划冒烟（`da650d7`）
 
 - **Codex 路线 A**：新增 `src/adapters/codex-server.ts`，`BOSS_CODEX_TRANSPORT=server` 时 `configFor` 选 `transport:"codex-server"`、`portFor` 走 `CodexServerPort`；每个尝试启动本机 `codex app-server --listen ws://127.0.0.1:<port> --ws-auth capability-token --ws-token-file <临时>`，等待 `/readyz`、用 Bearer token 建立 `WebSocketJsonRpcTransport`，复用既有 `CodexPort` 的 thread/turn/审批语义（配合 `306c61e` 的 method-specific approval 响应）；`RuntimeSession.nativeAttach` 给 `codex resume <thread> --remote ws://... --remote-auth-token-env BOSS_CODEX_TOKEN --no-alt-screen`，凭据仅内存/临时目录；`stop` 关 WS、杀 server、清理临时目录。隔离 `CODEX_HOME` 真实 Codex 0.180.0-alpha.5.1 实测 start 685ms 得真实 thread `01a2a726-cbf4-7b41-a7fa-90496679f0be`，stop 正常；`T04` 审批响应形状测试通过。注意 Codex 模型调用受提供方限额（usageLimitExceeded），未追加额度，live 回合/受管 TUI 全链路待复测。

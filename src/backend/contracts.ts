@@ -820,6 +820,51 @@ const assertScreen = (value: unknown, path: string): ScreenBuffer | null => {
   if (screen.lines.length > screen.rows) {
     fail("ERR_RANGE", `${path}.lines`, "cannot exceed rows");
   }
+  if (record.cursor !== undefined) {
+    const cursor = requiredRecord(record.cursor, `${path}.cursor`);
+    const row = requiredInteger(cursor.row, `${path}.cursor.row`, 0);
+    const col = requiredInteger(cursor.col, `${path}.cursor.col`, 0);
+    if (row >= screen.rows) fail("ERR_RANGE", `${path}.cursor.row`, "must be within rows");
+    if (col >= screen.columns) fail("ERR_RANGE", `${path}.cursor.col`, "must be within columns");
+    screen.cursor = {
+      row,
+      col,
+      visible: requiredBoolean(cursor.visible, `${path}.cursor.visible`),
+    };
+  }
+  if (record.cells !== undefined) {
+    const cells = requiredArray(record.cells, `${path}.cells`);
+    if (cells.length !== screen.rows) {
+      fail("ERR_RANGE", `${path}.cells`, "row count must equal rows");
+    }
+    screen.cells = cells.map((row, rowIndex) => {
+      const rowPath = `${path}.cells[${rowIndex}]`;
+      const entries = requiredArray(row, rowPath);
+      if (entries.length !== screen.columns) {
+        fail("ERR_RANGE", rowPath, "column count must equal columns");
+      }
+      return entries.map((entry, colIndex) => {
+        const at = `${rowPath}[${colIndex}]`;
+        const cell = requiredRecord(entry, at);
+        const result: import("../core/contracts.js").ScreenCell = {
+          text: typeof cell.text === "string" ? cell.text : fail("ERR_TYPE", `${at}.text`, "must be a string"),
+        };
+        if (cell.width !== undefined) {
+          if (cell.width !== 2) fail("ERR_RANGE", `${at}.width`, "only 2 (wide char) is allowed");
+          result.width = 2;
+        }
+        if (cell.fg !== undefined) result.fg = nullableString(cell.fg, `${at}.fg`);
+        if (cell.bg !== undefined) result.bg = nullableString(cell.bg, `${at}.bg`);
+        for (const flag of ["bold", "dim", "italic", "underline", "inverse", "strike"] as const) {
+          if (cell[flag] !== undefined) result[flag] = requiredBoolean(cell[flag], `${at}.${flag}`);
+        }
+        return result;
+      });
+    });
+  }
+  if (record.scrollback !== undefined) {
+    screen.scrollback = stringList(record.scrollback, `${path}.scrollback`);
+  }
   return screen;
 };
 
