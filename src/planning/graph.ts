@@ -50,6 +50,135 @@ export interface GraphEdge {
   kind: "depends_on" | "provides";
 }
 
+export type TemplateName = "single-edit" | "literature" | "change-and-verify";
+
+export interface PlanQuestionOption {
+  id: string;
+  label: string;
+  impact?: string;
+}
+
+export interface PlanQuestion {
+  id: string;
+  text: string;
+  /** 空数组表示开放题（用户自由回答）。 */
+  options: PlanQuestionOption[];
+  recommendedOptionId?: string | null;
+  recommendationReason?: string | null;
+}
+
+export interface PlanCandidate {
+  id: string;
+  label: string;
+  summary?: string;
+  impact?: string;
+  recommended?: boolean;
+  reason?: string;
+}
+
+export interface PlanAnswer {
+  questionId: string;
+  optionId?: string | null;
+  text?: string | null;
+}
+
+export interface PlanPreview {
+  mode: string;
+  nodeCount: number;
+  reasons: string[];
+  requiresConfirmation: boolean;
+  /** 旧字符串澄清列表：由 questions[].text 派生，保留兼容读取。 */
+  clarifications: string[];
+  questions: PlanQuestion[];
+  candidates?: PlanCandidate[];
+  recommendedCandidateId?: string | null;
+  recommendationReason?: string | null;
+  source?: "lead" | "fixture" | "template" | "fallback";
+  leadError?: string;
+}
+
+export interface PlanningContext {
+  goal: string;
+  template?: "single-edit" | "literature" | "change-and-verify" | "auto";
+  businessGoal?: string;
+  explicitFileMode?: "files" | "git";
+  workspace: { root: string; hasGit: boolean; gitState?: string };
+  constraints: Record<string, string>;
+  preferences: {
+    filePolicy: "auto" | "files" | "git";
+    delegation?: DelegationMode;
+    memberInput?: boolean;
+    concurrency?: number;
+  };
+  availableAgents: Array<{
+    role: "lead" | "member";
+    agentId: string;
+    product: string;
+    version: string | null;
+    model: string | null;
+    capabilities: string[];
+  }>;
+  previousAnswers: PlanAnswer[];
+  draft: {
+    graphId: string;
+    revision: number;
+    objective: string;
+    mode: string;
+    delegation: TaskGraph["delegation"];
+    nodes: Array<{
+      id: string;
+      title: string;
+      role: string;
+      readScopes: string[];
+      writeScopes: string[];
+      acceptance: string[];
+      outputs: string[];
+    }>;
+    template?: TemplateName;
+  };
+}
+
+export interface PlanProposal {
+  objective?: string;
+  template?: TemplateName | "auto";
+  mode?: string;
+  questions?: PlanQuestion[];
+  candidates?: PlanCandidate[];
+  recommendedCandidateId?: string | null;
+  recommendationReason?: string | null;
+  delegation?: {
+    mode: DelegationMode;
+    minimumWorkers?: number;
+    workerNodes?: string[];
+    distinctOwners?: string[][];
+    reason?: string;
+  };
+  nodes?: Array<Record<string, unknown>>;
+  reasons?: string[];
+  requiresConfirmation?: boolean;
+  clarifications?: string[];
+}
+
+export interface LeadPlanningRequest {
+  context: PlanningContext;
+  draft: TaskGraph;
+  answers: PlanAnswer[];
+  phase: "initial" | "replan";
+}
+
+export type LeadPlanner = (
+  request: LeadPlanningRequest,
+) => Promise<PlanProposal | string>;
+
+export interface PlanSessionState {
+  sessionId: string;
+  source: "lead" | "fixture" | "template" | "fallback";
+  leadConfigId?: string | null;
+  context: PlanningContext;
+  answers: PlanAnswer[];
+  leadError?: string;
+}
+
 export interface TaskGraph {
   graphId: string;
   revision: number;
@@ -70,14 +199,12 @@ export interface TaskGraph {
   hash: string | null;
   /** 草稿阶段已确定、确认时必须处理的阻塞项。 */
   blockers?: Issue[];
-  /** 生成草稿时给出的解释与确认提示（B6）；确认哈希不包含它。 */
-  preview?: {
-    mode: string;
-    nodeCount: number;
-    reasons: string[];
-    requiresConfirmation: boolean;
-    clarifications: string[];
-  };
+  /** 生成草稿时给出的解释与确认提示（B6/P1）；确认哈希不包含它。 */
+  preview?: PlanPreview;
+  /** 规划会话元数据（P1）；确认哈希不包含它。 */
+  planning?: PlanSessionState;
+  /** 该草稿来自哪个模板（P1）。 */
+  template?: TemplateName;
   /** 用户目标或规划要求独立复核（B6）：约束不能被 lead-only 抹掉。 */
   requiresIndependentReview?: boolean;
 }
@@ -95,7 +222,10 @@ export interface GoalInput {
   template?: "single-edit" | "literature" | "change-and-verify" | "auto";
   deliverables?: string[];
   activity?: "retrieve" | "answer" | "small-change" | "implement" | "publish";
+  /** 仅表示文件/Git 管理方式；业务目标（预览/移动等）用 businessGoal。 */
   explicitFileMode?: "files" | "git";
+  /** 用户业务目标提示（例如 preview / move），不与文件管理方式混用。 */
+  businessGoal?: string;
   leadClaimsSolo?: boolean;
   leadRefused?: boolean;
   requireIndependentReview?: boolean;
@@ -109,13 +239,7 @@ export interface PlanPreferences {
 export interface Draft {
   graph: TaskGraph;
   issues: Issue[];
-  preview: {
-    mode: string;
-    nodeCount: number;
-    reasons: string[];
-    requiresConfirmation: boolean;
-    clarifications: string[];
-  };
+  preview: PlanPreview;
 }
 
 export class GraphError extends Error {
@@ -477,6 +601,7 @@ const stableHash = (graph: TaskGraph): string => {
   copy.hash = null;
   copy.state = "draft";
   delete copy.preview;
+  delete copy.planning;
   return createHash("sha256").update(JSON.stringify(copy)).digest("hex");
 };
 
@@ -496,6 +621,7 @@ export function draftPlan(
   };
   graph.state = "draft";
   graph.hash = null;
+  graph.template = templateName as TemplateName;
 
   const issues: Issue[] = [];
   const clarifications: string[] = [];
@@ -570,16 +696,6 @@ export function draftPlan(
     }
   }
 
-  // “整理下载”既可能是预览，也可能是移动；先保留草稿并追问。
-  if (/整理下载/.test(goal.text) && !goal.explicitFileMode) {
-    issues.push({
-      code: "NEEDS_USER_DECISION",
-      severity: "error",
-      message: "整理下载需要确认是生成预览还是实际移动文件",
-    });
-    clarifications.push("要生成整理预览，还是实际移动文件并可撤销？");
-  }
-
   // Lead 拒绝出图时，模板必需岗位保留为可编辑草稿，而不是消失。
   if (goal.leadRefused && goal.deliverables && goal.deliverables.length > 0) {
     graph.nodes = goal.deliverables.map((deliverable, index) => ({
@@ -630,7 +746,8 @@ export function draftPlan(
     { filePolicy: preferences.filePolicy },
   );
 
-  const preview = {
+  const questions: PlanQuestion[] = [];
+  const preview: PlanPreview = {
     mode: modeProposal.mode,
     nodeCount: graph.nodes.length,
     reasons: [...modeProposal.reasons, ...issues.map((issue) => issue.message)],
@@ -639,7 +756,12 @@ export function draftPlan(
       graph.delegation.mode === "required" ||
       // 客户端不兼容的仓库必须由用户改选经核实的客户端才能继续。
       modeProposal.requiresConfirmation,
-    clarifications,
+    clarifications: [...clarifications],
+    questions,
+    candidates: [],
+    recommendedCandidateId: null,
+    recommendationReason: null,
+    source: "template",
   };
   graph.preview = preview;
   return { graph, issues, preview };

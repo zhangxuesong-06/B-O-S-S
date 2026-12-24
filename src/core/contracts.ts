@@ -570,12 +570,46 @@ export interface GraphNodeSnapshot {
   } | null;
 }
 
+export interface PlanQuestionOptionSnapshot {
+  id: string;
+  label: string;
+  impact?: string;
+}
+
+export interface PlanQuestionSnapshot {
+  id: string;
+  text: string;
+  /** 空数组表示开放题。 */
+  options: PlanQuestionOptionSnapshot[];
+  recommendedOptionId?: string | null;
+  recommendationReason?: string | null;
+}
+
+export interface PlanCandidateSnapshot {
+  id: string;
+  label: string;
+  summary?: string;
+  impact?: string;
+  recommended?: boolean;
+  reason?: string;
+}
+
 export interface TaskGraphPreviewSnapshot {
   mode: string;
   nodeCount: number;
   reasons: string[];
   requiresConfirmation: boolean;
+  /** 旧字符串澄清列表（由 questions 派生，兼容读取）。 */
   clarifications: string[];
+  /** P1 动态提案问题；零问题为 []。 */
+  questions?: PlanQuestionSnapshot[];
+  /** P1 候选方案与推荐理由。 */
+  candidates?: PlanCandidateSnapshot[];
+  recommendedCandidateId?: string | null;
+  recommendationReason?: string | null;
+  /** 提案来源：lead/fixture/template/fallback。 */
+  source?: "lead" | "fixture" | "template" | "fallback";
+  leadError?: string;
 }
 
 export interface TaskGraphDelegationSnapshot {
@@ -1082,6 +1116,7 @@ export interface BackendPayloads {
     template: "single-edit" | "literature" | "change-and-verify" | "auto";
     goal: string;
     delegation?: "auto" | "required" | "lead-only";
+    businessGoal?: string;
   };
   "task.update": {
     graphId: string;
@@ -1093,6 +1128,12 @@ export interface BackendPayloads {
       readScopes?: string[];
       writeScopes?: string[];
       acceptance?: string[];
+    }>;
+    /** P1：回答绑定当前草稿版本仍待决的问题。 */
+    answers?: Array<{
+      questionId: string;
+      optionId?: string | null;
+      text?: string | null;
     }>;
   };
   "task.confirm": { graphId: string; revision: number };

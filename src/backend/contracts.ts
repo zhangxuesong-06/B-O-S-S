@@ -45,6 +45,8 @@ import {
   type PaneEntry,
   type PaneSnapshot,
   type PaneSource,
+  type PlanCandidateSnapshot,
+  type PlanQuestionSnapshot,
   type PendingApproval,
   type ProjectSettingsSnapshot,
   type ProjectSnapshot,
@@ -557,6 +559,67 @@ const assertGraph = (value: unknown, path: string): TaskGraphSnapshot | null => 
       requiresConfirmation: requiredBoolean(preview.requiresConfirmation, `${at}.requiresConfirmation`),
       clarifications: stringList(preview.clarifications, `${at}.clarifications`),
     };
+    if (preview.questions !== undefined) {
+      graph.preview.questions = requiredArray(preview.questions, `${at}.questions`).map((item, index) => {
+        const qat = `${at}.questions[${index}]`;
+        const question = requiredRecord(item, qat);
+        const parsed: PlanQuestionSnapshot = {
+          id: stringField(question, "id", qat),
+          text: stringField(question, "text", qat),
+          options: requiredArray(question.options, `${qat}.options`).map((opt, optionIndex) => {
+            const oat = `${qat}.options[${optionIndex}]`;
+            const option = requiredRecord(opt, oat);
+            return {
+              id: stringField(option, "id", oat),
+              label: stringField(option, "label", oat),
+              ...(option.impact !== undefined ? { impact: stringField(option, "impact", oat) } : {}),
+            };
+          }),
+          recommendedOptionId: nullableString(question.recommendedOptionId, `${qat}.recommendedOptionId`),
+          recommendationReason: nullableString(question.recommendationReason, `${qat}.recommendationReason`),
+        };
+        return parsed;
+      });
+    }
+    if (preview.candidates !== undefined) {
+      graph.preview.candidates = requiredArray(preview.candidates, `${at}.candidates`).map((item, index): PlanCandidateSnapshot => {
+        const cat = `${at}.candidates[${index}]`;
+        const candidate = requiredRecord(item, cat);
+        return {
+          id: stringField(candidate, "id", cat),
+          label: stringField(candidate, "label", cat),
+          ...(candidate.summary !== undefined ? { summary: stringField(candidate, "summary", cat) } : {}),
+          ...(candidate.impact !== undefined ? { impact: stringField(candidate, "impact", cat) } : {}),
+          ...(candidate.recommended !== undefined
+            ? { recommended: requiredBoolean(candidate.recommended, `${cat}.recommended`) }
+            : {}),
+          ...(candidate.reason !== undefined ? { reason: stringField(candidate, "reason", cat) } : {}),
+        };
+      });
+    }
+    if (preview.recommendedCandidateId !== undefined) {
+      graph.preview.recommendedCandidateId = nullableString(
+        preview.recommendedCandidateId,
+        `${at}.recommendedCandidateId`,
+      );
+    }
+    if (preview.recommendationReason !== undefined) {
+      graph.preview.recommendationReason = nullableString(
+        preview.recommendationReason,
+        `${at}.recommendationReason`,
+      );
+    }
+    if (preview.source !== undefined) {
+      graph.preview.source = oneOf(preview.source, `${at}.source`, "ERR_TYPE", [
+        "lead",
+        "fixture",
+        "template",
+        "fallback",
+      ] as const);
+    }
+    if (preview.leadError !== undefined) {
+      graph.preview.leadError = stringField(preview, "leadError", at);
+    }
   }
   if (record.delegation !== undefined) {
     const delegation = requiredRecord(record.delegation, `${path}.delegation`);
@@ -2095,6 +2158,9 @@ const checkTaskCreate: PayloadCheck<"task.create"> = (payload) => {
       "lead-only",
     ] as const);
   }
+  if (payload.businessGoal !== undefined) {
+    out.businessGoal = nonEmpty(payload.businessGoal, "payload.businessGoal");
+  }
   return out;
 };
 const checkGraphRevision: SharedPayloadCheck<"task.confirm"> = (payload) => ({
@@ -2129,6 +2195,22 @@ const checkTaskUpdate: PayloadCheck<"task.update"> = (payload) => {
       }
       if (change.acceptance !== undefined) {
         result.acceptance = stringList(change.acceptance, `${at}.acceptance`);
+      }
+      return result;
+    });
+  }
+  if (payload.answers !== undefined) {
+    out.answers = requiredArray(payload.answers, "payload.answers").map((item, index) => {
+      const at = `payload.answers[${index}]`;
+      const answer = requiredRecord(item, at);
+      const result: NonNullable<BackendPayloads["task.update"]["answers"]>[number] = {
+        questionId: nonEmpty(answer.questionId, `${at}.questionId`),
+      };
+      if (answer.optionId !== undefined) {
+        result.optionId = nullableString(answer.optionId, `${at}.optionId`);
+      }
+      if (answer.text !== undefined) {
+        result.text = nullableString(answer.text, `${at}.text`);
       }
       return result;
     });

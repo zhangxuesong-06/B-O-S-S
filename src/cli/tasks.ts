@@ -26,6 +26,7 @@ import {
 import {
   hasVerifiedCapability,
   hasVerifiedCapabilityFor,
+  loadCapabilityAssessments,
   recordCapabilityEvidence,
 } from "../backend/capability-evidence.js";
 import {
@@ -51,8 +52,23 @@ import {
   validateGraph,
   type GraphNode,
   type Issue,
+  type LeadPlanner,
+  type LeadPlanningRequest,
+  type PlanAnswer,
+  type PlanCandidate,
+  type PlanPreview,
+  type PlanProposal,
+  type PlanQuestion,
+  type PlanningContext,
   type TaskGraph,
 } from "../planning/graph.js";
+import {
+  PlanValidationError,
+  applyAnswersLocally,
+  applyProposal,
+  parsePlanProposal,
+  validateAnswers,
+} from "../planning/proposal.js";
 import type {
   ProjectState,
   ProjectRunState,
@@ -120,6 +136,12 @@ export interface TaskSummary {
     requiresConfirmation: boolean;
     clarifications: string[];
     reasons: string[];
+    questions: PlanQuestion[];
+    candidates?: PlanCandidate[];
+    recommendedCandidateId?: string | null;
+    recommendationReason?: string | null;
+    source?: PlanPreview["source"];
+    leadError?: string;
   };
 }
 
@@ -149,40 +171,296 @@ const summaryOf = (graph: TaskGraph): TaskSummary => {
         savedPreview?.requiresConfirmation ?? graph.state !== "confirmed",
       clarifications: [...(savedPreview?.clarifications ?? [])],
       reasons: [...(savedPreview?.reasons ?? [])],
+      questions: (savedPreview?.questions ?? []).map((question) => ({
+        ...question,
+        options: question.options.map((option) => ({ ...option })),
+      })),
+      ...(savedPreview?.candidates !== undefined
+        ? { candidates: savedPreview.candidates.map((candidate) => ({ ...candidate })) }
+        : {}),
+      recommendedCandidateId: savedPreview?.recommendedCandidateId ?? null,
+      recommendationReason: savedPreview?.recommendationReason ?? null,
+      source: savedPreview?.source ?? "template",
+      ...(savedPreview?.leadError ? { leadError: savedPreview.leadError } : {}),
     },
   };
 };
+
+/** 为 Lead 规划会话收集当前项目上下文（不读取/不发送凭据）。 */
+async function buildPlanningContext(
+  state: ProjectState,
+  graph: TaskGraph,
+  goal: string,
+  options: {
+    template?: PlanningContext["template"];
+    businessGoal?: string;
+    explicitFileMode?: "files" | "git";
+    previousAnswers?: PlanAnswer[];
+  } = {},
+): Promise<PlanningContext> {
+  const assessments = await loadCapabilityAssessments(state).catch(() => []);
+  const agents: PlanningContext["availableAgents"] = [];
+  const addAgent = (role: "lead" | "member", agent: SelectedAgent | null | undefined) => {
+    if (!agent) return;
+    const configId = configFor(agent).id;
+    const caps =
+      assessments.find((item) => item.configId === configId)?.capabilities ?? {};
+    agents.push({
+      role,
+      agentId: agent.candidateId,
+      product: agent.product,
+      version: agent.version,
+      model: agent.requestedModel ?? null,
+      capabilities: Object.entries(caps)
+        .filter(([, evidence]) => evidence?.state === "verified")
+        .map(([name]) => name),
+    });
+  };
+  addAgent("lead", state.leadAgent ?? (graph.nodes.length === 1 ? state.agent : null));
+  addAgent("member", state.agent);
+  return {
+    goal,
+    ...(options.template ? { template: options.template } : {}),
+    ...(options.businessGoal ? { businessGoal: options.businessGoal } : {}),
+    ...(options.explicitFileMode ? { explicitFileMode: options.explicitFileMode } : {}),
+    workspace: {
+      root: graph.workspace.root,
+      hasGit: graph.workspace.mode === "git",
+    },
+    constraints: { ...graph.constraints },
+    preferences: {
+      filePolicy: state.settings.filePolicy,
+      delegation: state.settings.delegation,
+      memberInput: state.settings.memberInput,
+      concurrency: state.settings.concurrency,
+    },
+    availableAgents: agents,
+    previousAnswers: options.previousAnswers ?? [],
+    draft: {
+      graphId: graph.graphId,
+      revision: graph.revision,
+      objective: graph.objective,
+      mode: graph.preview?.mode ?? graph.workspace.mode,
+      delegation: {
+        ...graph.delegation,
+        workerNodes: [...graph.delegation.workerNodes],
+        distinctOwners: graph.delegation.distinctOwners.map((pair) => [...pair]),
+      },
+      nodes: graph.nodes.map((node) => ({
+        id: node.id,
+        title: node.title,
+        role: node.role,
+        readScopes: [...node.readScopes],
+        writeScopes: [...(node.writeScopes ?? [])],
+        acceptance: [...node.acceptance],
+        outputs: [...node.outputs],
+      })),
+      ...(graph.template ? { template: graph.template } : {}),
+    },
+  };
+}
+
+/**
+ * Lead 规划提示词：要求只输出结构化提案 JSON，不允许调用工具或修改文件。
+ * 宿主只接受可校验的结构化提案；展示文本/终端按键不能充当操作。
+ */
+export const leadPlanningPrompt = (request: LeadPlanningRequest): string => {
+  const { context, answers, phase, draft } = request;
+  return [
+    "你是 B-O-S-S 的任务规划 Lead。只做受限规划，不执行任务、不调用任何工具、不修改任何文件。",
+    "只输出一个 JSON 对象（不要 markdown、不要解释文字）。结构：",
+    '{"objective":"...","template":"single-edit|literature|change-and-verify|auto",',
+    ' "questions":[{"id":"q1","text":"...","options":[{"id":"opt1","label":"...","impact":"..."}],"recommendedOptionId":"opt1","recommendationReason":"..."}],',
+    ' "candidates":[{"id":"c1","label":"...","summary":"...","impact":"...","recommended":true,"reason":"..."}],',
+    ' "recommendedCandidateId":"c1","recommendationReason":"...",',
+    ' "delegation":{"mode":"auto|required|lead-only","minimumWorkers":1,"workerNodes":["..."],"reason":"..."},',
+    ' "nodes":[{"id":"...","title":"...","role":"analysis|implementation|test-author|verification|lead","instruction":"...","inputs":[],"outputs":[],"requiredCapabilities":[],"workspacePolicy":"read-only|files","permissionProfile":"readonly|workspace-write","acceptance":["..."],"readScopes":["."],"writeScopes":[],"approvalOperations":[],"allowFileApproval":false,"tempDir":"tmp/..."}],',
+    ' "reasons":["..."],"requiresConfirmation":true}',
+    "规则：明确简单的小任务可以没有任何问题（questions 为空数组），也可由单个合格会话完成。",
+    "只有会改变成果、权限或大量返工的不确定点才提问；每题 options 可为空表示开放题，必须给稳定唯一的 id；recommendedOptionId 只能引用本题选项；不要为了提问而提问。",
+    "请针对当前任务提出候选方案及取舍，并给出推荐方案与理由。真实任务：",
+    `用户原话: ${context.goal}`,
+    `规划阶段: ${phase}`,
+    `当前草稿目标: ${context.draft.objective}`,
+    `业务目标/文件管理: ${context.businessGoal ?? "(未指定)"} / ${context.explicitFileMode ?? "(未指定)"}`,
+    `工作区: ${context.workspace.root} (git=${context.workspace.hasGit})`,
+    `硬约束: ${JSON.stringify(context.constraints)}`,
+    `偏好: ${JSON.stringify(context.preferences)}`,
+    `可用 Agent: ${JSON.stringify(context.availableAgents)}`,
+    `之前的回答: ${JSON.stringify(answers)}`,
+    `当前节点: ${JSON.stringify(draft.nodes.map((node) => ({ id: node.id, role: node.role, readScopes: node.readScopes, writeScopes: node.writeScopes, acceptance: node.acceptance, outputs: node.outputs })))}`,
+  ].join("\n");
+};
+
+/** 通过真实运行时端口让选定的 Lead 做一次受限规划（只读副本，无工具操作）。 */
+async function runRuntimeLeadPlanning(
+  state: ProjectState,
+  leadAgent: SelectedAgent,
+  request: LeadPlanningRequest,
+  options: {
+    portFactory?: Parameters<typeof runSoloAgent>[0]["portFactory"];
+    planningTimeoutMs?: number;
+  },
+): Promise<PlanProposal> {
+  const runRoot = path.join(
+    state.dataDir,
+    "planning",
+    request.context.draft.graphId,
+    `${request.phase}-${randomUUID()}`,
+  );
+  await mkdir(runRoot, { recursive: true });
+  try {
+    const result = await runSoloAgent({
+      root: state.root,
+      runRoot,
+      agent: leadAgent,
+      goal: "受限任务规划（只输出结构化提案 JSON）",
+      instruction: leadPlanningPrompt(request),
+      nodeId: "planning",
+      role: "lead",
+      projectId: state.projectId,
+      runId: `plan_${request.context.draft.graphId}`,
+      attemptId: `att_plan_${randomUUID()}`,
+      sessionId: `sess_plan_${randomUUID()}`,
+      readScopes: ["."],
+      writeScopes: [],
+      approvalOperations: [],
+      allowFileApproval: false,
+      permissionCapabilityVerified: true,
+      decide: async () => "deny",
+      timeoutMs: options.planningTimeoutMs ?? 60_000,
+      ...(options.portFactory ? { portFactory: options.portFactory } : {}),
+    });
+    if (result.status !== "completed") {
+      throw new Error(
+        `Lead planning did not complete: ${result.status}${result.reason ? ` (${result.reason})` : ""}`,
+      );
+    }
+    return parsePlanProposal(result.finalText);
+  } finally {
+    await rm(runRoot, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/** 识别一批编辑是否扩大了权限范围（供预览 reasons 提示需要重新确认）。 */
+function permissionExpanded(before: TaskGraph, after: TaskGraph): boolean {
+  const old = new Map(before.nodes.map((node) => [node.id, node]));
+  for (const node of after.nodes) {
+    const previous = old.get(node.id);
+    if (!previous) {
+      if ((node.writeScopes?.length ?? 0) > 0 || !isReadOnlyNode(node)) return true;
+      continue;
+    }
+    const beforeScopes = new Set(previous.writeScopes ?? []);
+    if ((node.writeScopes ?? []).some((scope) => !beforeScopes.has(scope))) return true;
+    if (node.allowFileApproval === true && previous.allowFileApproval !== true) return true;
+    const beforeOps = new Set(previous.approvalOperations ?? []);
+    if ((node.approvalOperations ?? []).some((op) => !beforeOps.has(op))) return true;
+    if (isReadOnlyNode(previous) && !isReadOnlyNode(node)) return true;
+  }
+  return false;
+}
+
+function fallbackPreview(
+  graph: TaskGraph,
+  source: PlanPreview["source"],
+  leadError?: string,
+): PlanPreview {
+  const base = graph.preview ?? {
+    mode: graph.workspace.mode,
+    nodeCount: graph.nodes.length,
+    reasons: [],
+    requiresConfirmation: true,
+    clarifications: [],
+    questions: [],
+  };
+  return {
+    ...base,
+    nodeCount: graph.nodes.length,
+    source,
+    ...(leadError ? { leadError } : {}),
+  };
+}
+
+export interface TaskPlanningOptions {
+  delegation?: "auto" | "required" | "lead-only";
+  businessGoal?: string;
+  planner?: LeadPlanner;
+  plannerSource?: PlanPreview["source"];
+  portFactory?: Parameters<typeof runSoloAgent>[0]["portFactory"];
+  planningTimeoutMs?: number;
+}
 
 export async function createTask(
   state: ProjectState,
   template: "single-edit" | "literature" | "change-and-verify" | "auto",
   goal: string,
-  options: { delegation?: "auto" | "required" | "lead-only" } = {},
+  options: TaskPlanningOptions = {},
 ): Promise<TaskSummary> {
   const facts = await inspectWorkspace(state.root, {
     gitCandidates: detectGitCandidates(),
   });
   const draft = draftPlan(
-    { text: goal, template },
+    {
+      text: goal,
+      template,
+      ...(options.businessGoal ? { businessGoal: options.businessGoal } : {}),
+    },
     facts,
     {
       filePolicy: state.settings.filePolicy,
       delegation: options.delegation ?? state.settings.delegation,
     },
   );
-  state.graphs[draft.graph.graphId] = draft.graph;
-  await saveProjectState(state);
-  return {
-    ...summaryOf(draft.graph),
-    issues: draft.issues,
-    preview: {
-      mode: draft.preview.mode,
-      nodeCount: draft.preview.nodeCount,
-      requiresConfirmation: draft.preview.requiresConfirmation,
-      clarifications: draft.preview.clarifications,
-      reasons: draft.preview.reasons,
-    },
+  let graph = draft.graph;
+  const context = await buildPlanningContext(state, graph, goal, {
+    template,
+    ...(options.businessGoal ? { businessGoal: options.businessGoal } : {}),
+  });
+  const sessionId = `plan_${randomUUID()}`;
+  const leadAgent = state.leadAgent ?? state.agent ?? null;
+  let source: PlanPreview["source"] = "template";
+  let leadError: string | undefined;
+  const planner: LeadPlanner | undefined =
+    options.planner ??
+    (leadAgent
+      ? (request) =>
+          runRuntimeLeadPlanning(state, leadAgent, request, {
+            ...(options.portFactory ? { portFactory: options.portFactory } : {}),
+            ...(options.planningTimeoutMs !== undefined
+              ? { planningTimeoutMs: options.planningTimeoutMs }
+              : {}),
+          })
+      : undefined);
+  if (planner) {
+    const plannerSource = options.plannerSource ?? (options.planner ? "fixture" : "lead");
+    try {
+      const raw = await planner({
+        context,
+        draft: graph,
+        answers: [],
+        phase: "initial",
+      });
+      const proposal = parsePlanProposal(raw);
+      graph = applyProposal(graph, proposal, { source: plannerSource });
+      source = plannerSource;
+    } catch (error) {
+      source = "fallback";
+      leadError = error instanceof Error ? error.message : String(error);
+    }
+  }
+  graph.preview = fallbackPreview(graph, source, leadError);
+  graph.planning = {
+    sessionId,
+    source,
+    leadConfigId: leadAgent?.candidateId ?? null,
+    context,
+    answers: [],
+    ...(leadError ? { leadError } : {}),
   };
+  state.graphs[graph.graphId] = graph;
+  await saveProjectState(state);
+  return summaryOf(graph);
 }
 
 export function showTask(state: ProjectState, graphId: string): TaskSummary {
@@ -203,8 +481,11 @@ export async function confirmTask(
   // 确认更新的图：用户看过的内容与他按下的"确认"必须指向同一份草稿。
   const revision = expectedRevision ?? graph.revision;
   if (graph.revision !== revision) {
-    throw new Error(
-      `task graph revision mismatch: caller expected revision ${revision}, current revision is ${graph.revision}; refresh the graph before confirming`,
+    throw Object.assign(
+      new Error(
+        `task graph revision mismatch: caller expected revision ${revision}, current revision is ${graph.revision}; refresh the graph before confirming`,
+      ),
+      { serviceCode: "ERR_PLAN_REVISION_STALE" },
     );
   }
   const plan = confirm(graph, revision);
@@ -223,24 +504,30 @@ export interface DraftEditInput {
     writeScopes?: string[];
     acceptance?: string[];
   }>;
+  /** P1：回答绑定当前草稿版本仍待决的问题。 */
+  answers?: PlanAnswer[];
 }
 
 /**
- * 修订草稿并生成新版本（B6）。
+ * 修订草稿并生成新版本（B6/P1）。
  *
- * 只有草稿可以改；版本号必须匹配调用者看到的草稿，成功后版本号加一、清掉
- * 旧确认哈希与确认状态，回到 draft 等用户重新确认。任何不合法的修改
- * （未知节点、越界范围、空验收、空更新、与独立复核冲突的 lead-only）都在
- * 落盘前拒绝，旧草稿保持不变。
+ * 只有草稿可以改；版本号必须匹配调用者看到的草稿。用户回答会先校验是否
+ * 绑定当前仍待决的问题/选项，再送回原规划上下文由 Lead 修订（无规划器时
+ * 本地清除已回答问题与阻塞，保留其余问题）。成功后 revision+1、清空 hash
+ * 回到 draft；失败保持旧草稿不变，方便重试/换 Lead/继续编辑。
  */
 export async function updateTask(
   state: ProjectState,
   edit: DraftEditInput,
+  options: TaskPlanningOptions = {},
 ): Promise<TaskSummary> {
   const graph = graphFor(state, edit.graphId);
   if (graph.revision !== edit.revision) {
-    throw new Error(
-      `task graph revision mismatch: caller expected revision ${edit.revision}, current revision is ${graph.revision}; refresh before editing`,
+    throw Object.assign(
+      new Error(
+        `task graph revision mismatch: caller expected revision ${edit.revision}, current revision is ${graph.revision}; refresh before editing`,
+      ),
+      { serviceCode: "ERR_PLAN_REVISION_STALE" },
     );
   }
   if (graph.state !== "draft") {
@@ -249,23 +536,26 @@ export async function updateTask(
     );
   }
   const changes = edit.changes ?? [];
-  if (edit.goal === undefined && edit.delegation === undefined && changes.length === 0) {
-    throw new Error("task.update requires at least one change (goal, delegation or changes)");
+  const hasAnswers = edit.answers !== undefined;
+  if (
+    edit.goal === undefined &&
+    edit.delegation === undefined &&
+    changes.length === 0 &&
+    !hasAnswers
+  ) {
+    throw new Error(
+      "task.update requires at least one change (goal, delegation, changes or answers)",
+    );
   }
-  const next = JSON.parse(JSON.stringify(graph)) as TaskGraph;
+  // 先校验回答（过期版本/串题/未知选项/冲突重复）——失败不产生任何修改。
+  const validatedAnswers: PlanAnswer[] = hasAnswers
+    ? validateAnswers(graph, edit.answers)
+    : [];
+
+  let next = JSON.parse(JSON.stringify(graph)) as TaskGraph;
   if (edit.goal !== undefined) {
     next.objective = edit.goal.trim();
     if (!next.objective) throw new Error("task.update goal must be non-empty");
-    if (!/整理下载/.test(next.objective)) {
-      next.blockers = (next.blockers ?? []).filter(
-        (issue) => issue.code !== "NEEDS_USER_DECISION",
-      );
-      if (next.preview) {
-        next.preview.clarifications = next.preview.clarifications.filter(
-          (line) => !line.includes("整理下载") && !line.includes("预览"),
-        );
-      }
-    }
   }
   if (edit.delegation !== undefined) {
     if (edit.delegation === "lead-only") {
@@ -282,22 +572,33 @@ export async function updateTask(
         distinctOwners: [],
       };
       next.blockers = (next.blockers ?? []).filter(
-        (issue) => issue.code !== "LEAD_SOLO_CONFLICT" && issue.code !== "INDEPENDENT_REVIEW_CONFLICT",
+        (issue) =>
+          !["LEAD_SOLO_CONFLICT", "INDEPENDENT_REVIEW_CONFLICT", "MISSING_INDEPENDENT_REVIEW"].includes(
+            issue.code,
+          ),
       );
     } else if (edit.delegation === "required") {
       const nonLead = next.nodes.filter((node) => node.role !== "lead").map((node) => node.id);
       const workerNodes =
         next.delegation.workerNodes.length > 0
-          ? next.delegation.workerNodes.filter((id) => next.nodes.some((node) => node.id === id && node.role !== "lead"))
+          ? next.delegation.workerNodes.filter((id) =>
+              next.nodes.some((node) => node.id === id && node.role !== "lead"),
+            )
           : nonLead;
       next.delegation = {
         ...next.delegation,
         mode: "required",
         workerNodes,
-        minimumWorkers: Math.max(1, Math.min(next.delegation.minimumWorkers || 1, workerNodes.length || 1)),
+        minimumWorkers: Math.max(
+          1,
+          Math.min(next.delegation.minimumWorkers || 1, workerNodes.length || 1),
+        ),
       };
       next.blockers = (next.blockers ?? []).filter(
-        (issue) => !["LEAD_SOLO_CONFLICT", "INDEPENDENT_REVIEW_CONFLICT", "MISSING_INDEPENDENT_REVIEW"].includes(issue.code),
+        (issue) =>
+          !["LEAD_SOLO_CONFLICT", "INDEPENDENT_REVIEW_CONFLICT", "MISSING_INDEPENDENT_REVIEW"].includes(
+            issue.code,
+          ),
       );
     } else {
       next.delegation = {
@@ -313,11 +614,11 @@ export async function updateTask(
     if (change.writeScopes !== undefined) node.writeScopes = [...change.writeScopes];
     if (change.acceptance !== undefined) node.acceptance = [...change.acceptance];
   }
-  const validation = validateGraph(next);
-  const errors = validation.filter((issue) => issue.severity === "error");
-  if (errors.length > 0) {
+  const baseValidation = validateGraph(next);
+  const baseErrors = baseValidation.filter((issue) => issue.severity === "error");
+  if (baseErrors.length > 0) {
     throw new Error(
-      `task.update rejected: ${errors
+      `task.update rejected: ${baseErrors
         .map((issue) => `${issue.code}: ${issue.message}`)
         .join("; ")}`,
     );
@@ -327,30 +628,180 @@ export async function updateTask(
       "task.update rejected: lead-only conflicts with independent review (INDEPENDENT_REVIEW_CONFLICT)",
     );
   }
+
+  const previousAnswers = graph.planning?.answers ?? [];
+  const accumulatedAnswers = [...previousAnswers, ...validatedAnswers];
+  const context: PlanningContext = graph.planning?.context
+    ? {
+        ...graph.planning.context,
+        draft: {
+          ...graph.planning.context.draft,
+          revision: next.revision,
+          objective: next.objective,
+          delegation: {
+            ...next.delegation,
+            workerNodes: [...next.delegation.workerNodes],
+            distinctOwners: next.delegation.distinctOwners.map((pair) => [...pair]),
+          },
+          nodes: next.nodes.map((node) => ({
+            id: node.id,
+            title: node.title,
+            role: node.role,
+            readScopes: [...node.readScopes],
+            writeScopes: [...(node.writeScopes ?? [])],
+            acceptance: [...node.acceptance],
+            outputs: [...node.outputs],
+          })),
+        },
+        previousAnswers: accumulatedAnswers,
+      }
+    : await buildPlanningContext(state, next, next.objective, {
+        previousAnswers: accumulatedAnswers,
+      });
+  const leadAgent = state.leadAgent ?? state.agent ?? null;
+  const planner: LeadPlanner | undefined =
+    options.planner ??
+    (leadAgent && (graph.planning?.source === "lead" || options.plannerSource !== undefined || options.planner)
+      ? (request) =>
+          runRuntimeLeadPlanning(state, leadAgent, request, {
+            ...(options.portFactory ? { portFactory: options.portFactory } : {}),
+            ...(options.planningTimeoutMs !== undefined
+              ? { planningTimeoutMs: options.planningTimeoutMs }
+              : {}),
+          })
+      : undefined);
+  // 若被替换的 Lead/初始就是模板草稿但用户现在已选 Lead，也允许 replan。
+  const activePlanner = planner;
+  const shouldReplan =
+    activePlanner !== undefined &&
+    (validatedAnswers.length > 0 ||
+      edit.goal !== undefined ||
+      edit.delegation !== undefined ||
+      changes.length > 0);
+  let source: PlanPreview["source"] =
+    graph.planning?.source ?? graph.preview?.source ?? "template";
+  let replanReasons: string[] = [];
+  if (shouldReplan && activePlanner) {
+    const plannerSource = options.plannerSource ?? (options.planner ? "fixture" : "lead");
+    try {
+      const raw = await activePlanner({
+        context,
+        draft: next,
+        answers: accumulatedAnswers,
+        phase: "replan",
+      });
+      const proposal = parsePlanProposal(raw);
+      next = applyProposal(next, proposal, {
+        source: plannerSource,
+        previousQuestions: graph.preview?.questions ?? [],
+      });
+      // 已回答的问题不能在修订后的提案里复活（即使 Lead 又原样返回）。
+      const answeredIds = new Set(accumulatedAnswers.map((answer) => answer.questionId));
+      if (next.preview?.questions?.some((question) => answeredIds.has(question.id))) {
+        const remaining = next.preview.questions.filter(
+          (question) => !answeredIds.has(question.id),
+        );
+        next.preview = {
+          ...next.preview,
+          questions: remaining,
+          clarifications: remaining.map((question) => question.text),
+        };
+        next.blockers = (next.blockers ?? []).filter(
+          (issue) =>
+            !(
+              issue.code === "PLAN_QUESTION_UNANSWERED" &&
+              issue.path !== undefined &&
+              answeredIds.has(issue.path)
+            ),
+        );
+      }
+      source = plannerSource;
+      replanReasons = [...(next.preview?.reasons ?? [])];
+    } catch (error) {
+      const code =
+        error !== null &&
+        typeof error === "object" &&
+        typeof (error as { code?: unknown }).code === "string" &&
+        (error as { code: string }).code.startsWith("ERR_PLAN_")
+          ? (error as { code: string }).code
+          : "ERR_PLAN_REPLAN_FAILED";
+      throw Object.assign(
+        new Error(
+          `Lead replanning failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        ),
+        { serviceCode: code },
+      );
+    }
+  } else if (validatedAnswers.length > 0) {
+    next = applyAnswersLocally(next, validatedAnswers, source);
+  } else {
+    // 纯宿主编辑（无 Lead 修订）：不再复制旧 preview 的 reasons/clarifications；
+    // 若改了目标，旧问题不再适用，清掉待决问题与对应阻塞。
+    if (edit.goal !== undefined) {
+      next.blockers = (next.blockers ?? []).filter(
+        (issue) => issue.code !== "PLAN_QUESTION_UNANSWERED",
+      );
+      if (next.preview) {
+        next.preview = {
+          ...next.preview,
+          questions: [],
+          clarifications: [],
+        };
+      }
+    }
+  }
+
+  const finalValidation = validateGraph(next);
+  const finalErrors = finalValidation.filter((issue) => issue.severity === "error");
+  if (finalErrors.length > 0) {
+    throw new Error(
+      `task.update rejected: ${finalErrors
+        .map((issue) => `${issue.code}: ${issue.message}`)
+        .join("; ")}`,
+    );
+  }
   next.revision = graph.revision + 1;
   next.state = "draft";
   next.hash = null;
-  next.blockers = (next.blockers ?? []).filter(
-    (issue) =>
-      ![
-        "MISSING_ACCEPTANCE",
-        "MALFORMED_SCOPE",
-        "UNSCOPED_WRITE",
-        "MISSING_APPROVAL_OPERATIONS",
-        "READ_ONLY_HAS_WRITE_SCOPE",
-        "MISSING_WORKERS",
-        "MISSING_REQUIRED_WORKER",
-      ].includes(issue.code),
-  );
+  if (next.planning) {
+    next.planning = {
+      ...next.planning,
+      source,
+      context,
+      answers: accumulatedAnswers,
+    };
+    delete next.planning.leadError;
+  } else {
+    next.planning = {
+      sessionId: `plan_${next.graphId}`,
+      source,
+      leadConfigId: leadAgent?.candidateId ?? null,
+      context,
+      answers: accumulatedAnswers,
+    };
+  }
+  const basePreview = next.preview ?? fallbackPreview(next, source);
+  const remainingQuestions = basePreview.questions ?? [];
+  const expanded = permissionExpanded(graph, next);
+  const reasons = [
+    ...replanReasons,
+    ...finalValidation
+      .filter((issue) => issue.severity === "warning")
+      .map((issue) => issue.message),
+    ...(expanded ? ["权限范围变化，需要重新确认"] : []),
+  ];
   next.preview = {
-    mode: graph.preview?.mode ?? graph.workspace.mode,
+    ...basePreview,
+    mode: basePreview.mode ?? graph.preview?.mode ?? graph.workspace.mode,
     nodeCount: next.nodes.length,
-    reasons: [
-      ...(graph.preview?.reasons ?? []),
-      `草稿修订到版本 ${next.revision}`,
-    ],
+    reasons: [...new Set(reasons)],
+    questions: remainingQuestions,
+    clarifications: remainingQuestions.map((question) => question.text),
     requiresConfirmation: true,
-    clarifications: [...(graph.preview?.clarifications ?? [])],
+    source,
+    ...(basePreview.leadError ? { leadError: basePreview.leadError } : {}),
   };
   state.graphs[edit.graphId] = next;
   await saveProjectState(state);
