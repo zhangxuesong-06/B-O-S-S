@@ -40,6 +40,14 @@
 
 ## 工作记录
 
+### 2026-12-24 — P0 路线 A OpenCode 生产接入与受管原生 TUI（`200dd32`）
+
+- **适配器**：新增 `src/adapters/opencode-server.ts`（`OpenCodeServerPort`）。进程开关 `BOSS_OPENCODE_TRANSPORT=server` 时 `configFor` 把 OpenCode 的 transport 设为 `opencode-server`，`portFor` 路由到该适配器；启动 `opencode serve` 临时端口、解析 stdout 密码（HTTP Basic），`POST /api/session` 后 `GET` 复核真实会话目录；`/api/session/{id}/prompt`（唯一消息 id）、`/api/event` SSE 归一为 `message.delta`/`tool.update`/`permission.request`（引用绑定 `Permission.Request.id`）、permission reply（approve→once/deny→reject）、`session/interrupt`、`resume` 仅恢复已存在会话（缺失即报错不隐式新建）。`RuntimeSession.nativeAttach` 只存内存。
+- **服务受管 TUI**：`solo-run` 启动/结束回调经 `graph-team`/`tasks` 接到服务 `run.start` 的 `onSession/onSessionEnd`；服务通过 `terminalHost.create` 启动原生 TUI 窗格（`pane_<nodeId>_native`、`sessionId=<structured>_native`、`route.sessionId` 同步、`observing` 只读），尝试结束 stop。env 只存在宿主内存 spec，不进快照/`project.json`/`terminals.json`。
+- **真实联调**：隔离 XDG/工作区，OpenCode 2.5.1 + 本机 `ollama/qwen2.5:0.5b`（零外部额度）；`runTask` server 模式 11860ms `completed`、真实 `nativeSessionId`/argv/onSessionEnd；`createService` + 默认 ConPTY 宿主运行中看到 `pane_edit_native` 终端窗格并显示 TUI 首屏、结束后 alive=false、快照无密码/nativeAttach、terminals.json 无 env。证据：`E:/boss-backups/p0-evidence-2026-12-24/opencode/service-managed-tui.json`、`server-adapter-run.json`。
+- **测试**：新增 `test/p0-native-terminal.test.mjs`（假终端宿主验证创建、argv/session、结束回收、不泄露 env）；`p0-native-terminal + planning-session + T04 + T09 + backend-service-dispatch` 共 50 项（48 通过 / 0 失败 / 2 跳过）。交接 `docs/TO-FRONTEND-2026-12-24c.md`。
+- **未做/限制**：Codex 生产适配器与受管 TUI 未接线（P0 矩阵/审批形状修正已完成）；屏幕 `cursor/cells/scrollback` 格式仍待前端确认；SSE 历史对账仅 GET 校验。更强 Codex 模型调用遇提供方限额，未追加额度。
+
 ### 2026-12-24 — P1 Lead 动态规划与 Codex 审批响应形状（`8220a45`、`306c61e`）
 
 - **动态规划契约**：`TaskGraphSnapshot.preview` / `TaskSummary.preview` 增加 `questions[]`（id/text/options[id,label,impact]/recommendedOptionId/recommendationReason，options=[] 开放题）、`candidates[]`、推荐候选与理由、`source`（lead/fixture/template/fallback）、`leadError`；旧 `clarifications` 保留并由问题派生。`task.create` 增可选 `businessGoal`，`task.update` 增 `answers[]`（绑定问题/选项/版本）。共享契约、后端校验、读模型、服务回执同步提交。
