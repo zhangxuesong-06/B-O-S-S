@@ -1,0 +1,46 @@
+{
+  "source": "real Lead model call (isolated OpenCode server /api/session/prompt)",
+  "model": "ollama/qwen2.5:0.5b (local, no external quota)",
+  "task": "帮我整理下载文件夹",
+  "note": "约束式真实生成练习；更强 Codex 模型因提供方使用限额未继续请求，未购买/追加额度。",
+  "proposal": {
+    "objective": "Organize Downloads folder",
+    "questions": [
+      {
+        "id": "q_action",
+        "text": "Should I only create a preview list or actually move files?",
+        "options": [
+          {
+            "id": "preview",
+            "label": "Create preview list",
+            "impact": "No files changed"
+          },
+          {
+            "id": "move",
+            "label": "Move files",
+            "impact": "Files moved"
+          }
+        ],
+        "recommendedOptionId": "preview",
+        "recommendationReason": "Preview is safer"
+      }
+    ],
+    "candidates": [
+      {
+        "id": "c_preview",
+        "label": "Preview first",
+        "impact": "Read only",
+        "recommended": true
+      }
+    ],
+    "recommendedCandidateId": "c_preview",
+    "recommendationReason": "Safe default",
+    "delegation": {
+      "mode": "lead-only"
+    },
+    "reasons": [
+      "Confirm output form first"
+    ],
+    "requiresConfirmation": true
+  }
+}

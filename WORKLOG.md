@@ -40,6 +40,15 @@
 
 ## 工作记录
 
+### 2026-12-24 — P1 Lead 动态规划与 Codex 审批响应形状（`8220a45`、`306c61e`）
+
+- **动态规划契约**：`TaskGraphSnapshot.preview` / `TaskSummary.preview` 增加 `questions[]`（id/text/options[id,label,impact]/recommendedOptionId/recommendationReason，options=[] 开放题）、`candidates[]`、推荐候选与理由、`source`（lead/fixture/template/fallback）、`leadError`；旧 `clarifications` 保留并由问题派生。`task.create` 增可选 `businessGoal`，`task.update` 增 `answers[]`（绑定问题/选项/版本）。共享契约、后端校验、读模型、服务回执同步提交。
+- **去掉固定业务映射**：删除 `graph.ts` 中“整理下载”关键词→固定问题/阻塞；`explicitFileMode` 仅文件/Git 管理方式，`businessGoal` 独立；`preview.reasons/clarifications` 不再从旧版本复制，按新提案/校验重新生成。
+- **Lead 规划会话与重规划**：`src/planning/proposal.ts` 提供提案 JSON 提取/形状校验、唯一问题/选项/推荐引用校验、应用到草稿后重跑 `validateGraph`、回答绑定校验与本地清除；`src/planning/fixtures.ts` 为可复现夹具。`task.create` 在注入 `planner` 或选定 Lead/成员时通过受限只读副本规划（`leadPlanningPrompt`，不允许工具/文件改动）；初次失败降级 `source:"fallback"`+`leadError` 保留草稿。`task.update` 回答先校验（过期版本 `ERR_PLAN_REVISION_STALE`、未知选项 `ERR_PLAN_ANSWER_UNKNOWN_OPTION`、过期/已答/串题 `ERR_PLAN_ANSWER_STALE`、冲突重复 `ERR_PLAN_ANSWER_CONFLICT`、空/非法 `ERR_PLAN_ANSWER_INVALID`），成功原子 revision+1、保留未答问题与阻塞、清除已答问题及其阻塞、已答问题不复活；重规划失败/非 JSON 保持旧草稿；权限范围扩大追加提示并保持需确认。回答、确认、工具批准、写回四个决定分开；未确认不启动执行/不改文件。
+- **Codex 审批形状修复（`306c61e`）**：`codex.ts` 按 server request 方法返回响应：`item/commandExecution|fileChange/requestApproval` → `{decision:"accept"|"decline"}`；旧 `execCommandApproval|applyPatchApproval` → `{decision:"approved"|"abort"}`；`item/permissions/requestApproval` → `{permissions:...}` / 空权限+`scope:"turn"`。新增 T04 测试覆盖四类方法。
+- **夹具/样例**：`docs/fixtures/planning-samples-2026-12-24.json`（请求/回执成功与失败码）、`docs/fixtures/lead-proposal-real-2026-12-24.json`（隔离 OpenCode server + 本机 `ollama/qwen2.5:0.5b` 真实生成并脱敏；更高 Codex 模型遇到提供方限额未继续请求/未追加额度）。交接 `docs/TO-FRONTEND-2026-12-24b.md`。
+- **测试**：新增 `test/planning-session.test.mjs` 6 项（两种无关任务提案不同、回答一题留另一题、过期/未知选项/已答/冲突/空答拒绝、零问题小任务、非法提案降级与修订原子失败、权限扩大需重新确认、service 契约快照与失败码/不执行）。合并 T09/T10/backend-service/dispatch/read-model/planning-session/T04 共 **145 项：143 通过 / 0 失败 / 2 跳过**。
+
 ### 2026-12-24 — P0 原生 TUI 同会话验证（OpenCode 2.5.1 / Codex 0.180.0-alpha.5.1）
 
 - **验证环境**：独立临时工作区与隔离 XDG/CODEX_HOME（复制凭据配置，不改全局配置/真实项目）；证据在
