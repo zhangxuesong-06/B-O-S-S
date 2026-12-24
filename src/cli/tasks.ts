@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import type { RequestRef, Route } from "../core/contracts.js";
+import type { RequestRef, Route, RuntimeSession } from "../core/contracts.js";
 import { requestKey } from "../core/validate.js";
 import { LiveBudget, loadLiveProfiles } from "../app/live-budget.js";
 import { attemptRouteFor, runGraphTeam } from "../app/graph-team.js";
@@ -820,6 +820,9 @@ export interface RunTaskOptions {
   onNode?: (nodeId: string, status: string, attemptId?: string) => void | Promise<void>;
   /** 每次视图帧产生时回调（B4：服务据此发布窗格/条目事件）。 */
   onView?: (view: ViewState) => void | Promise<void>;
+  /** 原生适配器会话启动/结束（P0 路线 A：宿主托管原生 TUI 窗格）。 */
+  onSession?: (session: RuntimeSession) => void | Promise<void>;
+  onSessionEnd?: (session: RuntimeSession) => void | Promise<void>;
   /**
    * 登记某个节点的中止控制器。
    *
@@ -1721,6 +1724,8 @@ async function runGraphTask(
     ...(options.portFactory ? { portFactory: options.portFactory } : {}),
     ...(options.scopeProbe ? { scopeProbe: options.scopeProbe } : {}),
     ...(options.onView ? { onView: options.onView } : {}),
+    ...(options.onSession ? { onSession: options.onSession } : {}),
+    ...(options.onSessionEnd ? { onSessionEnd: options.onSessionEnd } : {}),
     permissionPreflight: async (node, agent) => {
       const binding = bindings[node.id];
       if (!binding) {
@@ -1943,6 +1948,8 @@ async function runSelectedAgent(
       },
       abort: controller.signal,
       ...(options.portFactory ? { portFactory: options.portFactory } : {}),
+      ...(options.onSession ? { onSession: options.onSession } : {}),
+      ...(options.onSessionEnd ? { onSessionEnd: options.onSessionEnd } : {}),
     });
   } finally {
     options.onAbort?.(node.id, null, attemptId);

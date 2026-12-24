@@ -23,6 +23,7 @@ import path from "node:path";
 import { acpPort } from "../adapters/acp.js";
 import { codexPort } from "../adapters/codex.js";
 import { commandPort } from "../adapters/command.js";
+import { openCodeServerPort } from "../adapters/opencode-server.js";
 import type {
   LaunchConfig,
   RequestRef,
@@ -47,7 +48,7 @@ export interface SelectedAgent {
   product: string;
   executable: string;
   argv: string[];
-  transport: "acp" | "app-server" | "command";
+  transport: "acp" | "app-server" | "command" | "opencode-server";
   version: string | null;
   profile: string;
   identityHash: string;
@@ -125,6 +126,9 @@ export interface SoloRunOptions {
   decide: (pending: SoloPending) => Promise<"approve" | "deny">;
   onPending?: (pending: SoloPending[]) => void | Promise<void>;
   onView?: (view: ViewState) => void;
+  /** 原生同会话适配器启动/结束时通知宿主（P0 路线 A）。 */
+  onSession?: (session: RuntimeSession) => void | Promise<void>;
+  onSessionEnd?: (session: RuntimeSession) => void | Promise<void>;
   /** 事件流里等不到下一件事时的上限。 */
   timeoutMs?: number;
   portFactory?: (config: LaunchConfig) => RuntimePort;
@@ -251,7 +255,14 @@ export const configFor = (agent: SelectedAgent): LaunchConfig => ({
   profile: agent.profile,
   version: agent.version,
   identityHash: agent.identityHash,
-  transport: agent.transport,
+  // P0 路线 A：OpenCode 可由 BOSS 托管 v2 server（HTTP/SSE）同时供原生 TUI
+  // 附着；默认保留既有 ACP，显式开关切换到 server 适配器。
+  transport:
+    /opencode/i.test(agent.product) &&
+    (process.env.BOSS_OPENCODE_TRANSPORT === "server" ||
+      agent.transport === "opencode-server")
+      ? "opencode-server"
+      : agent.transport,
   requestedModel: agent.requestedModel ?? null,
   ...(agent.product && /opencode/i.test(agent.product)
     ? { env: { OPENCODE_DISABLE_MODELS_FETCH: "1" } }
@@ -269,7 +280,9 @@ export const portFor = (config: LaunchConfig, factory?: (c: LaunchConfig) => Run
     ? acpPort(config)
     : config.transport === "app-server"
       ? codexPort(config)
-      : commandPort(config));
+      : config.transport === "opencode-server"
+        ? openCodeServerPort(config)
+        : commandPort(config));
 
 /** 复制项目到运行目录，跳过应用数据与运行目录本身。 */
 async function copyBase(
@@ -472,6 +485,11 @@ export async function runSoloAgent(
     };
   }
 
+  try {
+    await options.onSession?.(session);
+  } catch (error) {
+    entries(`原生会话窗格未启动：${error instanceof Error ? error.message : String(error)}`, "result", "host");
+  }
   const pending: SoloPending[] = [];
   let finalText = "";
   let sendOutcome: "done" | { error: string } | null = null;
@@ -743,6 +761,11 @@ export async function runSoloAgent(
       await port.stop(session);
     } catch {
       // 停止失败不改变结果判定；会话记录保留。
+    }
+    try {
+      await options.onSessionEnd?.(session);
+    } catch {
+      // 收尾回调失败不改变结果判定。
     }
   }
 

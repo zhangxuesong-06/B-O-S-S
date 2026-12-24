@@ -319,6 +319,19 @@ export interface RuntimeSession {
   /** 握手/选型回执里确认的模型；不等于本回合实际报告。 */
   selectedModel?: string | null;
   state: SessionState;
+  /**
+   * 同一真实会话的原生 TUI 启动参数（P0 路线 A）。
+   *
+   * 仅内存交给受管终端宿主启动观察窗格；env 含临时服务凭据，绝不写进
+   * 快照或持久化的 terminals.json。
+   */
+  nativeAttach?: {
+    executable: string;
+    argv: string[];
+    cwd: string;
+    env?: Record<string, string>;
+    product?: string;
+  };
 }
 
 export interface MessageInput {
