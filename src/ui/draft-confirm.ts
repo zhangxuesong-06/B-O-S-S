@@ -18,6 +18,29 @@ import type { BackendSnapshot, TaskGraphSnapshot } from "../frontend/contracts.j
 /** 确认页给用户的选项。 */
 export type ConfirmChoice = "confirm" | "cancel" | "adjust";
 
+/** 确认页上可编辑的一个节点。 */
+export interface DraftNodeView {
+  nodeId: string;
+  title: string;
+  role: string;
+  readScopes: string[];
+  writeScopes: string[];
+  acceptance: string[];
+}
+
+/**
+ * 一条阻塞项，区分能靠用户操作解决与运行环境不足。
+ *
+ * 旧实现只给消息文本，向导一律停下。可回答的阻塞与运行条件不足的阻塞处理
+ * 方式不同：前者继续让用户输入，后者才停下说明补救办法。
+ */
+export interface DraftBlocker {
+  code: string;
+  message: string;
+  /** 用户能在确认页里解决它（回答问题、补范围、改分工）。 */
+  answerable: boolean;
+}
+
 export interface DraftView {
   graphId: string;
   revision: number;
@@ -28,7 +51,35 @@ export interface DraftView {
   clarifications: string[];
   /** 阻塞项；非空时确认前必须处理。 */
   blockers: string[];
+  /** 带代码的阻塞项，供向导区分处理。 */
+  blockerDetails: DraftBlocker[];
+  /** 可编辑的节点；确认页按它选节点、改范围与验收。 */
+  nodes: DraftNodeView[];
 }
+
+/**
+ * 用户在确认页里能解决的阻塞码。
+ *
+ * 不是猜的：updateTask（src/cli/tasks.ts）成功后会清掉这些码——改目标、
+ * 改分工、改节点范围与验收分别对应其中几类。其余阻塞（缺 Agent、缺角色、
+ * 图结构错误等）在确认页里无能为力，向导应当停下并说明补救办法。
+ */
+const ANSWERABLE_BLOCKER_CODES: ReadonlySet<string> = new Set([
+  // 改目标或回答澄清可解。
+  "NEEDS_USER_DECISION",
+  // 改分工可解。
+  "LEAD_SOLO_CONFLICT",
+  "INDEPENDENT_REVIEW_CONFLICT",
+  "MISSING_INDEPENDENT_REVIEW",
+  "MISSING_WORKERS",
+  "MISSING_REQUIRED_WORKER",
+  // 改节点范围与验收可解。
+  "MISSING_ACCEPTANCE",
+  "MALFORMED_SCOPE",
+  "UNSCOPED_WRITE",
+  "MISSING_APPROVAL_OPERATIONS",
+  "READ_ONLY_HAS_WRITE_SCOPE",
+]);
 
 /** 图的节点是否带 B6 的详情字段；旧快照可缺省。 */
 const nodeDetail = (node: TaskGraphSnapshot["nodes"][number]) => {
@@ -66,6 +117,10 @@ export function describeDraft(
       requiresConfirmation: true,
       clarifications: [],
       blockers: ["后端没有返回任务图，无法确认"],
+      blockerDetails: [
+        { code: "NO_GRAPH", message: "后端没有返回任务图，无法确认", answerable: false },
+      ],
+      nodes: [],
     };
   }
   if (expectedGraphId !== undefined && graph.graphId !== expectedGraphId) {
@@ -79,6 +134,10 @@ export function describeDraft(
       requiresConfirmation: true,
       clarifications: [],
       blockers: ["拿到的图不是刚生成的草案"],
+      blockerDetails: [
+        { code: "GRAPH_MISMATCH", message: "拿到的图不是刚生成的草案", answerable: false },
+      ],
+      nodes: [],
     };
   }
 
@@ -194,17 +253,49 @@ export function describeDraft(
       graph.nodes.length > 1,
     clarifications,
     blockers: blockerMessages,
+    blockerDetails: blockers.map((b) => ({
+      code: b.code,
+      message: b.message,
+      answerable: ANSWERABLE_BLOCKER_CODES.has(b.code),
+    })),
+    nodes: nodes.map((node) => ({
+      nodeId: node.nodeId,
+      title: node.title,
+      role: node.role,
+      readScopes: nodeScopes(node).read,
+      writeScopes: nodeScopes(node).write,
+      acceptance: nodeDetail(node).acceptance,
+    })),
   };
 }
 
 /** 分工三选一。 */
 export type DelegationChoice = "auto" | "required" | "lead-only";
 
-/** 用户在确认页可选的修订动作。 */
+/**
+ * 用户在确认页可选的修订动作。
+ *
+ * `node` 只带**用户实际改过的字段**——没改的键不出现，后端因此不会动它们。
+ * 带 `undefined` 与不带是两回事：带 `undefined` 表示"用户明确清空"，不带表示
+ * "保持原样"。这里不折叠这两种意图。
+ */
 export type AdjustAction =
   | { kind: "delegation"; delegation: DelegationChoice }
   | { kind: "goal"; goal: string }
-  | { kind: "scope"; nodeId: string; writeScopes: string[] };
+  | {
+      kind: "node";
+      nodeId: string;
+      readScopes?: string[];
+      writeScopes?: string[];
+      acceptance?: string[];
+    };
+
+/** 一次节点编辑：哪些字段用户碰过。 */
+export interface NodeEdit {
+  readScopes?: string[];
+  writeScopes?: string[];
+  acceptance?: string[];
+}
 
 /**
  * 修订请求体：只带用户改的那一项。
@@ -221,12 +312,43 @@ export function buildUpdate(
   revision: number;
   goal?: string;
   delegation?: DelegationChoice;
-  changes?: Array<{ nodeId: string; writeScopes: string[] }>;
+  changes?: Array<{
+    nodeId: string;
+    readScopes?: string[];
+    writeScopes?: string[];
+    acceptance?: string[];
+  }>;
 } {
   const base = { type: "task.update" as const, graphId: draft.graphId, revision: draft.revision };
   if (action.kind === "delegation") return { ...base, delegation: action.delegation };
   if (action.kind === "goal") return { ...base, goal: action.goal };
-  return { ...base, changes: [{ nodeId: action.nodeId, writeScopes: action.writeScopes }] };
+  // 节点修订：只带用户碰过的键。`in` 判据而不是真值判断——空数组是
+  // "明确清空"，真值判断会把清空整个丢掉。
+  const change: {
+    nodeId: string;
+    readScopes?: string[];
+    writeScopes?: string[];
+    acceptance?: string[];
+  } = { nodeId: action.nodeId };
+  if ("readScopes" in action) change.readScopes = action.readScopes;
+  if ("writeScopes" in action) change.writeScopes = action.writeScopes;
+  if ("acceptance" in action) change.acceptance = action.acceptance;
+  return { ...base, changes: [change] };
+}
+
+/**
+ * 把一行用户输入解析成路径或条件列表。
+ *
+ * 只按逗号类分隔符切（英文逗号、中文逗号、顿号、分号、换行），**不按空格**——
+ * 路径与验收条件里本来就有空格，按空格切会把 `src/my files/` 拆成两项。
+ * 两端空白去掉。空输入得到**空数组**：这是"清空"，不是"不改"，调用方要按
+ * 意图区分。
+ */
+export function parseListInput(text: string): string[] {
+  return text
+    .split(/[,，、;\n\r]+/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
 }
 
 /** 修订后必须重新确认：后端把图打回草稿、版本加一。 */

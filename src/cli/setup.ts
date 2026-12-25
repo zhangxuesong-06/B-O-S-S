@@ -27,7 +27,13 @@ import {
 import { chooseFromList, createKeyReader, keyPickAvailable, type KeyReader } from "./key-pick.js";
 import { discoverModels, type ModelProvider } from "./model-catalog.js";
 import { dataDirFor, loadProjectState } from "./settings.js";
-import { buildUpdate, describeDraft } from "../ui/draft-confirm.js";
+import {
+  buildUpdate,
+  describeDraft,
+  parseListInput,
+  type DraftView,
+  type NodeEdit,
+} from "../ui/draft-confirm.js";
 
 const ask = async (
   rl: ReturnType<typeof createInterface>,
@@ -279,6 +285,114 @@ export interface SetupOptions {
 
 export type WizardPrompt = (question: string, fallback: string) => Promise<string>;
 
+/** 草稿修订轮数上限。耗尽时保留草案，**绝不**替用户确认。 */
+const MAX_DRAFT_ROUNDS = 8;
+
+/**
+ * 收集一次修订。返回 null 表示用户没有改动任何东西。
+ *
+ * 节点编辑只带用户碰过的字段：没改的键不出现，后端因此不动它们。空输入按
+ * "明确清空"处理（空数组），取消则什么都不带——两者不可混。
+ */
+async function collectAdjustment(
+  draft: DraftView,
+  originalGoal: string,
+  prompt: WizardPrompt,
+): Promise<ReturnType<typeof buildUpdate> | null> {
+  const what = (
+    await prompt("调整什么？[1=改目标 / 2=改分工 / 3=改节点范围或验收 / N=返回]：", "n")
+  ).trim();
+
+  if (what === "1") {
+    const goalText = (await prompt("新的目标：", originalGoal)).trim();
+    if (!goalText) return null;
+    return buildUpdate(draft, { kind: "goal", goal: goalText });
+  }
+
+  if (what === "2") {
+    const mode = (
+      await prompt("分工方式？[1=自动 / 2=必须委派 / 3=仅 Lead]：", "1")
+    ).trim();
+    const delegation =
+      mode === "2" ? "required" : mode === "3" ? "lead-only" : "auto";
+    return buildUpdate(draft, { kind: "delegation", delegation });
+  }
+
+  if (what !== "3") return null;
+
+  // 选节点：先列出编号，认不出的输入不猜。
+  if (draft.nodes.length === 0) {
+    console.log("这张图没有可编辑的节点。");
+    return null;
+  }
+  draft.nodes.forEach((node, index) => {
+    console.log(`  ${index + 1}. ${node.nodeId} · ${node.title} · ${node.role}`);
+  });
+  const pick = (await prompt(`选择节点 [1-${draft.nodes.length}]：`, "")).trim();
+  const index = Number(pick) - 1;
+  const node = Number.isInteger(index) ? draft.nodes[index] : undefined;
+  if (!node) {
+    console.log(`无法识别节点编号「${pick}」：没有改动。`);
+    return null;
+  }
+
+  // 看当前职责与范围，再决定改什么。
+  console.log("");
+  console.log(`节点 ${node.nodeId} · ${node.title} · ${node.role}`);
+  console.log(`  读取范围：${node.readScopes.join("、") || "（未设）"}`);
+  console.log(`  写入范围：${node.writeScopes.join("、") || "（未设）"}`);
+  console.log(`  验收条件：${node.acceptance.join("；") || "（未设）"}`);
+
+  const edit: NodeEdit = {};
+  const field = (
+    await prompt("改哪一项？[1=读取范围 / 2=写入范围 / 3=验收条件 / N=返回]：", "n")
+  ).trim();
+  if (field === "1") {
+    const text = await prompt(
+      "新的读取范围（逗号分隔；直接回车=清空，输入 - 保持不变）：",
+      "-",
+    );
+    if (text.trim() !== "-") edit.readScopes = parseListInput(text);
+  } else if (field === "2") {
+    const text = await prompt(
+      "新的写入范围（逗号分隔；直接回车=清空，输入 - 保持不变）：",
+      "-",
+    );
+    if (text.trim() !== "-") edit.writeScopes = parseListInput(text);
+  } else if (field === "3") {
+    const text = await prompt(
+      "新的验收条件（逗号分隔；直接回车=清空，输入 - 保持不变）：",
+      "-",
+    );
+    if (text.trim() !== "-") edit.acceptance = parseListInput(text);
+  } else {
+    return null;
+  }
+
+  // 一个键都没碰：不算改动。
+  if (
+    !("readScopes" in edit) &&
+    !("writeScopes" in edit) &&
+    !("acceptance" in edit)
+  ) {
+    return null;
+  }
+
+  // 确认本次修改：用户看到实际要发出去的内容再点头。
+  console.log("");
+  console.log("本次修改：");
+  if ("readScopes" in edit) console.log(`  读取范围 → ${edit.readScopes?.join("、") || "（清空）"}`);
+  if ("writeScopes" in edit) console.log(`  写入范围 → ${edit.writeScopes?.join("、") || "（清空）"}`);
+  if ("acceptance" in edit) console.log(`  验收条件 → ${edit.acceptance?.join("；") || "（清空）"}`);
+  const yes = (await prompt("发出这次修改？[y/N]：", "n")).trim();
+  if (!/^y(es)?$/i.test(yes)) {
+    console.log("已取消这次修改：草案保持原样。");
+    return null;
+  }
+
+  return buildUpdate(draft, { kind: "node", nodeId: node.nodeId, ...edit });
+}
+
 /**
  * 从一句目标创建、确认、运行并交付；向导和主界面共用。
  *
@@ -315,8 +429,13 @@ export async function runGoalWizard(
   if (!autoApprove && hintNeedsConfirm) {
     // 修订循环：每次调整由后端生成新版本，重新取图再显示；确认用**刚显示的**
     // 版本。用户看到的草案与确认的图必须一致。
-    let confirmedRevision = revision;
-    for (let round = 0; round < 8; round += 1) {
+    //
+    // `confirmed` 只在用户对**当前所见版本**明确答 y 时才置位。循环耗尽、取消、
+    // 异常、答非所问——任何一种都不进入 task.confirm。旧实现跑满 8 轮后会
+    // 无条件落到确认，那等于替用户确认了一张他没点头的图。
+    let confirmed: { graphId: string; revision: number } | null = null;
+    let exhausted = false;
+    for (let round = 0; round < MAX_DRAFT_ROUNDS; round += 1) {
       const snapshot = await client.reload({ graphId });
       const draft = describeDraft(snapshot, graphId);
       console.log("");
@@ -325,15 +444,25 @@ export async function runGoalWizard(
       if (draft.graphId !== graphId) {
         throw new Error(`任务图对不上：要的是 ${graphId}，拿到的是 ${draft.graphId}`);
       }
-      if (draft.blockers.length > 0) {
+
+      // 阻塞分两类：用户能在确认页里解决的（回答、补范围、改分工）继续让他输入；
+      // 运行条件不足的（缺 Agent、缺角色、图结构错误）才停下说明补救办法。
+      // 旧实现先查 blockers 一律 return，用户明明能靠调整解除阻塞却被直接退出。
+      const hard = draft.blockerDetails.filter((b) => !b.answerable);
+      if (hard.length > 0) {
         console.log("");
-        console.log("有阻塞项，请先补配 Agent、改目标或调整范围后再确认。");
+        console.log("有无法在确认页解决的阻塞项，请先处理后再确认：");
+        for (const blocker of hard) console.log(`  ${blocker.message}`);
         return;
       }
+      if (draft.blockerDetails.length > 0) {
+        console.log("");
+        console.log("上面的阻塞项可以在本页调整解除：改目标、改分工或改节点范围与验收。");
+      }
+      // 澄清问题在动态提案契约到位前没有回答通道：如实说明，不猜选项。
       if (draft.clarifications.length > 0) {
         console.log("");
-        console.log("需要先回答上面的问题；本向导暂不支持在确认页内回答。");
-        return;
+        console.log("后端要求先回答上面的问题；本向导暂不支持在确认页内回答，可以改目标绕过。");
       }
 
       const answer = (
@@ -341,7 +470,8 @@ export async function runGoalWizard(
       ).trim();
 
       if (/^y(es)?$/i.test(answer)) {
-        confirmedRevision = draft.revision;
+        // 用户点头的是**当前显示的这个版本**。
+        confirmed = { graphId: draft.graphId, revision: draft.revision };
         break;
       }
       if (!/^a(djust)?$/i.test(answer)) {
@@ -349,22 +479,7 @@ export async function runGoalWizard(
         return;
       }
 
-      // 调整：改目标或改分工，由后端生成新版本。
-      const what = (
-        await prompt("调整什么？[1=改目标 / 2=改分工 / N=返回]：", "n")
-      ).trim();
-      let update: ReturnType<typeof buildUpdate> | null = null;
-      if (what === "1") {
-        const goalText = (await prompt("新的目标：", goal)).trim();
-        if (goalText) update = buildUpdate(draft, { kind: "goal", goal: goalText });
-      } else if (what === "2") {
-        const mode = (
-          await prompt("分工方式？[1=自动 / 2=必须委派 / 3=仅 Lead]：", "1")
-        ).trim();
-        const delegation =
-          mode === "2" ? "required" : mode === "3" ? "lead-only" : "auto";
-        update = buildUpdate(draft, { kind: "delegation", delegation });
-      }
+      const update = await collectAdjustment(draft, goal, prompt);
       if (!update) {
         console.log("没有改动：继续显示当前草案。");
         continue;
@@ -377,15 +492,25 @@ export async function runGoalWizard(
         continue;
       }
       console.log("已生成新版本，请重新审阅。");
+      if (round === MAX_DRAFT_ROUNDS - 1) exhausted = true;
     }
 
-    const confirmed = await client.send({
+    if (!confirmed) {
+      console.log(
+        exhausted
+          ? `已到修订次数上限（${MAX_DRAFT_ROUNDS} 轮）：任务图保留为草案，没有启动运行。`
+          : "没有明确确认：任务图保留为草案，没有启动运行。",
+      );
+      return;
+    }
+
+    const sent = await client.send({
       type: "task.confirm",
-      graphId,
-      revision: confirmedRevision,
+      graphId: confirmed.graphId,
+      revision: confirmed.revision,
     });
-    if (confirmed.status !== "completed") {
-      throw new Error(confirmed.detail ?? "task.confirm was refused");
+    if (sent.status !== "completed") {
+      throw new Error(sent.detail ?? "task.confirm was refused");
     }
     console.log(`任务 ${graphId} 已确认，开始运行…`);
   } else {

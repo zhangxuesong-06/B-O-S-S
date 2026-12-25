@@ -121,17 +121,30 @@ export function reduceTerminalPane(
           : { operator: typeof operator === "string" && operator ? operator : null }),
       };
     }
-    case "pane.screen":
+    case "pane.screen": {
       if (!isScreenBuffer(payload.screen)) return state;
-      return {
-        ...state,
-        screen: {
-          columns: payload.screen.columns,
-          rows: payload.screen.rows,
-          lines: [...payload.screen.lines],
-          alternateScreen: payload.screen.alternateScreen,
-        },
+      // 整份透传并深拷贝数组：逐字段重建会把后端新增的可选字段
+      // （cursor / cells / scrollback）静默丢掉——事件路径拿不到样式，
+      // 只有快照路径能，两条路径会画出不同的屏幕。
+      //
+      // 这三个字段还不在共享契约里（后端待提交），所以这里按 unknown 读，
+      // 不在前端自行扩 ScreenBuffer 类型。
+      const screen = payload.screen as ScreenBuffer & Record<string, unknown>;
+      const next: ScreenBuffer & Record<string, unknown> = {
+        ...screen,
+        lines: [...screen.lines],
       };
+      if (Array.isArray(screen.scrollback)) next.scrollback = [...screen.scrollback];
+      if (Array.isArray(screen.cells)) {
+        next.cells = (screen.cells as unknown[]).map((row) =>
+          Array.isArray(row) ? row.map((cell) => ({ ...(cell as object) })) : [],
+        );
+      }
+      if (screen.cursor && typeof screen.cursor === "object") {
+        next.cursor = { ...(screen.cursor as object) };
+      }
+      return { ...state, screen: next };
+    }
     default:
       return state;
   }

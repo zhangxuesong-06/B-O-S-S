@@ -5785,3 +5785,335 @@ test("draft_adjustment_bumps_the_revision_and_confirms_the_shown_one", async () 
     },
   );
 });
+
+test("node_edit_sends_only_the_fields_the_user_touched", async () => {
+  // 未修改的节点与字段必须原样保护：只带用户碰过的键。
+  // 带 undefined（明确清空）与不带（保持原样）是两种意图，不能折叠。
+  const { buildUpdate, parseListInput } = await import("../dist/ui/draft-confirm.js");
+  const draft = {
+    graphId: "tg_1",
+    revision: 4,
+    lines: [],
+    requiresConfirmation: true,
+    clarifications: [],
+    blockers: [],
+    blockerDetails: [],
+    nodes: [],
+  };
+
+  const actual = {
+    // 只改写入范围：读取范围与验收不带。
+    writeOnly: buildUpdate(draft, { kind: "node", nodeId: "implement", writeScopes: ["lib/"] }),
+    // 明确清空写入范围：空数组要带出去。
+    cleared: buildUpdate(draft, { kind: "node", nodeId: "implement", writeScopes: [] }),
+    // 三项都改。
+    all: buildUpdate(draft, {
+      kind: "node",
+      nodeId: "cases",
+      readScopes: ["lib/", "checks/"],
+      writeScopes: ["checks/"],
+      acceptance: ["用例覆盖边界"],
+    }),
+    // 没碰任何字段：changes 里只有 nodeId。
+    untouched: buildUpdate(draft, { kind: "node", nodeId: "spec" }),
+    // 解析：中文逗号、顿号、分号、换行都切；空格不切。
+    list: parseListInput("lib/, checks/，src/my files/、文档;说明\n第二行"),
+    emptyList: parseListInput("   "),
+  };
+
+  assert.deepEqual(actual, {
+    writeOnly: {
+      type: "task.update",
+      graphId: "tg_1",
+      revision: 4,
+      changes: [{ nodeId: "implement", writeScopes: ["lib/"] }],
+    },
+    cleared: {
+      type: "task.update",
+      graphId: "tg_1",
+      revision: 4,
+      changes: [{ nodeId: "implement", writeScopes: [] }],
+    },
+    all: {
+      type: "task.update",
+      graphId: "tg_1",
+      revision: 4,
+      changes: [
+        {
+          nodeId: "cases",
+          readScopes: ["lib/", "checks/"],
+          writeScopes: ["checks/"],
+          acceptance: ["用例覆盖边界"],
+        },
+      ],
+    },
+    untouched: {
+      type: "task.update",
+      graphId: "tg_1",
+      revision: 4,
+      changes: [{ nodeId: "spec" }],
+    },
+    list: ["lib/", "checks/", "src/my files/", "文档", "说明", "第二行"],
+    emptyList: [],
+  });
+});
+
+test("draft_loop_never_confirms_without_an_explicit_yes", async () => {
+  // 修订轮数耗尽、答非所问、取消——任何一种都不许进入 task.confirm。
+  // 旧实现跑满 8 轮后无条件落到底下的确认，等于替用户确认一张他没点头的图。
+  const { runGoalWizard } = await import("../dist/cli/setup.js");
+  const base = snapshotFixture();
+  const graphAt = (revision) => ({
+    ...base.graph,
+    graphId: "tg_team",
+    revision,
+    state: "draft",
+    nodes: [
+      {
+        nodeId: "implement",
+        title: "实现",
+        role: "implementation",
+        readScopes: ["lib/"],
+        writeScopes: ["lib/"],
+        acceptance: ["转换函数通过用例"],
+      },
+    ],
+    edges: [],
+    blockers: [],
+    issues: [],
+    preview: {
+      mode: "team",
+      nodeCount: 1,
+      requiresConfirmation: true,
+      clarifications: [],
+      reasons: [],
+    },
+  });
+
+  const runWith = async (answerFor) => {
+    const transport = fakeTransport({ ...base, graph: graphAt(1) }, []);
+    transport.snapshots = Array.from({ length: 12 }, () => ({ ...base, graph: graphAt(1) }));
+    transport.setReceipt((envelope) => {
+      if (envelope.type === "task.create") {
+        return {
+          status: "completed",
+          result: {
+            task: {
+              graphId: "tg_team",
+              revision: 1,
+              state: "draft",
+              nodeCount: 1,
+              issues: [],
+              preview: { mode: "team", nodeCount: 1, requiresConfirmation: true, clarifications: [], reasons: [] },
+            },
+            daemonCount: 1,
+          },
+        };
+      }
+      if (envelope.type === "task.update") {
+        return { status: "completed", result: { task: { graphId: "tg_team", revision: 2, state: "draft", hash: null }, daemonCount: 1 } };
+      }
+      return { status: "rejected", detail: `unexpected ${envelope.type}` };
+    });
+    const client = new FrontendClient(transport);
+    await client.open();
+    transport.deliver();
+    const prompt = async (question, fallback) => answerFor(question, fallback);
+    const log = console.log;
+    console.log = () => {};
+    try {
+      await runGoalWizard(client, "整理下载文件", prompt, false, "change-and-verify");
+    } finally {
+      console.log = log;
+    }
+    const types = transport.calls.execute.map((e) => e.type);
+    await client.close();
+    return types;
+  };
+
+  // 一路调整到耗尽：每轮都选"调整→改分工"。
+  const exhausted = await runWith((question, fallback) => {
+    if (question.includes("确认这张任务图")) return "a";
+    if (question.includes("调整什么")) return "2";
+    if (question.includes("分工方式")) return "2";
+    return fallback;
+  });
+  // 答非所问：既不是 y 也不是 a。
+  const nonsense = await runWith((question) =>
+    question.includes("确认这张任务图") ? "随便" : "n",
+  );
+  // 取消。
+  const cancelled = await runWith((question) =>
+    question.includes("确认这张任务图") ? "n" : "n",
+  );
+
+  assert.deepEqual(
+    {
+      exhaustedConfirms: exhausted.filter((t) => t === "task.confirm").length,
+      exhaustedStarted: exhausted.includes("run.start"),
+      nonsenseConfirms: nonsense.filter((t) => t === "task.confirm").length,
+      cancelledConfirms: cancelled.filter((t) => t === "task.confirm").length,
+    },
+    {
+      exhaustedConfirms: 0,
+      exhaustedStarted: false,
+      nonsenseConfirms: 0,
+      cancelledConfirms: 0,
+    },
+  );
+});
+
+test("answerable_blockers_do_not_end_the_confirm_page", async () => {
+  // 可在确认页解决的阻塞（缺验收、范围不合规等）应当继续让用户输入；
+  // 运行条件不足的阻塞才停下说明补救办法。
+  // 旧实现先查 blockers 一律 return，用户明明能靠调整解除阻塞却被直接退出。
+  const { runGoalWizard } = await import("../dist/cli/setup.js");
+  const base = snapshotFixture();
+  const graph = {
+    ...base.graph,
+    graphId: "tg_team",
+    revision: 1,
+    state: "draft",
+    nodes: [
+      {
+        nodeId: "implement",
+        title: "实现",
+        role: "implementation",
+        readScopes: ["lib/"],
+        writeScopes: ["lib/"],
+        acceptance: [],
+      },
+    ],
+    edges: [],
+    // 缺验收条件：用户可以在确认页补上。
+    blockers: [{ code: "MISSING_ACCEPTANCE", severity: "error", message: "节点 implement 缺验收条件" }],
+    issues: [],
+    preview: { mode: "team", nodeCount: 1, requiresConfirmation: true, clarifications: [], reasons: [] },
+  };
+
+  const runWith = async (blockers) => {
+    const transport = fakeTransport({ ...base, graph: { ...graph, blockers } }, []);
+    transport.snapshots = Array.from({ length: 6 }, () => ({ ...base, graph: { ...graph, blockers } }));
+    transport.setReceipt((envelope) => {
+      if (envelope.type === "task.create") {
+        return {
+          status: "completed",
+          result: {
+            task: {
+              graphId: "tg_team",
+              revision: 1,
+              state: "draft",
+              nodeCount: 1,
+              issues: [],
+              preview: { mode: "team", nodeCount: 1, requiresConfirmation: true, clarifications: [], reasons: [] },
+            },
+            daemonCount: 1,
+          },
+        };
+      }
+      return { status: "rejected", detail: `unexpected ${envelope.type}` };
+    });
+    const client = new FrontendClient(transport);
+    await client.open();
+    transport.deliver();
+    const asked = [];
+    const prompt = async (question, fallback) => {
+      asked.push(question);
+      // 可回答阻塞时应当被问到确认问题；不可回答阻塞时直接停下、问不到。
+      return question.includes("确认这张任务图") ? "n" : fallback;
+    };
+    const log = console.log;
+    console.log = () => {};
+    try {
+      await runGoalWizard(client, "为 lib/ 增加转换函数", prompt, false, "change-and-verify");
+    } finally {
+      console.log = log;
+    }
+    await client.close();
+    return asked.some((q) => q.includes("确认这张任务图"));
+  };
+
+  assert.deepEqual(
+    {
+      // 缺验收：继续问确认，用户可以选调整去补。
+      answerable: await runWith([
+        { code: "MISSING_ACCEPTANCE", severity: "error", message: "节点 implement 缺验收条件" },
+      ]),
+      // 缺角色：确认页里解决不了，停下说明。
+      hard: await runWith([
+        { code: "MISSING_ROLE", severity: "error", message: "图缺必需岗位" },
+      ]),
+    },
+    { answerable: true, hard: false },
+  );
+});
+
+test("pane_screen_events_pass_through_fields_the_contract_does_not_yet_declare", async () => {
+  // 事件路径逐字段重建会把后端新增的字段静默丢掉——事件路径拿不到样式，
+  // 只有快照路径能，两条路径会画出不同的屏幕。
+  // 这条钉住"未知字段也透传"，不只是当前认识的那三个。
+  const { createTerminalPane, reduceTerminalPane } = await import(
+    "../dist/frontend/terminal-pane.js"
+  );
+  const base = {
+    paneId: "pane_term",
+    runId: "run_1",
+    nodeId: "cases",
+    attemptId: "att_cases_1",
+    sessionId: "sess_cases",
+    agentId: "cand_opencode",
+    role: "test-author",
+    source: "terminal",
+    attach: "observing",
+    capabilities: ["observe"],
+    inputEnabled: false,
+    entries: [],
+    pendingApprovals: [],
+    lastProgressAt: null,
+    manualTakeover: false,
+    operator: null,
+  };
+  const state = createTerminalPane({ ...base, screen: null });
+
+  const screen = {
+    columns: 40,
+    rows: 6,
+    lines: ["$ hello", "世界"],
+    alternateScreen: false,
+    cursor: { row: 1, col: 4, visible: true },
+    cells: [
+      [{ text: "$", width: 1 }, { text: " ", width: 1 }],
+      [{ text: "世", width: 2 }, { text: "", width: 1 }],
+    ],
+    scrollback: ["旧行一", "旧行二"],
+    // 契约与前端都还不认识的后端将来字段：也必须原样到达。
+    futureField: { anything: [1, 2, 3] },
+  };
+  const next = reduceTerminalPane(
+    state,
+    backendEvent(9, "pane.screen", { paneId: "pane_term", sessionId: "sess_cases", screen }),
+  );
+
+  const kept = next.screen ?? {};
+  assert.deepEqual(
+    {
+      lines: kept.lines,
+      cursor: kept.cursor ?? null,
+      scrollback: kept.scrollback ?? null,
+      cellCount: Array.isArray(kept.cells) ? kept.cells.length : -1,
+      futureField: kept.futureField ?? null,
+      // 深拷贝：改动新对象不能影响事件载荷。
+      copiedLines: kept.lines !== screen.lines,
+      copiedCells: Array.isArray(kept.cells) && kept.cells[0] !== screen.cells[0],
+    },
+    {
+      lines: ["$ hello", "世界"],
+      cursor: { row: 1, col: 4, visible: true },
+      scrollback: ["旧行一", "旧行二"],
+      cellCount: 2,
+      futureField: { anything: [1, 2, 3] },
+      copiedLines: true,
+      copiedCells: true,
+    },
+  );
+});
