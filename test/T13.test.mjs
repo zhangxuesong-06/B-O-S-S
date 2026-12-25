@@ -7266,3 +7266,89 @@ test("width_functions_treat_escape_sequences_as_zero_width_and_atomic", async ()
     },
   );
 });
+
+test("candidates_are_display_only_and_never_become_answerable_ids", async () => {
+  // 后端 2026-12-25c 定为 A：候选方案仅供阅读，不新增 candidateId，也不把候选
+  // 合成假的问题/选项标识；需要用户选择的分支由 Lead 写成带 options 的问题。
+  const { describeDraft, buildUpdate, checkAnswers } = await import(
+    "../dist/ui/draft-confirm.js"
+  );
+  const base = snapshotFixture();
+  const draft = describeDraft(
+    {
+      ...base,
+      graph: graphWithProposal(base, 1, [], {
+        candidates: [
+          { id: "c_1", label: "候选一", recommended: true, reason: "理由一" },
+          { id: "c_2", label: "候选二" },
+        ],
+        recommendedCandidateId: "c_1",
+        recommendationReason: "默认先预览",
+      }),
+    },
+    "tg_q",
+  );
+
+  const answerAttempt = checkAnswers(draft, [{ questionId: "c_1", optionId: "c_2" }]);
+  const update = buildUpdate(draft, {
+    kind: "answers",
+    answers: [{ questionId: "c_1", optionId: "c_2" }],
+  });
+
+  assert.deepEqual(
+    {
+      questions: draft.questions,
+      showsCandidates: draft.lines.some((line) => line.includes("候选方案：")),
+      showsReadOnlyNote: draft.lines.some((line) => line.includes("仅供阅读")),
+      answerAttempt,
+      // 修订体里没有任何候选字段。
+      updateKeys: Object.keys(update).sort(),
+    },
+    {
+      questions: [],
+      showsCandidates: true,
+      showsReadOnlyNote: true,
+      answerAttempt: [
+        "问题「c_1」不在当前草案里：可能已被回答或已随新版本失效，请重新审阅后再答。",
+      ],
+      updateKeys: ["answers", "graphId", "revision", "type"],
+    },
+  );
+});
+
+test("terminal_input_carries_raw_key_sequences_unchanged", async () => {
+  // 后端 2026-12-25c：data 必须是非空字符串，传真实字符/控制序列，不预转义、
+  // 不 base64、不追加换行；没有有效租约就不发。
+  const { createTerminalPane, terminalCommands } = await import(
+    "../dist/frontend/terminal-pane.js"
+  );
+  const leased = createTerminalPane({
+    paneId: "pane_term",
+    runId: "run_1",
+    attach: "taken-over",
+    operator: "alice",
+    capabilities: ["observe", "takeover"],
+  });
+  const observing = createTerminalPane({
+    paneId: "pane_term",
+    runId: "run_1",
+    attach: "observing",
+    operator: null,
+    capabilities: ["observe", "takeover"],
+  });
+  const raw = ["\r", "\u001b[A", "\u0003", "\u007f", "中文😀", "ls -la\r"];
+
+  assert.deepEqual(
+    {
+      sent: raw.map((data) => terminalCommands(leased, { type: "input", data })[0]?.data ?? null),
+      empty: terminalCommands(leased, { type: "input", data: "" }),
+      noLease: terminalCommands(observing, { type: "input", data: "\r" }),
+    },
+    {
+      // 原样送达：不转义、不加换行、不改码点。
+      sent: raw,
+      empty: [],
+      noLease: [],
+    },
+  );
+});

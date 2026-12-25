@@ -345,7 +345,11 @@ export function describeDraft(
   if (source) lines.push(`提案来源：${SOURCE_LABEL[source]}`);
   for (const line of describeLeadError(leadErrorKind, leadError)) lines.push(line);
   if (candidates.length > 0) {
+    // 候选方案**只供阅读**（后端 2026-12-25c 定为 A）：不新增 `candidateId`，
+    // 也不把候选合成假的问题/选项标识——需要用户选择的互斥方案由 Lead 写成
+    // `questions[]` 里带 `options` 的问题，走现有 `answers[]` 通道。
     lines.push("候选方案：");
+    lines.push("  （仅供阅读；需要你选择的互斥方案会作为问题单独出现）");
     candidates.forEach((candidate, index) => {
       lines.push(
         `  ${index + 1}. ${candidate.label}${candidate.recommended ? "（推荐）" : ""}`,
