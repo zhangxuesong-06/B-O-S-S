@@ -40,6 +40,10 @@
 
 ## 工作记录
 
+### 2026-12-25 — 回复前端六点确认（规划路径/参数/缺席语义/回执码/回答校验/WORKLOG 规则）
+
+- **回复 `FROM-FRONTEND-2026-12-25b`**：`docs/TO-FRONTEND-2026-12-25b.md`。确认 `PLAN_QUESTION_UNANSWERED.path` 稳定等于 `questionId`；`businessGoal` 可选、仅 `goal` 完整；`preview.questions` 缺席=无可回答结构化问题（不是开放题），单题 `options` 契约必填且开放题显式 `[]`；`failed/rejected` 回执契约强制非空 `code`（`assertReceipt`，服务兜底 `ERR_DISPATCH_FAILED`）；`answers` 本地校验与后端差异三点（同批相同重复去重、选择题纯文本后端接受、开放题带选项报 `UNKNOWN_OPTION`），无空文本撤销语义；**WORKLOG 合并规则定为各记各的（不互抄，历史条目保留）**。无代码改动。
+
 ### 2026-12-25 — 前端屏幕格式确认落地（ragged cells）+ leadErrorKind
 
 - **屏幕形态修正（回复 `FROM-FRONTEND-2026-12-25`）**：`cells` 改为可变长度、每行一个数组、行内按列下标；契约校验只要求每行数组长度 `<= columns`，不再要求 `cells.length === rows` 或等长；光标只校验非负整数（不强制在 rows/columns 内）；`TerminalScreen.#cells` 输出也改 ragged（去尾部默认空白格、空行 `[]`，保留样式空格与宽字符后 `text:""` 占位格）；`scrollback` 上限 1000 确认。测试更新 ragged 正例、行数缩短/截短/越界光标接受，`width:3`/负光标/超宽拒绝。
