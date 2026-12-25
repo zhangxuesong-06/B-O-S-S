@@ -1143,3 +1143,40 @@ test("terminal_host_version_is_declared_for_package_evidence", () => {
   assert.equal(typeof TERMINAL_HOST_VERSION, "string");
   assert.match(TERMINAL_HOST_VERSION, /^\d+\.\d+\.\d+/);
 });
+
+test("rich_screen_fields_survive_snapshot_contract_and_malformed_cells_are_rejected", async () => {
+  const { host, fakes } = fakeHost();
+  await host.create(spec());
+  fakes[0].feed("\u001b[1;38;2;10;20;30m中\u001b[0m\u001b[?25l");
+  const raw = buildSnapshot({
+    state: snapshotState(),
+    runId: "run_1",
+    view: structuredView(),
+    configs: snapshotConfigs(),
+    terminalHost: host,
+    now,
+    revision: 1,
+  });
+  const snapshot = assertBackendSnapshot(raw);
+  const pane = snapshot.panes.find((item) => item.paneId === "pane_tui");
+  assert.equal(pane.screen.lines[0], "中");
+  assert.deepEqual(pane.screen.cursor, { row: 0, col: 2, visible: false });
+  assert.equal(pane.screen.cells[0][0].text, "中");
+  assert.equal(pane.screen.cells[0][0].width, 2);
+  assert.equal(pane.screen.cells[0][0].fg, "#0a141e");
+  assert.equal(pane.screen.cells[0][0].bold, true);
+  assert.equal(pane.screen.cells[0][1].text, "");
+
+  const badWidth = JSON.parse(JSON.stringify(raw));
+  badWidth.panes.find((item) => item.paneId === "pane_tui").screen.cells[0][0].width = 3;
+  assert.throws(
+    () => assertBackendSnapshot(badWidth),
+    (error) => error.code === "ERR_RANGE",
+  );
+  const badShape = JSON.parse(JSON.stringify(raw));
+  badShape.panes.find((item) => item.paneId === "pane_tui").screen.cells.pop();
+  assert.throws(
+    () => assertBackendSnapshot(badShape),
+    (error) => error.code === "ERR_RANGE",
+  );
+});

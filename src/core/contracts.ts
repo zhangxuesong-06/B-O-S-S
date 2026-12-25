@@ -872,12 +872,41 @@ export interface TerminalSession {
 }
 
 /** 终端屏幕缓冲：只存宿主给出的单元，不做任何结构化推断。 */
+export interface ScreenCursor {
+  /** 0 起始的行/列。 */
+  row: number;
+  col: number;
+  visible: boolean;
+}
+
+export interface ScreenCell {
+  /** 该格的字符；宽字符第二格为空串（由 width=2 的格占用）。 */
+  text: string;
+  /** 宽字符=2；普通格省略。 */
+  width?: 2;
+  /** CSS 颜色（#rrggbb）；缺省为终端默认色。 */
+  fg?: string | null;
+  bg?: string | null;
+  bold?: boolean;
+  dim?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  inverse?: boolean;
+  strike?: boolean;
+}
+
 export interface ScreenBuffer {
   columns: number;
   rows: number;
   lines: string[];
   /** 是否处于备用屏幕（全屏 TUI）。 */
   alternateScreen: boolean;
+  /** 可选增量字段（P0 屏幕格式提案；旧客户端忽略）。 */
+  cursor?: ScreenCursor;
+  /** 仅当存在颜色/样式/宽字符时出现，rows × columns。 */
+  cells?: ScreenCell[][];
+  /** 主屏滚出顶部的历史行（旧客户端忽略，最多保留容量上限）。 */
+  scrollback?: string[];
 }
 
 /* ------------------------------------------------------------------ */
