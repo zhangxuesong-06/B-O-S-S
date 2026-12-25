@@ -25,6 +25,49 @@ const numberOf = (value: unknown): number | null =>
 export const isCompleted = (receipt: ClientReceipt | null): boolean =>
   receipt !== null && receipt.status === "completed";
 
+const readCounts = (
+  receipt: ClientReceipt | null,
+): { bytes: number | null; written: number | null } => {
+  const result = receipt?.result;
+  const record =
+    typeof result === "object" && result !== null ? (result as Record<string, unknown>) : null;
+  return {
+    bytes: record ? numberOf(record.bytes) : null,
+    written: record ? numberOf(record.written) : null,
+  };
+};
+
+/**
+ * 成功的原生输入是否**完整写入**。
+ *
+ * 后端 2026-12-25d：正常回执 `written === bytes`；`completed` 但两者不等
+ * （进程在写入瞬间退出等竞态）不能当完整投递，要如实提示。字段缺失时按完整算
+ * ——不因为读不到就报警。
+ */
+export const isCleanInput = (receipt: ClientReceipt | null): boolean => {
+  if (!isCompleted(receipt)) return false;
+  const { bytes, written } = readCounts(receipt);
+  if (bytes === null || written === null) return true;
+  return written === bytes;
+};
+
+/** 改尺寸的回执说明；成功不刷（屏幕自己会重画），失败与未知才说。 */
+export function describeResize(paneId: string, receipt: ClientReceipt | null): string[] {
+  const head = `终端 ${paneId} 改尺寸`;
+  if (!receipt) return [`${head}没有发出命令`];
+  if (receipt.status === "rejected" || receipt.status === "failed") {
+    const code = receipt.code ? `（${receipt.code}）` : "";
+    const detail = receipt.detail ? `：${receipt.detail}` : "";
+    return [`${head}未被接受${code}${detail}`];
+  }
+  if (receipt.status === "unknown") {
+    return [
+      `${head}的结果未知：后端是否生效无法确认${receipt.detail ? `（${receipt.detail}）` : ""}。`,
+    ];
+  }
+  return [`${head}已受理`];
+}
+
 /**
  * 把一条终端命令的结果说成用户能看懂的话。
  *
@@ -54,16 +97,15 @@ export function describeTerminal(
   if (action === "takeover") return [`${head}已成功：按 i 进入原生输入，按 T 释放`];
   if (action === "release") return [`${head}已成功：回到只读观察`];
 
-  const result = receipt.result;
-  const record = typeof result === "object" && result !== null ? (result as Record<string, unknown>) : null;
-  const bytes = record ? numberOf(record.bytes) : null;
-  const written = record ? numberOf(record.written) : null;
+  const { bytes, written } = readCounts(receipt);
+  const partial = bytes !== null && written !== null && written !== bytes;
   const tail =
     bytes === null
       ? ""
       : `（${written === null ? "写入字节数未知" : `已写入 ${written}`} / 应写 ${bytes} 字节）`;
   return [
-    `${head}已受理${tail}`,
+    // 完成但没写满：不能当完整投递，如实说。
+    partial ? `${head}未完整写入${tail}` : `${head}已受理${tail}`,
     "字节是否被终端解释或回显：以后续屏幕为准，界面此刻无法确认。",
   ];
 }

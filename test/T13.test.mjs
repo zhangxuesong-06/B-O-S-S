@@ -7081,6 +7081,7 @@ const runTuiKeys = async (snapshot, steps) => {
   return {
     types: sent.map((envelope) => envelope.type),
     first: sent[0]?.payload ?? null,
+    all: sent.map((envelope) => ({ type: envelope.type, payload: envelope.payload })),
     rawAfter,
   };
 };
@@ -7354,10 +7355,23 @@ test("terminal_input_carries_raw_key_sequences_unchanged", async () => {
 });
 
 test("terminal_takeover_release_and_native_input_routing", async () => {
-  // 接管 / 释放 / 原生输入的路由：没有本客户端的租约就不进原生输入，按键也不转发。
+  // 接管 / 释放 / 原生输入的路由：没有本客户端的租约就不进原生输入，按键也不转发；
+  // 终端不可操作（属主不可达等）时一律只读，只给提示。
   const { handleKey, initialInputState } = await import("../dist/cli/dashboard-input.js");
-  const observing = { paneId: "pane_term", attach: "observing", leased: false, canTakeover: true };
-  const leased = { paneId: "pane_term", attach: "taken-over", leased: true, canTakeover: true };
+  const observing = {
+    paneId: "pane_term",
+    attach: "observing",
+    leased: false,
+    canTakeover: true,
+    operable: true,
+    readonlyReason: null,
+  };
+  const leased = { ...observing, attach: "taken-over", leased: true };
+  const readOnly = {
+    ...observing,
+    operable: false,
+    readonlyReason: "这个运行由别的进程持有（属主不可达），终端句柄不在本进程",
+  };
   const base = {
     focus: "transcript",
     activePaneId: "pane_term",
@@ -7374,6 +7388,10 @@ test("terminal_takeover_release_and_native_input_routing", async () => {
   const exit = handleKey(enter.state, "\u001d", { ...base, terminal: leased });
   const release = handleKey(initialInputState(), "T", { ...base, terminal: leased });
   const releaseWithout = handleKey(initialInputState(), "T", { ...base, terminal: observing });
+  // 只读：三个键都只给提示，不产生任何终端命令。
+  const readOnlyT = handleKey(initialInputState(), "t", { ...base, terminal: readOnly });
+  const readOnlyI = handleKey(initialInputState(), "i", { ...base, terminal: readOnly });
+  const readOnlyRelease = handleKey(initialInputState(), "T", { ...base, terminal: readOnly });
 
   assert.deepEqual(
     {
@@ -7390,6 +7408,11 @@ test("terminal_takeover_release_and_native_input_routing", async () => {
       exitEffects: exit.effects,
       release: release.effects,
       releaseWithoutFirstEffect: releaseWithout.effects[0]?.type ?? null,
+      readOnly: [readOnlyT, readOnlyI, readOnlyRelease].map((entry) => ({
+        mode: entry.state.mode,
+        types: entry.effects.map((effect) => effect.type),
+        hasTerminalEffect: entry.effects.some((effect) => effect.type.startsWith("terminal")),
+      })),
     },
     {
       takeover: [{ type: "terminalTakeover", paneId: "pane_term" }, { type: "redraw" }],
@@ -7404,6 +7427,11 @@ test("terminal_takeover_release_and_native_input_routing", async () => {
       exitEffects: [{ type: "redraw" }],
       release: [{ type: "terminalRelease", paneId: "pane_term" }, { type: "redraw" }],
       releaseWithoutFirstEffect: "notice",
+      readOnly: [
+        { mode: "browse", types: ["notice", "redraw"], hasTerminalEffect: false },
+        { mode: "browse", types: ["notice", "redraw"], hasTerminalEffect: false },
+        { mode: "browse", types: ["notice", "redraw"], hasTerminalEffect: false },
+      ],
     },
   );
 });
@@ -7425,19 +7453,27 @@ const terminalPaneSnapshot = (over = {}) =>
 
 test("the_tui_takes_over_and_forwards_raw_keys_to_the_terminal", async () => {
   // 观察器里的接管与原生输入：按键原样发给 terminal.input（不转义、不加换行），
-  // 操作者是本客户端；Ctrl+] 退出输入后不再转发。
+  // 操作者是本客户端；Ctrl+] 退出输入后不再转发。属主不可达时一律只读。
+  const owned = (over = {}) => ({ ...runHeader(), ownerReachable: true, ...over });
   const leased = snapshotFixture({
     lastSeq: 0,
+    run: owned(),
     panes: [terminalPaneSnapshot({ attach: "taken-over", operator: "boss-cli" })],
   });
   const observing = snapshotFixture({
     lastSeq: 0,
+    run: owned(),
+    panes: [terminalPaneSnapshot({ attach: "observing", operator: null })],
+  });
+  const foreign = snapshotFixture({
+    lastSeq: 0,
+    run: { ...runHeader(), ownerReachable: false },
     panes: [terminalPaneSnapshot({ attach: "observing", operator: null })],
   });
 
   const forwarded = await runTuiKeys(leased, [
     { key: "i", until: (ctx) => ctx.painted().includes("原生输入") },
-    { key: "ls\r", until: (ctx) => ctx.transport.calls.execute.length > 0 },
+    { key: "ls\r", until: (ctx) => ctx.transport.calls.execute.some((e) => e.type === "terminal.input") },
     { key: "\u001d", settle: 150 },
   ]);
   const withoutLease = await runTuiKeys(observing, [
@@ -7445,28 +7481,94 @@ test("the_tui_takes_over_and_forwards_raw_keys_to_the_terminal", async () => {
     { key: "q", settle: 150 },
   ]);
   const takeover = await runTuiKeys(observing, [
-    { key: "t", until: (ctx) => ctx.transport.calls.execute.length > 0 },
+    { key: "t", until: (ctx) => ctx.transport.calls.execute.some((e) => e.type === "terminal.takeover") },
   ]);
+  const readOnly = await runTuiKeys(foreign, [
+    { key: "t", until: (ctx) => ctx.painted().includes("只读观察") },
+    { key: "i", settle: 150 },
+  ]);
+
+  const withoutResize = (result) => result.types.filter((type) => type !== "terminal.resize");
+  const input = forwarded.all.find((entry) => entry.type === "terminal.input")?.payload ?? null;
+  const resize = forwarded.all.filter((entry) => entry.type === "terminal.resize");
+  const takeoverPayload =
+    takeover.all.find((entry) => entry.type === "terminal.takeover")?.payload ?? null;
 
   assert.deepEqual(
     {
-      types: forwarded.types,
-      data: forwarded.first?.data ?? null,
-      operator: forwarded.first?.operator ?? null,
-      paneId: forwarded.first?.paneId ?? null,
-      // 没有租约：只给提示，不发命令。
-      withoutLeaseTypes: withoutLease.types,
-      takeoverTypes: takeover.types,
-      takeoverOperator: takeover.first?.operator ?? null,
+      forwardedTypes: withoutResize(forwarded),
+      data: input?.data ?? null,
+      operator: input?.operator ?? null,
+      paneId: input?.paneId ?? null,
+      // 尺寸跟随窗格几何：只发一次，且是 >=1 的整数（前端钳过）。
+      resizeCount: resize.length,
+      resizeSize: resize[0]
+        ? {
+            columns: Number.isInteger(resize[0].payload.columns),
+            rows: Number.isInteger(resize[0].payload.rows),
+            positive:
+              resize[0].payload.columns >= 1 && resize[0].payload.rows >= 1,
+          }
+        : null,
+      // 没有租约：只给提示，不发输入/接管命令（改尺寸仍可发）。
+      withoutLeaseTypes: withoutResize(withoutLease),
+      takeoverTypes: withoutResize(takeover),
+      takeoverOperator: takeoverPayload?.operator ?? null,
+      // 属主不可达：接管与输入都不发，连改尺寸也不发（句柄不在本进程）。
+      readOnlyTypes: readOnly.types,
     },
     {
-      types: ["terminal.input"],
+      forwardedTypes: ["terminal.input"],
       data: "ls\r",
       operator: "boss-cli",
       paneId: "pane_term",
+      resizeCount: 1,
+      resizeSize: { columns: true, rows: true, positive: true },
       withoutLeaseTypes: [],
       takeoverTypes: ["terminal.takeover"],
       takeoverOperator: "boss-cli",
+      readOnlyTypes: [],
     },
   );
 });
+
+test("terminal_input_feedback_only_flags_incomplete_writes", async () => {
+  // 后端 2026-12-25d：正常 written === bytes；completed 但没写满不能当完整投递。
+  const { describeTerminal, isCleanInput } = await import("../dist/ui/terminal-feedback.js");
+  const receipt = (result) => ({
+    commandId: "c1",
+    type: "terminal.input",
+    acceptedAt: "2026-01-01T00:00:00.000Z",
+    completedAt: "2026-01-01T00:00:01.000Z",
+    status: "completed",
+    detail: null,
+    code: null,
+    result,
+  });
+
+  assert.deepEqual(
+    {
+      clean: isCleanInput(receipt({ bytes: 5, written: 5 })),
+      partial: isCleanInput(receipt({ bytes: 5, written: 3 })),
+      missingFields: isCleanInput(receipt({ runId: "run_1" })),
+      failed: isCleanInput(null),
+      partialLines: describeTerminal("input", "pane_term", receipt({ bytes: 5, written: 3 })),
+      cleanLines: describeTerminal("input", "pane_term", receipt({ bytes: 5, written: 5 })),
+    },
+    {
+      clean: true,
+      partial: false,
+      missingFields: true,
+      failed: false,
+      partialLines: [
+        "终端 pane_term 输入未完整写入（已写入 3 / 应写 5 字节）",
+        "字节是否被终端解释或回显：以后续屏幕为准，界面此刻无法确认。",
+      ],
+      cleanLines: [
+        "终端 pane_term 输入已受理（已写入 5 / 应写 5 字节）",
+        "字节是否被终端解释或回显：以后续屏幕为准，界面此刻无法确认。",
+      ],
+    },
+  );
+});
+

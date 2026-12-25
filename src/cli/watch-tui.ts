@@ -18,7 +18,7 @@ import { listApprovals, type ApprovalView, type ManagementAction } from "../ui/m
 import { renderView, type ViewState } from "../ui/transcript.js";
 import { handleKey, initialInputState } from "./dashboard-input.js";
 import { describeDecision } from "../ui/decision-feedback.js";
-import { describeTerminal, isCompleted } from "../ui/terminal-feedback.js";
+import { describeResize, describeTerminal, isCleanInput } from "../ui/terminal-feedback.js";
 import {
   fitColumns,
   lineWidth as lineWidthOf,
@@ -325,36 +325,76 @@ export async function watchTui(
   let feedback: string[] = [];
   /** 当前窗格（用于终端接管与原生输入的判定）；没有视图时为 null。 */
   let lastPane: ViewState["panes"][number] | null = null;
-  /** 终端上下文：只有当前窗格是终端时才有。 */
+  /** 当前运行头；判"属主是否可达"要用它。 */
+  let lastRun: ViewState["run"] | null = null;
+  /**
+   * 终端上下文：只有当前窗格是终端时才有。
+   *
+   * 可操作判据按后端 2026-12-25d：`run.ownerReachable === true`（终端句柄只在
+   * 属主进程里，独立观察器拿不到）且窗格是终端、`attach !== "detached"`、
+   * `screen !== null`、能力含 `takeover`。`manualTakeover` 不禁用——那正是需要
+   * 人工接管的场景。
+   */
   const terminalContext = () => {
     const pane = lastPane;
     if (!pane || pane.source !== "terminal") return null;
+    const attach = pane.attach ?? "detached";
+    const canTakeover = (pane.capabilities ?? []).includes("takeover");
+    const ownerReachable = lastRun?.ownerReachable === true;
+    const hasScreen = pane.screen !== null && pane.screen !== undefined;
+    const reason = !ownerReachable
+      ? "这个运行由别的进程持有（属主不可达），终端句柄不在本进程"
+      : attach === "detached"
+        ? "终端未连接"
+        : !hasScreen
+          ? "还没有屏幕数据"
+          : !canTakeover
+            ? "窗格没有 takeover 能力"
+            : null;
     return {
       paneId: pane.id,
-      attach: pane.attach ?? "detached",
-      leased: pane.attach === "taken-over" && pane.operator === CLI_CLIENT_ID,
-      canTakeover: (pane.capabilities ?? []).includes("takeover"),
+      attach,
+      leased: attach === "taken-over" && pane.operator === CLI_CLIENT_ID,
+      canTakeover,
+      operable: reason === null,
+      readonlyReason: reason,
+      // 改尺寸不要求租约（后端 2026-12-25d）：属主进程内只读观察也能调，但仍要
+      // 属主可达、已连接、有屏幕数据，并且窗格给了 observe 能力。
+      canResize:
+        ownerReachable &&
+        attach !== "detached" &&
+        hasScreen &&
+        (pane.capabilities ?? []).includes("observe"),
     };
   };
-  /** 发一条终端命令并把回执说给用户听；原生输入只在出错时刷反馈行。 */
+  /** 终端尺寸：按窗格几何取整、钳到 [1, 1000]（后端建议的安全上限）。 */
+  const clampSize = (value: number): number =>
+    Math.min(1000, Math.max(1, Math.floor(value)));
+  /** 每个窗格上次发出去的尺寸；同尺寸不重发（后端建议防抖）。 */
+  const lastResize = new Map<string, { columns: number; rows: number }>();
+  /** 发一条终端命令并把回执说给用户听；原生输入只在需要时才刷反馈行。 */
   const runTerminal = (
     paneId: string,
     action: TerminalAction,
-    kind: "takeover" | "release" | "input",
+    kind: "takeover" | "release" | "input" | "resize",
   ): void => {
     void (async () => {
       try {
         const receipts = (await view.terminal?.(paneId, action)) ?? [];
         const receipt = receipts[0] ?? null;
-        // 成功的原生输入不刷反馈：屏幕上就能看到效果，每敲一键刷一行会把画面冲掉。
-        if (kind === "input" && isCompleted(receipt)) {
+        // 完整写入的原生输入与成功的改尺寸不刷反馈：屏幕上就能看到效果，每敲一键
+        // 刷一行会把画面冲掉。没写满（written !== bytes）要如实提示。
+        if ((kind === "input" || kind === "resize") && isCleanInput(receipt)) {
           redraw = true;
           return;
         }
-        feedback = describeTerminal(kind, paneId, receipt);
+        feedback =
+          kind === "resize"
+            ? describeResize(paneId, receipt)
+            : describeTerminal(kind, paneId, receipt);
       } catch (error) {
         feedback = [
-          `终端 ${paneId} ${kind === "input" ? "输入" : kind === "takeover" ? "接管" : "释放"}没有发出去：${error instanceof Error ? error.message : String(error)}`,
+          `终端 ${paneId} ${kind === "input" ? "输入" : kind === "takeover" ? "接管" : kind === "release" ? "释放" : "改尺寸"}没有发出去：${error instanceof Error ? error.message : String(error)}`,
         ];
       }
       redraw = true;
@@ -530,14 +570,17 @@ export async function watchTui(
         const active = state.panes.find((pane) => pane.id === state.activePaneId);
         lastEntryCount = active ? active.entries.length : 0;
         lastPane = active ?? null;
+        lastRun = state.run;
       }
-      // 原生输入的前提是租约仍在：租约被释放、窗格换了或断线，就退回浏览并说明，
-      // 否则按键会继续发给一个已经不属于我们的终端。
+      // 原生输入的前提是租约仍在、且这个终端仍可操作：租约被释放、窗格换了、
+      // 断线或属主不可达，就退回浏览并说明，否则按键会继续发给一个已经不属于
+      // 我们的终端。
       if (inputState.mode === "native") {
         const terminal = terminalContext();
         const lostPaneId = inputState.nativePaneId;
         const stillOurs =
           terminal !== null &&
+          terminal.operable &&
           terminal.leased &&
           terminal.paneId === lostPaneId;
         if (!stillOurs) {
@@ -576,9 +619,28 @@ export async function watchTui(
       const marked =
         draft.slice(0, inputState.cursor) + "|" + draft.slice(inputState.cursor);
       const terminal = terminalContext();
+      // 终端尺寸跟随窗格几何：只在尺寸真的变了、且这个终端可改尺寸时发一次
+      // （后端无限频，但同尺寸重发只会放大事件与快照体积）。取整并钳到 [1, 1000]。
+      const rects = "panes" in frame ? frame.panes : [];
+      const activeRect = rects.find((rect) => rect.paneId === lastActivePaneId) ?? null;
+      if (terminal && terminal.canResize && activeRect) {
+        const want = {
+          columns: clampSize(activeRect.width - 1),
+          rows: clampSize(activeRect.height - 3),
+        };
+        const sent = lastResize.get(terminal.paneId);
+        if (!sent || sent.columns !== want.columns || sent.rows !== want.rows) {
+          lastResize.set(terminal.paneId, want);
+          runTerminal(
+            terminal.paneId,
+            { type: "resize", columns: want.columns, rows: want.rows },
+            "resize",
+          );
+        }
+      }
       const browseHint =
         "Tab 切焦点  方向键翻阅  / 搜索  y 批准  n 拒绝  a 回答  q 退出" +
-        (terminal ? "  t 接管  T 释放  i 原生输入" : "");
+        (terminal?.operable ? "  t 接管  T 释放  i 原生输入" : "");
       const hint =
         inputState.mode === "search"
           ? `搜索：${marked}（Enter 确认，Esc 取消）`

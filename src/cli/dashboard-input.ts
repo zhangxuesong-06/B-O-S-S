@@ -48,6 +48,17 @@ export interface TerminalContext {
   leased: boolean;
   /** 窗格是否给了 takeover 能力。 */
   canTakeover: boolean;
+  /**
+   * 是否允许操作这个终端（接管 / 释放 / 原生输入 / 改尺寸）。
+   *
+   * 后端 2026-12-25d：终端句柄只在**运行属主进程**里，独立观察器拿不到；前端按
+   * 快照字段判据关掉入口——`run.ownerReachable === true` 且窗格是终端、
+   * `attach !== "detached"`、`screen !== null`、能力含 `takeover`。
+   * `manualTakeover` 不是禁用条件（那正是需要人工接管的场景）。
+   */
+  operable: boolean;
+  /** 不可操作时给用户看的原因。 */
+  readonlyReason: string | null;
 }
 
 /** 控制器对外暴露的动作；`watchTui` 照着执行。 */
@@ -340,6 +351,18 @@ export function handleKey(
     // 决定键撞车。没有租约就不进原生输入——只给提示，不发命令。
     const terminal = context.terminal ?? null;
     if (context.focus === "transcript" && terminal && (hit.text === "t" || hit.text === "T" || hit.text === "i")) {
+      // 不可操作就只读：终端句柄只在运行属主进程里（后端 2026-12-25d），独立
+      // 观察器发了也只会失败——不给入口，只说原因。
+      if (!terminal.operable) {
+        effects.push({
+          type: "notice",
+          lines: [
+            `窗格 ${terminal.paneId} 只能只读观察：${terminal.readonlyReason ?? "当前不能操作这个终端"}`,
+          ],
+        });
+        effects.push({ type: "redraw" });
+        return { effects, state: next };
+      }
       if (hit.text === "t") {
         if (terminal.attach === "observing" && terminal.canTakeover) {
           effects.push({ type: "terminalTakeover", paneId: terminal.paneId });
@@ -351,9 +374,7 @@ export function handleKey(
           lines: [
             terminal.attach === "taken-over"
               ? `窗格 ${terminal.paneId} 已被接管：${terminal.leased ? "按 i 进入原生输入，按 T 释放" : "租约在别人手里，先让对方释放"}`
-              : terminal.attach === "detached"
-                ? `窗格 ${terminal.paneId} 未连接：先连接再接管`
-                : `窗格 ${terminal.paneId} 没有 takeover 能力`,
+              : `窗格 ${terminal.paneId} 没有 takeover 能力`,
           ],
         });
         effects.push({ type: "redraw" });
