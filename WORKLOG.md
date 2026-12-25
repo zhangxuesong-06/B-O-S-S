@@ -40,6 +40,12 @@
 
 ## 工作记录
 
+### 2026-12-25 — 实现 `artifact.preview`（真实产物登记 + 受限只读差异）
+
+- **产物登记**：`ProjectRunState.artifacts` 新增（settings.ts）；`src/workspace/artifact-preview.ts` 从真实交付预览 `preview.json` 派生 `{artifactId,nodeId,attemptId,path,sha256,verified}`（`artifactId` 由 runId+相对路径哈希稳定生成；多节点按节点 changed 归属，无归属落到写岗位）。`runSelectedAgent`/`runGraphTask` 在写出预览后登记；读模型快照 `artifacts[]` 与节点 `artifactIds` 真实投影并通过契约校验。
+- **命令**：`artifactPreview(state,runId,artifactId)` 读取预览候选与当前基线，校验候选哈希未变、路径不逃逸；文本输出受限 unified diff（LCS，上下文 3，最多 1200 行/32000 字符，超限 `truncated:true`；过大 `diff:null`），二进制只给字节摘要；未知 run/artifact、候选缺失/变更明确失败。`service.ts` 接入 `artifact.preview`、加入 `IMPLEMENTED_COMMANDS`，只读命令不触发 `project.json` 回写；回执含 `source:"delivery-preview"`、`sha256`、`binary`、`diff`、`truncated`、`deliveryStatus` 等。
+- **测试**：新增 `test/artifact-preview.test.mjs`（2 项：文本/新建/二进制/篡改/路径逃逸；快照契约投影+真实服务回执+状态字节不变+未知产物失败）；`backend-service-dispatch` 未实现清单移除 `artifact.preview`；全量 **405 项：390 通过 / 0 失败 / 15 跳过**，日志 `E:/boss-test-tmp/p2-full-regression-2026-12-25c.log`。交接 `docs/TO-FRONTEND-2026-12-25e.md`。`verification.run` 等仍保持未实现。
+
 ### 2026-12-25 — 回复前端 25d：跨进程接管判据、resize 约定、终端错误码
 
 - **回复 `FROM-FRONTEND-2026-12-25d`**：`docs/TO-FRONTEND-2026-12-25d.md`。确认**跨进程终端接管不允许**：PTY 句柄只在属主进程 `terminalHost` 内存；独立观察器 B 从 `terminals.json` 恢复的会话按中断/detached 对账，无法接管；前端按 `run.ownerReachable === true` 且 terminal 窗格非 detached/screen 非空/有 `takeover` 能力才显示接管/输入，否则只读。`terminal.resize`：整数且 ≥1、后端无硬上限（ConPTY SHORT 上限 32767）、无限频要求（建议前端防抖/同尺寸不重发）、detached 时宿主报 `ERR_TERMINAL_DETACHED`（前端不发正确）。五个错误码 `ERR_TAKEOVER_REQUIRED`/`ERR_TAKEOVER_NOT_OWNER`/`ERR_TERMINAL_DETACHED`/`ERR_TERMINAL_EXITED`/`ERR_TERMINAL_UNAVAILABLE` 稳定不改名；成功 input 不需反馈行，异常或 `written !== bytes` 时如实提示。无代码改动。

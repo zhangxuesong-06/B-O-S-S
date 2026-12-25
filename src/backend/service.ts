@@ -43,6 +43,7 @@ import {
 } from "../cli/settings.js";
 import {
   answerRun,
+  artifactPreview,
   confirmTask,
   createTask,
   decideRun,
@@ -743,6 +744,7 @@ export class BackendService {
     if (
       !BACKGROUND_COMMANDS.has(command.type) &&
       !SIDECAR_COMMANDS.has(command.type) &&
+      !READ_ONLY_COMMANDS.has(command.type) &&
       !PRE_SAVED_COMMANDS.has(command.type) &&
       !TERMINAL_COMMANDS.has(command.type)
     ) {
@@ -1459,14 +1461,14 @@ export class BackendService {
         );
       }
       case "artifact.preview": {
-        // 产物预览需要真实的产物清单（`ArtifactSnapshot` 目前由运行写入，
-        // 状态里还没有）。把 viewPath 当产物预览返回会让界面显示一个
-        // 与产物无关的文件。
-        const run = state.runs[text("runId")];
-        if (!run) throw new Error(`unknown run: ${text("runId")}`);
-        throw new Error(
-          "artifact.preview is not implemented: the run does not record an artifact list yet",
-        );
+        // 只读预览：按运行登记的真实产物读受限文本差异或二进制摘要。
+        const preview = await artifactPreview(state, text("runId"), text("artifactId"));
+        const pathText = typeof preview.path === "string" ? preview.path : "";
+        const suffix = preview.binary ? " (binary summary)" : preview.truncated ? " (truncated)" : "";
+        return {
+          result: preview,
+          detail: `artifact preview: ${pathText}${suffix}`,
+        };
       }
       case "delivery.approve": {
         const delivered = await deliverRun(state, text("runId"), {
@@ -1753,10 +1755,9 @@ const stripUndefined = <T extends object>(value: T): Partial<T> => {
 /**
  * 命令名到"是否真的实现了"的清单，供启动自检。
  *
- * 只列**真的改变了状态或真的产出了数据**的命令。三条曾在这里但被移出：
- * `task.update`（没有改图入口）、`artifact.preview`（运行不记产物清单）、
- * `verification.run`（验收由运行本身执行）。它们仍能通过契约校验，但执行
- * 时返回 failed 并说明原因——比回读一个版本号冒充"已更新"要好。
+ * 只列**真的改变了状态或真的产出了数据**的命令。`task.update` 与
+ * `artifact.preview` 曾在没有真实实现时被移出，现已补齐并重新列入；
+ * `verification.run` 仍由运行自身执行，保持未实现并如实失败。
  */
 /**
  * 会留下后台工作的命令。
@@ -1778,6 +1779,9 @@ const SIDECAR_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "request.approve",
   "request.deny",
 ]);
+
+/** 不改变项目状态、只读取文件产物的命令：不触发整份状态回写。 */
+const READ_ONLY_COMMANDS: ReadonlySet<BackendCommandName> = new Set(["artifact.preview"]);
 
 /**
  * 自己在处理函数内完成持久化的命令。
@@ -1805,6 +1809,7 @@ export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "request.approve",
   "request.deny",
   "attempt.stop",
+  "artifact.preview",
   "terminal.attach",
   "terminal.detach",
   "terminal.takeover",
