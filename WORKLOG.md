@@ -46,6 +46,15 @@
 
 ## 工作记录
 
+### 2026-12-25 — P0/P1 增量接入：富屏幕字段两条路径 + Lead 动态提案确认页
+
+- **拣选**：`da650d7`→`16e55e9`、`3310a68`→`adc7f8d`、`2d85f0f`→`ec148fa`、`01dfeba`→`e8cf9de`、`3c60bdd`→`b99024c`、`49b782a`→`b7d51a5`、`8e17c01`→`0a045b5`、`5e07333`→`34a59c5`。清单外的 `3310a68`/`2d85f0f`/`01dfeba` 是按 `git show <sha> --unified=0` 比新增行查出来的；这些提交的 `WORKLOG.md` 未随代码提交（合并规则待后端定）。拣到的代码与文档与后端 `5e07333` 归一化行尾后逐字一致。
+- **富屏幕字段**（`ec09a24`）：`terminal-pane.ts` 的事件路径与 `ui/transcript.ts` 的视图归并器各有一处逐字段重建，会把 `cursor`/`cells`/`scrollback` 丢掉；两处现在共用 `cloneScreen`（整份透传 + 深拷贝），快照路径不再与来源共享数组引用。jagged 行与后端将来新增的未知字段原样到达。
+- **P1 接入 F5**（`ca04105`）：确认页按后端提案渲染问题、选项、候选、推荐与 `source`/`leadError`/`leadErrorKind`；旧 `clarifications` 只显示原文，不从字符串猜选项。回答按 `questionId` + `optionId` 提交，认不出的编号不夹到范围；待决问题未答时拒绝确认；回答被拒时保留原话、不沿用旧选项标识；`PLAN_QUESTION_UNANSWERED` 归入可回答阻塞并带后端给的 `path`。
+- **反证**：把 `cloneScreen` 换回逐字段重建 → 三条屏幕测试全红（94/97）；把 `checkAnswers` 改成一律放行、去掉待决问题门禁、把认不出的选项编号夹到范围内 → 对应三条全红（101/104）。两次还原后文件 sha256 与注入前逐字节一致。
+- **验证**：T13 104/104；全量 **539 项 524 通过 / 0 失败 / 15 跳过**。
+- **交接**：`docs/FROM-FRONTEND-2026-12-25b.md` 已写进后端工作树，含拣选清单与六点待确认（`PLAN_QUESTION_UNANSWERED` 的 `path` 约定、`businessGoal` 是否要单独输入、缺席字段的语义、失败回执是否必带 `code`、本地 answers 校验与 `ERR_PLAN_ANSWER_INVALID` 是否一致、WORKLOG 合并规则）。
+
 ### 2026-12-25 — P0：草稿的节点编辑入口 + 确认流程两处风险修正
 
 - **节点编辑入口**：确认页「调整」新增第 3 项，按节点改 `readScopes` / `writeScopes` / `acceptance`。流程是选节点 → 看当前职责与范围 → 选要改的一项 → 确认本次修改 → 后端生成新版 → 重新显示。
