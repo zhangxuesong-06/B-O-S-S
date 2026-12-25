@@ -281,6 +281,7 @@ export const leadPlanningPrompt = (request: LeadPlanningRequest): string => {
     ' "reasons":["..."],"requiresConfirmation":true}',
     "规则：明确简单的小任务可以没有任何问题（questions 为空数组），也可由单个合格会话完成。",
     "只有会改变成果、权限或大量返工的不确定点才提问；每题 options 可为空表示开放题，必须给稳定唯一的 id；recommendedOptionId 只能引用本题选项；不要为了提问而提问。",
+    "candidates 仅用于说明考虑过的方案与推荐取舍，不能直接驱动执行；若不同候选会导致不同的交付物、权限、分工或验收，必须把该选择写成 questions 中一道带 options 的问题，由用户回答后重新规划出图；无需用户选择时按提案已给出的 nodes/delegation 执行。",
     "请针对当前任务提出候选方案及取舍，并给出推荐方案与理由。真实任务：",
     `用户原话: ${context.goal}`,
     `规划阶段: ${phase}`,

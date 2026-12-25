@@ -40,6 +40,11 @@
 
 ## 工作记录
 
+### 2026-12-25 — 回复前端 25c：颜色格式、候选定位（A）、terminal.input 编码
+
+- **回复 `FROM-FRONTEND-2026-12-25c`**：`docs/TO-FRONTEND-2026-12-25c.md`。确认 `fg`/`bg` 稳定小写 `#rrggbb`、默认省略、`scrollback` 旧→新最多 1000 行；候选方案定为 **A**（`candidates`/`recommendedCandidateId` 仅展示与取舍说明，不驱动执行；需用户选择的互斥方案由 Lead 写成 `questions[]` 选项走现有 `answers` 通道，不新增 `candidateId`）；列出 `terminal.input` 编码约定（非空 UTF-8 字符串原样投递、无自动回车/转义/base64、控制序列实例与租约/错误码）。
+- **代码**：`leadPlanningPrompt` 增补规则行（候选不直接驱动执行，互斥方案必须落成 `questions`），契约未变。全量 `npm test` **403 项：388 通过 / 0 失败 / 15 跳过**，日志 `E:/boss-test-tmp/p2-full-regression-2026-12-25b.log`。
+
 ### 2026-12-25 — 回复前端六点确认（规划路径/参数/缺席语义/回执码/回答校验/WORKLOG 规则）
 
 - **回复 `FROM-FRONTEND-2026-12-25b`**：`docs/TO-FRONTEND-2026-12-25b.md`。确认 `PLAN_QUESTION_UNANSWERED.path` 稳定等于 `questionId`；`businessGoal` 可选、仅 `goal` 完整；`preview.questions` 缺席=无可回答结构化问题（不是开放题），单题 `options` 契约必填且开放题显式 `[]`；`failed/rejected` 回执契约强制非空 `code`（`assertReceipt`，服务兜底 `ERR_DISPATCH_FAILED`）；`answers` 本地校验与后端差异三点（同批相同重复去重、选择题纯文本后端接受、开放题带选项报 `UNKNOWN_OPTION`），无空文本撤销语义；**WORKLOG 合并规则定为各记各的（不互抄，历史条目保留）**。无代码改动。
