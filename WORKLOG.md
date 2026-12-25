@@ -40,6 +40,10 @@
 
 ## 工作记录
 
+### 2026-12-25 — 回复前端 25d：跨进程接管判据、resize 约定、终端错误码
+
+- **回复 `FROM-FRONTEND-2026-12-25d`**：`docs/TO-FRONTEND-2026-12-25d.md`。确认**跨进程终端接管不允许**：PTY 句柄只在属主进程 `terminalHost` 内存；独立观察器 B 从 `terminals.json` 恢复的会话按中断/detached 对账，无法接管；前端按 `run.ownerReachable === true` 且 terminal 窗格非 detached/screen 非空/有 `takeover` 能力才显示接管/输入，否则只读。`terminal.resize`：整数且 ≥1、后端无硬上限（ConPTY SHORT 上限 32767）、无限频要求（建议前端防抖/同尺寸不重发）、detached 时宿主报 `ERR_TERMINAL_DETACHED`（前端不发正确）。五个错误码 `ERR_TAKEOVER_REQUIRED`/`ERR_TAKEOVER_NOT_OWNER`/`ERR_TERMINAL_DETACHED`/`ERR_TERMINAL_EXITED`/`ERR_TERMINAL_UNAVAILABLE` 稳定不改名；成功 input 不需反馈行，异常或 `written !== bytes` 时如实提示。无代码改动。
+
 ### 2026-12-25 — 回复前端 25c：颜色格式、候选定位（A）、terminal.input 编码
 
 - **回复 `FROM-FRONTEND-2026-12-25c`**：`docs/TO-FRONTEND-2026-12-25c.md`。确认 `fg`/`bg` 稳定小写 `#rrggbb`、默认省略、`scrollback` 旧→新最多 1000 行；候选方案定为 **A**（`candidates`/`recommendedCandidateId` 仅展示与取舍说明，不驱动执行；需用户选择的互斥方案由 Lead 写成 `questions[]` 选项走现有 `answers` 通道，不新增 `candidateId`）；列出 `terminal.input` 编码约定（非空 UTF-8 字符串原样投递、无自动回车/转义/base64、控制序列实例与租约/错误码）。
