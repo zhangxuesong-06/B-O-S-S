@@ -12,8 +12,11 @@ test("rich_screen_preserves_legacy_lines_and_emits_sgr_cells", () => {
   assert.equal(snap.cursor.col, 5);
   assert.equal(snap.cursor.visible, true);
   assert.ok(Array.isArray(snap.cells));
+  // 每行按列下标存，不等长：去掉尾部默认空白格，空行保留为空数组。
   assert.equal(snap.cells.length, 3);
-  assert.equal(snap.cells[0].length, 8);
+  assert.equal(snap.cells[0].length, 5);
+  assert.deepEqual(snap.cells[1], []);
+  assert.deepEqual(snap.cells[2], []);
   assert.deepEqual(snap.cells[0][0], {
     text: "中",
     width: 2,
@@ -29,8 +32,6 @@ test("rich_screen_preserves_legacy_lines_and_emits_sgr_cells", () => {
   });
   assert.deepEqual(snap.cells[0][2], { text: "文", width: 2 });
   assert.deepEqual(snap.cells[0][4], { text: "!", fg: "#ff0000" });
-  // 尾部空白格没有样式字段。
-  assert.deepEqual(snap.cells[0][7], { text: " " });
 });
 
 test("rich_screen_parses_truecolor_colon_sgr_styles_and_reset", () => {

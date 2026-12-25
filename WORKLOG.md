@@ -40,6 +40,13 @@
 
 ## 工作记录
 
+### 2026-12-25 — 前端屏幕格式确认落地（ragged cells）+ leadErrorKind
+
+- **屏幕形态修正（回复 `FROM-FRONTEND-2026-12-25`）**：`cells` 改为可变长度、每行一个数组、行内按列下标；契约校验只要求每行数组长度 `<= columns`，不再要求 `cells.length === rows` 或等长；光标只校验非负整数（不强制在 rows/columns 内）；`TerminalScreen.#cells` 输出也改 ragged（去尾部默认空白格、空行 `[]`，保留样式空格与宽字符后 `text:""` 占位格）；`scrollback` 上限 1000 确认。测试更新 ragged 正例、行数缩短/截短/越界光标接受，`width:3`/负光标/超宽拒绝。
+- **assertScreen 确认**：`assertScreen` 显式复制 `cursor/cells/scrollback`；生产读模型与 `terminal.resize` 的 `pane.screen` 事件走原始 screen（事件 payload 也验证 `screen.cursor` 一致），新字段两条路径均到前端。前端自报的 `terminal-pane.ts` 事件重建仍需前端改整份透传。
+- **leadErrorKind**：新增可选枚举 `no_proposal | invalid_proposal | validation_failed | planning_failed`，配套 `leadError` 字符串；`TaskSummary.preview`、`TaskGraphPreviewSnapshot`、`planning` 状态、`createTask` fallback 与后端校验/读模型均保留；更新测试覆盖纯文本、重复 candidate、宿主 validateGraph 拒绝、运行异常及服务快照回执。交接 `docs/TO-FRONTEND-2026-12-25.md`。
+- **验证**：定向 31 项通过；全量 `npm test` **403 项：388 通过 / 0 失败 / 15 跳过**，日志 `E:/boss-test-tmp/p2-full-regression-2026-12-25.log`。
+
 ### 2026-12-24 — P2 阶段汇总与后端全量回归
 
 - **全量回归**：`npm test`（pretest 强制 `npm run build`）**401 项：386 通过 / 0 失败 / 15 跳过，退出码 0**；日志 `E:/boss-test-tmp/p2-full-regression-2026-12-24.log`。覆盖 T09/T28/后端服务/派发/读模型/回执及所有既有套件。

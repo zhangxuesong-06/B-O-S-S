@@ -52,6 +52,7 @@ import {
   validateGraph,
   type GraphNode,
   type Issue,
+  type LeadErrorKind,
   type LeadPlanner,
   type LeadPlanningRequest,
   type PlanAnswer,
@@ -142,6 +143,7 @@ export interface TaskSummary {
     recommendationReason?: string | null;
     source?: PlanPreview["source"];
     leadError?: string;
+    leadErrorKind?: LeadErrorKind;
   };
 }
 
@@ -182,6 +184,7 @@ const summaryOf = (graph: TaskGraph): TaskSummary => {
       recommendationReason: savedPreview?.recommendationReason ?? null,
       source: savedPreview?.source ?? "template",
       ...(savedPreview?.leadError ? { leadError: savedPreview.leadError } : {}),
+      ...(savedPreview?.leadErrorKind ? { leadErrorKind: savedPreview.leadErrorKind } : {}),
     },
   };
 };
@@ -361,10 +364,43 @@ function permissionExpanded(before: TaskGraph, after: TaskGraph): boolean {
   return false;
 }
 
+const LEAD_ERROR_KINDS: readonly LeadErrorKind[] = [
+  "no_proposal",
+  "invalid_proposal",
+  "validation_failed",
+  "planning_failed",
+];
+
+/** 把 Lead 规划异常归为可区分的四类；`leadError` 文本仍完整保留。 */
+const leadErrorKindOf = (error: unknown): LeadErrorKind => {
+  const record =
+    error !== null && typeof error === "object"
+      ? (error as { code?: unknown; leadErrorKind?: unknown })
+      : null;
+  if (
+    record &&
+    typeof record.leadErrorKind === "string" &&
+    LEAD_ERROR_KINDS.includes(record.leadErrorKind as LeadErrorKind)
+  ) {
+    return record.leadErrorKind as LeadErrorKind;
+  }
+  const code = record && typeof record.code === "string" ? record.code : "";
+  const message = error instanceof Error ? error.message : String(error);
+  if (
+    /Lead returned no JSON proposal|Lead planning did not complete/i.test(message)
+  ) {
+    return "no_proposal";
+  }
+  if (code === "ERR_PLAN_REJECTED") return "validation_failed";
+  if (code === "ERR_PLAN_PROPOSAL_INVALID") return "invalid_proposal";
+  return "planning_failed";
+};
+
 function fallbackPreview(
   graph: TaskGraph,
   source: PlanPreview["source"],
   leadError?: string,
+  leadErrorKind?: LeadErrorKind,
 ): PlanPreview {
   const base = graph.preview ?? {
     mode: graph.workspace.mode,
@@ -379,6 +415,7 @@ function fallbackPreview(
     nodeCount: graph.nodes.length,
     source,
     ...(leadError ? { leadError } : {}),
+    ...(leadErrorKind ? { leadErrorKind } : {}),
   };
 }
 
@@ -421,6 +458,7 @@ export async function createTask(
   const leadAgent = state.leadAgent ?? state.agent ?? null;
   let source: PlanPreview["source"] = "template";
   let leadError: string | undefined;
+  let leadErrorKind: LeadErrorKind | undefined;
   const planner: LeadPlanner | undefined =
     options.planner ??
     (leadAgent
@@ -447,9 +485,10 @@ export async function createTask(
     } catch (error) {
       source = "fallback";
       leadError = error instanceof Error ? error.message : String(error);
+      leadErrorKind = leadErrorKindOf(error);
     }
   }
-  graph.preview = fallbackPreview(graph, source, leadError);
+  graph.preview = fallbackPreview(graph, source, leadError, leadErrorKind);
   graph.planning = {
     sessionId,
     source,
@@ -457,6 +496,7 @@ export async function createTask(
     context,
     answers: [],
     ...(leadError ? { leadError } : {}),
+    ...(leadErrorKind ? { leadErrorKind } : {}),
   };
   state.graphs[graph.graphId] = graph;
   await saveProjectState(state);
@@ -773,6 +813,7 @@ export async function updateTask(
       answers: accumulatedAnswers,
     };
     delete next.planning.leadError;
+    delete next.planning.leadErrorKind;
   } else {
     next.planning = {
       sessionId: `plan_${next.graphId}`,

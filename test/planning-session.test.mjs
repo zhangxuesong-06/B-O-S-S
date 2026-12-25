@@ -210,6 +210,7 @@ test("lead_invalid_proposal_keeps_editable_draft_and_failed_replan_is_atomic", a
     });
     assert.equal(invalid.preview.source, "fallback");
     assert.match(invalid.preview.leadError, /JSON|proposal/i);
+    assert.equal(invalid.preview.leadErrorKind, "no_proposal");
     assert.deepEqual(invalid.preview.questions, []);
     assert.equal(invalid.state, "draft");
     // 仍可继续显式编辑/确认草稿。
@@ -255,6 +256,86 @@ test("lead_invalid_proposal_keeps_editable_draft_and_failed_replan_is_atomic", a
     assert.equal(state.graphs[created.graphId].revision, 1);
     assert.equal(state.graphs[created.graphId].preview.questions.length, 1);
     assert.equal(calls, 2);
+  });
+});
+
+test("lead_error_kind_distinguishes_missing_shape_rejected_and_runtime_failures", async () => {
+  await withState("lead-error-kinds", async ({ state }) => {
+    const noProposal = await createTask(state, "auto", "无输出", {
+      planner: async () => "plain text only",
+      plannerSource: "fixture",
+    });
+    assert.equal(noProposal.preview.source, "fallback");
+    assert.equal(noProposal.preview.leadErrorKind, "no_proposal");
+
+    const invalidShape = await createTask(state, "auto", "形状错误", {
+      planner: async () =>
+        JSON.stringify({
+          questions: [],
+          candidates: [
+            { id: "c1", label: "A" },
+            { id: "c1", label: "B" },
+          ],
+        }),
+      plannerSource: "fixture",
+    });
+    assert.equal(invalidShape.preview.source, "fallback");
+    assert.equal(invalidShape.preview.leadErrorKind, "invalid_proposal");
+    assert.match(invalidShape.preview.leadError, /duplicate candidate id/i);
+
+    const rejected = await createTask(state, "single-edit", "校验拒绝", {
+      planner: async () =>
+        JSON.stringify({
+          questions: [],
+          nodes: [
+            {
+              id: "n1",
+              role: "lead",
+              readScopes: ["."],
+              writeScopes: ["."],
+            },
+          ],
+        }),
+      plannerSource: "fixture",
+    });
+    assert.equal(rejected.preview.source, "fallback");
+    assert.equal(rejected.preview.leadErrorKind, "validation_failed");
+    assert.match(rejected.preview.leadError, /validation/i);
+
+    const crashed = await createTask(state, "auto", "运行异常", {
+      planner: async () => {
+        throw new Error("port failed before any model output");
+      },
+      plannerSource: "fixture",
+    });
+    assert.equal(crashed.preview.source, "fallback");
+    assert.equal(crashed.preview.leadErrorKind, "planning_failed");
+  });
+});
+
+test("service_snapshot_and_receipt_keep_lead_error_kind", async () => {
+  await withState("lead-error-snapshot", async ({ root, dataDir }) => {
+    const service = createService({
+      root,
+      dataDir,
+      planner: async () => "plain text only",
+    });
+    const projectId = (await service.snapshot()).projectId;
+    const created = await service.submit({
+      commandId: "err_kind_create",
+      type: "task.create",
+      projectId,
+      payload: { template: "auto", goal: "无结构化提案" },
+    });
+    assert.equal(created.status, "completed", created.detail ?? "");
+    assert.equal(created.result.task.preview.source, "fallback");
+    assert.equal(created.result.task.preview.leadErrorKind, "no_proposal");
+    assert.match(created.result.task.preview.leadError, /JSON/i);
+    const snapshot = assertBackendSnapshot(
+      await service.snapshot({ graphId: created.result.task.graphId }),
+    );
+    assert.equal(snapshot.graph.preview.source, "fallback");
+    assert.equal(snapshot.graph.preview.leadErrorKind, "no_proposal");
   });
 });
 
