@@ -72,6 +72,30 @@ const isScreenBuffer = (value: unknown): value is ScreenBuffer => {
   );
 };
 
+/**
+ * 整份透传并深拷贝屏幕缓冲。
+ *
+ * 逐字段重建（旧四字段）会把可选的富字段（`cursor` / `cells` / `scrollback`）
+ * 静默丢掉——事件路径拿不到样式，只有快照路径能，两条路径会画出不同的屏幕。
+ * 三个富字段已在共享契约里，所以按 `ScreenBuffer` 的类型读；运行时仍逐个判
+ * 数组/对象，jagged 行（行数少于 rows、行内短于 columns）与缺省字段照原样保留。
+ *
+ * 快照路径与事件路径共用这一份拷贝规则，避免两处各写一遍再走样。
+ */
+export function cloneScreen(screen: ScreenBuffer): ScreenBuffer {
+  const next: ScreenBuffer = { ...screen, lines: [...screen.lines] };
+  if (Array.isArray(screen.scrollback)) next.scrollback = [...screen.scrollback];
+  if (Array.isArray(screen.cells)) {
+    next.cells = screen.cells.map((row) =>
+      Array.isArray(row) ? row.map((cell) => ({ ...cell })) : [],
+    );
+  }
+  if (screen.cursor && typeof screen.cursor === "object") {
+    next.cursor = { ...screen.cursor };
+  }
+  return next;
+}
+
 export function createTerminalPane(pane: TerminalPaneInput): TerminalPaneState {
   return {
     paneId: pane.paneId,
@@ -83,7 +107,7 @@ export function createTerminalPane(pane: TerminalPaneInput): TerminalPaneState {
     operator: pane.operator ?? null,
     capabilities: [...(pane.capabilities ?? [])],
     manualTakeover: pane.manualTakeover === true,
-    screen: pane.screen ? { ...pane.screen, lines: [...pane.screen.lines] } : null,
+    screen: pane.screen ? cloneScreen(pane.screen) : null,
   };
 }
 
@@ -123,27 +147,7 @@ export function reduceTerminalPane(
     }
     case "pane.screen": {
       if (!isScreenBuffer(payload.screen)) return state;
-      // 整份透传并深拷贝数组：逐字段重建会把后端新增的可选字段
-      // （cursor / cells / scrollback）静默丢掉——事件路径拿不到样式，
-      // 只有快照路径能，两条路径会画出不同的屏幕。
-      //
-      // 这三个字段还不在共享契约里（后端待提交），所以这里按 unknown 读，
-      // 不在前端自行扩 ScreenBuffer 类型。
-      const screen = payload.screen as ScreenBuffer & Record<string, unknown>;
-      const next: ScreenBuffer & Record<string, unknown> = {
-        ...screen,
-        lines: [...screen.lines],
-      };
-      if (Array.isArray(screen.scrollback)) next.scrollback = [...screen.scrollback];
-      if (Array.isArray(screen.cells)) {
-        next.cells = (screen.cells as unknown[]).map((row) =>
-          Array.isArray(row) ? row.map((cell) => ({ ...(cell as object) })) : [],
-        );
-      }
-      if (screen.cursor && typeof screen.cursor === "object") {
-        next.cursor = { ...(screen.cursor as object) };
-      }
-      return { ...state, screen: next };
+      return { ...state, screen: cloneScreen(payload.screen) };
     }
     default:
       return state;

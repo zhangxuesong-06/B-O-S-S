@@ -6117,3 +6117,130 @@ test("pane_screen_events_pass_through_fields_the_contract_does_not_yet_declare",
     },
   );
 });
+
+test("rich_screen_fields_survive_both_the_snapshot_and_event_paths_in_the_view", async () => {
+  // 视图归并器此前逐字段重建屏幕：事件路径会丢掉 cursor / cells / scrollback，
+  // 与快照路径画出不同的屏幕。jagged 行（行数少于 rows、空行、行内短于 columns）
+  // 原样保留；后端将来加的未知字段也必须透传；深拷贝后改载荷不影响视图。
+  const snapshotScreen = {
+    columns: 20,
+    rows: 4,
+    lines: ["$ hello", "世界"],
+    alternateScreen: false,
+    cursor: { row: 1, col: 4, visible: true },
+    cells: [
+      [{ text: "$" }, { text: " " }],
+      [{ text: "世", width: 2 }, { text: "" }],
+      [],
+    ],
+    scrollback: ["旧行一"],
+    futureField: { anything: [1, 2, 3] },
+  };
+  const pane = paneSnapshot({
+    paneId: "pane_term",
+    nodeId: "cases",
+    attemptId: "att_cases_1",
+    sessionId: "sess_cases",
+    source: "terminal",
+    attach: "observing",
+    capabilities: ["observe"],
+    entries: [],
+    lastProgressAt: null,
+    screen: snapshotScreen,
+  });
+  const fromSnapshot = viewFromSnapshot(snapshotFixture({ panes: [pane] })).panes[0].screen;
+
+  const eventScreen = {
+    columns: 20,
+    rows: 4,
+    lines: ["$ ls", "a.txt"],
+    alternateScreen: true,
+    cursor: { row: 0, col: 5, visible: false },
+    cells: [[{ text: "$", fg: "#ffffff" }], []],
+    scrollback: ["更旧的一行"],
+    futureField: { anything: [] },
+  };
+  const afterEvent = applyBackendEvent(
+    viewFromSnapshot(snapshotFixture({ panes: [pane] })),
+    backendEvent(9, "pane.screen", { paneId: "pane_term", screen: eventScreen }),
+  ).panes[0].screen;
+
+  const shape = (screen) => ({
+    lines: screen.lines,
+    cursor: screen.cursor ?? null,
+    cellRows: Array.isArray(screen.cells) ? screen.cells.map((row) => row.length) : null,
+    scrollback: screen.scrollback ?? null,
+    futureField: screen.futureField ?? null,
+  });
+
+  // 改载荷：视图里的屏幕不能跟着变（否则两条路径共享同一份可变数组）。
+  eventScreen.cells[0][0].text = "被改过";
+  eventScreen.scrollback.push("后加的");
+  snapshotScreen.lines.push("后加的行");
+  snapshotScreen.cells[0][0].text = "也被改过";
+
+  assert.deepEqual(
+    {
+      snapshot: shape(fromSnapshot),
+      event: shape(afterEvent),
+      eventCellText: afterEvent.cells[0][0].text,
+      snapshotCellText: fromSnapshot.cells[0][0].text,
+    },
+    {
+      snapshot: {
+        lines: ["$ hello", "世界"],
+        cursor: { row: 1, col: 4, visible: true },
+        cellRows: [2, 2, 0],
+        scrollback: ["旧行一"],
+        futureField: { anything: [1, 2, 3] },
+      },
+      event: {
+        lines: ["$ ls", "a.txt"],
+        cursor: { row: 0, col: 5, visible: false },
+        cellRows: [1, 0],
+        scrollback: ["更旧的一行"],
+        futureField: { anything: [] },
+      },
+      eventCellText: "$",
+      snapshotCellText: "$",
+    },
+  );
+});
+
+test("terminal_pane_snapshot_path_deep_copies_rich_fields", async () => {
+  // 快照路径此前只拷 lines：cells / scrollback / cursor 与来源共享引用，
+  // 宿主再推一帧就会改到已经画出去的那一帧。
+  const screen = {
+    columns: 12,
+    rows: 3,
+    lines: ["$ ", ""],
+    alternateScreen: false,
+    cursor: { row: 0, col: 2, visible: true },
+    cells: [[{ text: "$" }, { text: " " }], []],
+    scrollback: ["历史一"],
+  };
+  const pane = createTerminalPane({ paneId: "pane_term", runId: "run_1", screen });
+
+  screen.lines.push("后加的行");
+  screen.cells[0][0].text = "被改过";
+  screen.cells.push([{ text: "新行" }]);
+  screen.scrollback.push("历史二");
+  screen.cursor.row = 99;
+
+  assert.deepEqual(
+    {
+      lines: pane.screen.lines,
+      cellRows: pane.screen.cells.map((row) => row.length),
+      cellText: pane.screen.cells[0][0].text,
+      scrollback: pane.screen.scrollback,
+      cursor: pane.screen.cursor,
+    },
+    {
+      lines: ["$ ", ""],
+      cellRows: [2, 0],
+      cellText: "$",
+      scrollback: ["历史一"],
+      cursor: { row: 0, col: 2, visible: true },
+    },
+  );
+});

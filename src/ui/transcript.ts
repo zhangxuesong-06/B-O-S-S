@@ -25,7 +25,7 @@ import {
   type RunStatus,
   type ScreenBuffer,
 } from "../frontend/contracts.js";
-import { terminalBodyLines } from "../frontend/terminal-pane.js";
+import { cloneScreen, terminalBodyLines } from "../frontend/terminal-pane.js";
 import { computeLayout, type PaneRect, type Size } from "./layout.js";
 import { fitColumns, sliceColumns } from "./text-width.js";
 
@@ -255,7 +255,7 @@ function paneFromSnapshot(pane: PaneSnapshot): UiPane {
     source: pane.source,
     attach: pane.attach,
     capabilities: [...pane.capabilities],
-    screen: pane.screen ? { ...pane.screen, lines: [...pane.screen.lines] } : null,
+    screen: pane.screen ? cloneScreen(pane.screen) : null,
     manualTakeover: pane.manualTakeover,
     operator: pane.operator,
   };
@@ -617,12 +617,9 @@ export function reduceView(state: ViewState, event: ViewEvent): ViewState {
       pane.operator = null;
       return next;
     case "pane.screen":
-      pane.screen = {
-        columns: event.screen.columns,
-        rows: event.screen.rows,
-        lines: [...event.screen.lines],
-        alternateScreen: event.screen.alternateScreen,
-      };
+      // 整份透传：逐字段重建会把 cursor / cells / scrollback 丢掉，
+      // 事件路径画出的屏幕就没有样式，与快照路径不一致。
+      pane.screen = cloneScreen(event.screen);
       return next;
     case "scroll":
       pane.scrollOffset = Math.max(0, pane.scrollOffset + event.delta);
