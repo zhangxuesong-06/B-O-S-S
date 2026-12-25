@@ -1,16 +1,27 @@
 /**
  * 同屏界面的唯一输入控制器（F4）。
  *
- * 键盘只交给这一个控制器：菜单 readline、全屏 raw mode、回答文本编辑按阶段
- * 交接，异常和退出一律恢复。`watchTui` 自己不再判断按键——两处都判就会
- * 出现"这里按 q 退出、那里按 q 是文本"的错位。
+ * 键盘只交给这一个控制器：菜单 readline、全屏 raw mode、文本输入按阶段交接，
+ * 异常和退出一律恢复。`watchTui` 自己不再判断按键——两处都判就会出现"这里按
+ * q 退出、那里按 q 是文本"的错位。
  *
- * 键位：
+ * 键位（浏览阶段）：
  * - Tab 切焦点（窗格 ↔ 管理区）
  * - 方向键 / j / k 翻阅（窗格里滚动，待办区里移动选中项）
- * - `/` 进入搜索输入，Esc 退出输入
+ * - `/` 进入搜索输入，`a` 对选中的提问进入回答输入
  * - Enter 展开当前窗格 / 查看选中的待办
  * - `q` 离开观察；**输入文本时按字面收录 `q`**
+ *
+ * 文本输入阶段（搜索与回答共用一套编辑）：
+ * - 可打印字符按字面收录，中文与粘贴进来的一段同样处理（换行按空格，控制字符丢掉）
+ * - 退格 / Delete 删除，左右方向键与 Home / End 移动光标；光标按**码点**走，
+ *   不会停在宽字符或代理对中间
+ * - Enter 提交，Esc / Ctrl+C 取消
+ * - 输入阶段只归编辑器：浏览、切焦点、退出、决定键一律不生效——输入时唯一
+ *   键盘焦点就在这一行文本上
+ *
+ * 两种输入的用途不同，路由也不同：搜索只改本地浏览状态；回答按**原请求的完整
+ * 引用**发出 `request.answer`。控制器只产生效果，命令由 `watchTui` 构造。
  *
  * 序列必须按完整字节判：方向键以 ESC 开头，用 `includes` 会把方向键当退出。
  */
@@ -19,7 +30,7 @@ import type { ManagementAction } from "../ui/management.js";
 import type { ApprovalView } from "../ui/management.js";
 
 /** 控制器当前处于哪个阶段。 */
-export type InputMode = "browse" | "search";
+export type InputMode = "browse" | "search" | "answer";
 
 /** 控制器对外暴露的动作；`watchTui` 照着执行。 */
 export type InputEffect =
@@ -29,6 +40,10 @@ export type InputEffect =
   | { type: "searchStart" }
   | { type: "searchUpdate"; query: string }
   | { type: "searchEnd"; query: string | null }
+  /** 进入回答输入：绑定的待办在这里给出，提交时按它的完整引用发命令。 */
+  | { type: "answerStart"; approval: ApprovalView }
+  | { type: "answerUpdate"; text: string }
+  | { type: "answerEnd"; approval: ApprovalView; text: string | null }
   | { type: "selectApproval"; delta: number }
   | { type: "activateApproval"; approval: ApprovalView | null }
   /** 管理区的决定：按完整引用发出，命令由调用方构造。 */
@@ -37,23 +52,29 @@ export type InputEffect =
 
 export interface InputState {
   mode: InputMode;
-  /** 搜索输入里已收录的文本。 */
-  search: string;
+  /** 文本输入草稿（搜索或回答）；浏览阶段为空。 */
+  draft: string;
+  /** 草稿里的光标位置（UTF-16 码元下标，落在码点边界上）。 */
+  cursor: number;
   /** 管理区当前选中的下标；没有待办时为 -1。 */
   selected: number;
+  /** 回答阶段绑定的待办；提交时按它的完整引用发命令。 */
+  answering: ApprovalView | null;
 }
 
 /** 初始状态：窗格焦点、没有选中项。 */
 export const initialInputState = (): InputState => ({
   mode: "browse",
-  search: "",
+  draft: "",
+  cursor: 0,
   selected: -1,
+  answering: null,
 });
 
 /**
  * 按键的语义分类。
  *
- * 返回 `text` 表示它是普通字符（搜索输入里按字面收录）；`key` 表示有语义的键。
+ * 返回 `text` 表示它是普通字符（文本输入里按字面收录）；`key` 表示有语义的键。
  * 未知序列返回 null——不猜，也不当退出。
  */
 const classify = (text: string): { key: string } | { text: string } | null => {
@@ -61,19 +82,109 @@ const classify = (text: string): { key: string } | { text: string } | null => {
   if (text === "\u001b") return { key: "escape" };
   if (text === "\t") return { key: "tab" };
   if (text === "\r" || text === "\n") return { key: "enter" };
+  if (text === "\u007f" || text === "\b") return { key: "backspace" };
   // 方向键与功能键：CSI 序列。必须按整串匹配。
   if (text === "\u001b[A") return { key: "up" };
   if (text === "\u001b[B") return { key: "down" };
   if (text === "\u001b[C") return { key: "right" };
   if (text === "\u001b[D") return { key: "left" };
+  if (text === "\u001b[H" || text === "\u001b[1~") return { key: "home" };
+  if (text === "\u001b[F" || text === "\u001b[4~") return { key: "end" };
+  if (text === "\u001b[3~") return { key: "delete" };
   if (text === "\u001b[5~") return { key: "pageup" };
   if (text === "\u001b[6~") return { key: "pagedown" };
-  // 其余以 ESC 开头的长序列（Home/End 等）不认识：不猜，不退出。
+  // 其余以 ESC 开头的长序列不认识：不猜，不退出。
   if (text.length > 1 && text.startsWith("\u001b")) return null;
   // 其余都是普通文本：可能是单键，也可能是粘贴进来的一段。
-  // 搜索阶段按字面收录整段；浏览阶段只认其中有语义的单个键（见 handleKey）。
+  // 文本输入阶段按字面收录整段；浏览阶段只认其中有语义的单个键（见 handleKey）。
   if (text.length > 0) return { text };
   return null;
+};
+
+/**
+ * 收进草稿的文本：换行按空格（单行输入），其余控制字符丢掉。
+ *
+ * 粘贴进来的一段里常带换行与控制字符；原样收下会让草稿里出现看不见的东西，
+ * 提交出去也不是用户以为的内容。
+ */
+const sanitize = (text: string): string =>
+  text.replace(/[\r\n]+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "");
+
+/** 草稿里所有码点边界（下标），光标只停在这些位置上。 */
+const codePointBounds = (text: string): number[] => {
+  const bounds = [0];
+  let at = 0;
+  for (const char of text) {
+    at += char.length;
+    bounds.push(at);
+  }
+  return bounds;
+};
+
+/** 光标左移一个码点；已在开头时不动。 */
+const moveLeft = (text: string, cursor: number): number => {
+  let previous = 0;
+  for (const bound of codePointBounds(text)) {
+    if (bound >= cursor) break;
+    previous = bound;
+  }
+  return previous;
+};
+
+/** 光标右移一个码点；已在末尾时不动。 */
+const moveRight = (text: string, cursor: number): number => {
+  for (const bound of codePointBounds(text)) {
+    if (bound > cursor) return bound;
+  }
+  return text.length;
+};
+
+/** 一次编辑后的草稿与光标。 */
+interface TextEdit {
+  draft: string;
+  cursor: number;
+}
+
+/**
+ * 文本输入阶段的一次按键。
+ *
+ * 返回 null 表示这次按键不改动草稿（提交、取消、未知序列由调用方处理）。
+ */
+const editText = (
+  draft: string,
+  cursor: number,
+  hit: { key: string } | { text: string },
+): TextEdit | null => {
+  if ("text" in hit) {
+    const text = sanitize(hit.text);
+    if (text.length === 0) return null;
+    return {
+      draft: draft.slice(0, cursor) + text + draft.slice(cursor),
+      cursor: cursor + text.length,
+    };
+  }
+  switch (hit.key) {
+    case "backspace": {
+      if (cursor === 0) return null;
+      const at = moveLeft(draft, cursor);
+      return { draft: draft.slice(0, at) + draft.slice(cursor), cursor: at };
+    }
+    case "delete": {
+      if (cursor >= draft.length) return null;
+      const to = moveRight(draft, cursor);
+      return { draft: draft.slice(0, cursor) + draft.slice(to), cursor };
+    }
+    case "left":
+      return { draft, cursor: moveLeft(draft, cursor) };
+    case "right":
+      return { draft, cursor: moveRight(draft, cursor) };
+    case "home":
+      return { draft, cursor: 0 };
+    case "end":
+      return { draft, cursor: draft.length };
+    default:
+      return null;
+  }
 };
 
 /**
@@ -96,32 +207,46 @@ export function handleKey(
   const next: InputState = { ...state };
   const effects: InputEffect[] = [];
 
-  // 搜索输入阶段：字符按字面收录，`q` 也是普通字符。
-  if (state.mode === "search") {
+  // 文本输入阶段（搜索与回答共用一套编辑）：字符按字面收录，`q` 也是普通字符；
+  // 浏览、切焦点、退出、决定键在输入阶段一律不生效——输入时唯一焦点就是这行文本。
+  if (state.mode === "search" || state.mode === "answer") {
     if (!hit) return { effects, state };
-    if ("key" in hit) {
-      if (hit.key === "escape") {
-        next.mode = "browse";
-        next.search = "";
-        effects.push({ type: "searchEnd", query: null });
-        return { effects, state: next };
-      }
-      if (hit.key === "enter") {
-        next.mode = "browse";
-        effects.push({ type: "searchEnd", query: state.search });
-        return { effects, state: next };
-      }
-      if (hit.key === "ctrl-c") {
-        next.mode = "browse";
-        next.search = "";
-        effects.push({ type: "searchEnd", query: null });
-        return { effects, state: next };
-      }
-      // 退格与其它控制键：输入阶段不处理。
+    const answering = state.mode === "answer" ? state.answering : null;
+    // 回答阶段必须绑着一条待办：没有绑定就没有可回应的原请求，不产生效果。
+    if (state.mode === "answer" && !answering) return { effects, state };
+    if ("key" in hit && (hit.key === "escape" || hit.key === "ctrl-c")) {
+      next.mode = "browse";
+      next.draft = "";
+      next.cursor = 0;
+      next.answering = null;
+      effects.push(
+        state.mode === "search"
+          ? { type: "searchEnd", query: null }
+          : { type: "answerEnd", approval: answering as ApprovalView, text: null },
+      );
       return { effects, state: next };
     }
-    next.search = state.search + hit.text;
-    effects.push({ type: "searchUpdate", query: next.search });
+    if ("key" in hit && hit.key === "enter") {
+      next.mode = "browse";
+      next.draft = "";
+      next.cursor = 0;
+      next.answering = null;
+      effects.push(
+        state.mode === "search"
+          ? { type: "searchEnd", query: state.draft }
+          : { type: "answerEnd", approval: answering as ApprovalView, text: state.draft },
+      );
+      return { effects, state: next };
+    }
+    const edited = editText(state.draft, state.cursor, hit);
+    if (!edited) return { effects, state };
+    next.draft = edited.draft;
+    next.cursor = edited.cursor;
+    effects.push(
+      state.mode === "search"
+        ? { type: "searchUpdate", query: next.draft }
+        : { type: "answerUpdate", text: next.draft },
+    );
     return { effects, state: next };
   }
 
@@ -134,7 +259,9 @@ export function handleKey(
     }
     if (hit.text === "/") {
       next.mode = "search";
-      next.search = "";
+      next.draft = "";
+      next.cursor = 0;
+      next.answering = null;
       effects.push({ type: "searchStart" });
       return { effects, state: next };
     }
@@ -142,10 +269,20 @@ export function handleKey(
       const delta = hit.text === "j" ? 1 : -1;
       return { effects: scrollEffects(state, delta, context), state: next };
     }
-    // 管理区焦点下的决定键：y 批准、n 拒绝、a 进入回答。
+    // 管理区焦点下的决定键：y 批准、n 拒绝、a 回答。
     // 只在选中了一条待办时生效；窗格焦点下按这些键不是决定。
     if (context.focus === "management" && state.selected >= 0) {
       const approval = context.approvals[state.selected];
+      if (approval && hit.text === "a" && approval.request.kind === "ask") {
+        // 提问才进回答输入：回答要绑原请求的完整引用，许可请求没有可回答的东西。
+        next.mode = "answer";
+        next.draft = "";
+        next.cursor = 0;
+        next.answering = approval;
+        effects.push({ type: "answerStart", approval });
+        effects.push({ type: "redraw" });
+        return { effects, state: next };
+      }
       const decide =
         hit.text === "y" ? "approve" : hit.text === "n" ? "reject" : hit.text === "a" ? "answer" : null;
       if (approval && decide) {

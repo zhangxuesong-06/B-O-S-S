@@ -271,6 +271,12 @@ export interface TuiIo {
  * `io` 可注入：测试里改动 `process.stdin`（resume、raw mode、emit）会干扰同
  * 一个进程里其它测试的发现，实测让 7 条原有测试不再执行。注入后测试用自己
  * 的流，不碰真实终端。
+ *
+ * **独占 stdin**：进入时开 raw mode 并自己挂 `data` 监听，退出与异常都在
+ * `finally` 里摘监听、pause、还 raw mode、恢复光标与主屏。调用方不得同时开着
+ * readline——两个消费者抢同一个 stdin 会互相吃掉输入（`run watch --tui` 的
+ * 入口没有 readline，向导用 readline 时不经过这里）。异步发出的命令用
+ * try/catch 接住，不让未处理的拒绝把终端留在 raw mode 上。
  */
 export async function watchTui(
   source: string | ViewSource,
@@ -295,13 +301,6 @@ export async function watchTui(
   let redraw = false;
   /** 上一条命令的反馈行；画在底部，替代会被下一帧盖掉的 console.log。 */
   let feedback: string[] = [];
-  /**
-   * 回答文本草稿。
-   *
-   * 文本输入阶段还没接进控制器，所以现在恒为空串——空白回答不会产生命令，
-   * `describeDecision` 会如实报"没有发出命令"，而不是替用户编一个答案。
-   */
-  const answerDraft = "";
   const onKey = (chunk: Buffer | string): void => {
     const text = chunk.toString();
     const context = {
@@ -332,6 +331,7 @@ export async function watchTui(
         case "searchStart":
         case "searchUpdate":
         case "searchEnd":
+          // 搜索只改本地浏览状态：提交时把查询写进当前窗格，不产生任何命令。
           if (effect.type === "searchEnd" && effect.query !== null) {
             view.browse?.({
               type: "search",
@@ -341,6 +341,46 @@ export async function watchTui(
           }
           redraw = true;
           break;
+        case "answerStart":
+        case "answerUpdate":
+          redraw = true;
+          break;
+        case "answerEnd": {
+          // 回答走 request.answer，绑**原请求的完整引用**；空回答不发命令——
+          // 空白回答不是"回答了"，发出去等于替用户回了一句空话。
+          const answer = (effect.text ?? "").trim();
+          if (answer.length === 0) {
+            feedback = [`「${effect.approval.title}」回答为空：没有发出命令`];
+            redraw = true;
+            break;
+          }
+          const approval = effect.approval;
+          void (async () => {
+            try {
+              const receipts =
+                (await view.act?.({
+                  type: "answer",
+                  requestRef: approval.request,
+                  text: answer,
+                })) ?? [];
+              const receipt = receipts[0] ?? null;
+              const outcome = describeDecision(
+                "answer",
+                approval.title,
+                receipt,
+                receipts.length === 0 ? "当前授权下无法发出这条命令" : undefined,
+              );
+              feedback = outcome.lines;
+            } catch (error) {
+              // 命令抛错不能把 raw mode 留在终端上：这里接住并说给用户听。
+              feedback = [
+                `「${approval.title}」回答没有发出去：${error instanceof Error ? error.message : String(error)}`,
+              ];
+            }
+            redraw = true;
+          })();
+          break;
+        }
         case "selectApproval":
           redraw = true;
           break;
@@ -349,28 +389,42 @@ export async function watchTui(
           redraw = true;
           break;
         case "decide": {
-          // 管理区的决定：按完整引用构造命令。批准/拒绝只用于许可，
-          // 澄清只能用回答——种类不符时不产生命令，由 describeDecision 报"没有发出命令"。
+          // 管理区的决定：按完整引用构造命令。批准/拒绝只用于许可；
+          // 提问走回答输入（a），这里收到的 answer 只可能是许可请求上误按的——
+          // 那种情况没有可回答的内容，不发命令，由 describeDecision 如实说明。
           const { approval } = effect;
-          const action: ManagementAction =
-            effect.action === "answer"
-              ? { type: "answer", requestRef: approval.request, text: answerDraft }
-              : { type: effect.action, requestRef: approval.request };
-          void (async () => {
-            const receipts = (await view.act?.(action)) ?? [];
-            const receipt = receipts[0] ?? null;
-            const outcome = describeDecision(
-              effect.action,
+          if (effect.action === "answer") {
+            feedback = describeDecision(
+              "answer",
               approval.title,
-              receipt,
-              receipts.length === 0
-                ? approval.request.kind === "ask" && effect.action !== "answer"
-                  ? "澄清请求只能用回答处理"
-                  : "当前授权下无法发出这条命令"
-                : undefined,
-            );
-            // 回执写进画面底部：全屏模式下 console.log 会被下一帧盖掉。
-            feedback = outcome.lines;
+              null,
+              "只有提问才能用回答处理；许可请求请用 y 批准或 n 拒绝",
+            ).lines;
+            redraw = true;
+            break;
+          }
+          const action: ManagementAction = { type: effect.action, requestRef: approval.request };
+          void (async () => {
+            try {
+              const receipts = (await view.act?.(action)) ?? [];
+              const receipt = receipts[0] ?? null;
+              const outcome = describeDecision(
+                effect.action,
+                approval.title,
+                receipt,
+                receipts.length === 0
+                  ? approval.request.kind === "ask"
+                    ? "澄清请求只能用回答处理"
+                    : "当前授权下无法发出这条命令"
+                  : undefined,
+              );
+              // 回执写进画面底部：全屏模式下 console.log 会被下一帧盖掉。
+              feedback = outcome.lines;
+            } catch (error) {
+              feedback = [
+                `「${approval.title}」决定没有发出去：${error instanceof Error ? error.message : String(error)}`,
+              ];
+            }
             redraw = true;
           })();
           break;
@@ -423,16 +477,23 @@ export async function watchTui(
           .map((line) => fitLine(line, columns))
           .join("\n"),
       );
-      // 底部提示跟着模式走：搜索输入里 q 是普通字符，不能提示"q 退出"。
+      // 底部提示跟着模式走：输入阶段里 q 是普通字符，不能提示"q 退出"；
+      // 草稿里的光标用竖线标出——插在两半文本之间，终端按显示宽度排版，
+      // 宽字符后面的光标位置与实际列一致。
+      const draft = inputState.draft;
+      const marked =
+        draft.slice(0, inputState.cursor) + "|" + draft.slice(inputState.cursor);
       const hint =
         inputState.mode === "search"
-          ? `搜索：${inputState.search}_（Enter 确认，Esc 取消）`
-          : "Tab 切焦点  方向键翻阅  / 搜索  y 批准  n 拒绝  q 退出";
+          ? `搜索：${marked}（Enter 确认，Esc 取消）`
+          : inputState.mode === "answer"
+            ? `回答「${inputState.answering?.title ?? ""}」：${marked}（Enter 提交，Esc 取消）`
+            : "Tab 切焦点  方向键翻阅  / 搜索  y 批准  n 拒绝  a 回答  q 退出";
       // 反馈行画在提示之上：全屏模式下 console.log 会被下一帧盖掉。
       if (feedback.length > 0) {
         for (const line of feedback) out.write(`\n${fitLine(line, columns)}`);
       }
-      out.write(`\n${hint}`);
+      out.write(`\n${fitLine(hint, columns)}`);
       // 有按键要求重绘时不睡满一轮：用户按键后要立刻看到结果。
       if (redraw) {
         redraw = false;

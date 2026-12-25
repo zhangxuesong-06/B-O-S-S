@@ -5048,8 +5048,8 @@ test("dashboard_input_keeps_q_literal_while_typing_a_search", async () => {
       browseQ: browse.effects,
       openedMode: opened.state.mode,
       typedQEffects: typed.effects,
-      typedSearch: typed.state.search,
-      typedMoreSearch: typedMore.state.search,
+      typedSearch: typed.state.draft,
+      typedMoreSearch: typedMore.state.draft,
       committedMode: committed.state.mode,
       committedEffects: committed.effects,
     },
@@ -6898,4 +6898,233 @@ test("an_unrecognised_option_number_is_not_turned_into_a_choice", async () => {
   await client.close();
 
   assert.deepEqual({ types }, { types: ["task.create"] });
+});
+
+test("text_entry_edits_by_code_point_and_sanitises_pastes", async () => {
+  // 文本输入（搜索与回答共用）：中文与粘贴按字面收录，光标按码点走——
+  // 退格/删除/左右移动都不会把宽字符或代理对劈成两半；输入阶段不响应
+  // Tab、q 等浏览键，唯一键盘焦点就在这行文本上。
+  const { handleKey, initialInputState } = await import("../dist/cli/dashboard-input.js");
+  const context = {
+    focus: "transcript",
+    activePaneId: "pane_impl",
+    approvals: [],
+    paneEntryCount: 3,
+  };
+  const opened = handleKey(initialInputState(), "/", context);
+  const step = (state, chunk) => handleKey(state, chunk, context);
+
+  const typed = step(opened.state, "世界");
+  const emoji = step(typed.state, "😀");
+  const left = step(emoji.state, "\u001b[D");
+  const inserted = step(left.state, "x");
+  const backspaced = step(inserted.state, "\u007f");
+  const deleted = step(backspaced.state, "\u001b[3~");
+  const home = step(deleted.state, "\u001b[H");
+  const end = step(home.state, "\u001b[F");
+  const pasted = step(end.state, "a\r\nb\u0007c");
+  const literalQ = step(pasted.state, "q");
+  const tabInInput = step(literalQ.state, "\t");
+
+  const steps = [typed, emoji, left, inserted, backspaced, deleted, home, end, pasted, literalQ, tabInInput];
+  const effectTypes = new Set(steps.flatMap((entry) => entry.effects.map((effect) => effect.type)));
+
+  assert.deepEqual(
+    {
+      typed: [typed.state.draft, typed.state.cursor],
+      emoji: [emoji.state.draft, emoji.state.cursor],
+      leftCursor: left.state.cursor,
+      inserted: [inserted.state.draft, inserted.state.cursor],
+      backspaced: [backspaced.state.draft, backspaced.state.cursor],
+      deleted: [deleted.state.draft, deleted.state.cursor],
+      homeCursor: home.state.cursor,
+      endCursor: end.state.cursor,
+      pasted: [pasted.state.draft, pasted.state.cursor],
+      literalQ: [literalQ.state.draft, literalQ.state.cursor],
+      tabEffects: tabInInput.effects,
+      tabDraft: tabInInput.state.draft,
+      mode: tabInInput.state.mode,
+      // 输入阶段只产生搜索更新：没有退出、切焦点、决定。
+      effectTypes: [...effectTypes].sort(),
+    },
+    {
+      typed: ["世界", 2],
+      emoji: ["世界😀", 4],
+      leftCursor: 2,
+      inserted: ["世界x😀", 3],
+      backspaced: ["世界😀", 2],
+      deleted: ["世界", 2],
+      homeCursor: 0,
+      endCursor: 2,
+      pasted: ["世界a bc", 6],
+      literalQ: ["世界a bcq", 7],
+      tabEffects: [],
+      tabDraft: "世界a bcq",
+      mode: "search",
+      effectTypes: ["searchUpdate"],
+    },
+  );
+});
+
+test("answer_input_only_opens_for_questions_and_binds_the_original_request", async () => {
+  // 回答只对提问开放，并绑住原请求的完整引用；许可请求上按 a 仍是"没有可回答
+  // 的内容"，交回给决定路径如实说明。
+  const { handleKey, initialInputState } = await import("../dist/cli/dashboard-input.js");
+  const askApproval = {
+    paneId: "pane_impl",
+    role: "implementation",
+    title: "要产出什么形式？",
+    command: null,
+    scope: null,
+    request: requestRef({ kind: "ask" }),
+  };
+  const permitApproval = { ...askApproval, request: requestRef({ kind: "permit" }) };
+  const inArea = {
+    focus: "management",
+    activePaneId: "pane_impl",
+    approvals: [askApproval],
+    paneEntryCount: 1,
+  };
+  const selected = { ...initialInputState(), selected: 0 };
+
+  const started = handleKey(selected, "a", inArea);
+  const typed = handleKey(started.state, "先看清单", inArea);
+  const submitted = handleKey(typed.state, "\r", inArea);
+  const cancelled = handleKey(started.state, "\u001b", inArea);
+  const onPermit = handleKey(selected, "a", { ...inArea, approvals: [permitApproval] });
+
+  assert.deepEqual(
+    {
+      startedMode: started.state.mode,
+      startedEffects: started.effects,
+      typedEffects: typed.effects,
+      submittedEffects: submitted.effects,
+      submittedMode: submitted.state.mode,
+      cancelledEffects: cancelled.effects,
+      onPermitMode: onPermit.state.mode,
+      onPermitEffects: onPermit.effects,
+    },
+    {
+      startedMode: "answer",
+      startedEffects: [{ type: "answerStart", approval: askApproval }, { type: "redraw" }],
+      typedEffects: [{ type: "answerUpdate", text: "先看清单" }],
+      submittedEffects: [{ type: "answerEnd", approval: askApproval, text: "先看清单" }],
+      submittedMode: "browse",
+      cancelledEffects: [{ type: "answerEnd", approval: askApproval, text: null }],
+      onPermitMode: "browse",
+      onPermitEffects: [{ type: "decide", action: "answer", approval: permitApproval }, { type: "redraw" }],
+    },
+  );
+});
+
+/**
+ * 跑一段观察器按键，返回实际发出的命令类型与首条命令的载荷。
+ *
+ * 每一步按键后按**可观察的条件**等待，不靠固定时延碰运气：观察器每轮循环才
+ * 把焦点与选中项同步给控制器，按键抢在同步之前到就会被当成上一个阶段的键。
+ */
+const runTuiKeys = async (snapshot, steps) => {
+  const { PassThrough } = await import("node:stream");
+  const { watchTui, clientViewSource } = await import("../dist/cli/watch-tui.js");
+  const transport = fakeTransport(snapshot, []);
+  transport.setReceipt(() => ({
+    status: "completed",
+    detail: "answer recorded",
+    result: { runId: "run_1", decision: "answer" },
+  }));
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  const input = new PassThrough();
+  input.isTTY = true;
+  let rawAfter = null;
+  input.setRawMode = (value) => {
+    rawAfter = value;
+    return input;
+  };
+  const output = new PassThrough();
+  output.isTTY = true;
+  output.columns = 60;
+  output.rows = 16;
+  let painted = "";
+  output.on("data", (chunk) => {
+    painted += chunk.toString();
+  });
+  const running = watchTui(clientViewSource(client, "run_1"), { input, output });
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const until = async (predicate, timeout = 2000) => {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      if (predicate()) return true;
+      await pause(20);
+    }
+    return false;
+  };
+  const context = { client, painted: () => painted, transport };
+  await pause(120);
+  for (const step of steps) {
+    input.write(step.key);
+    if (step.until) await until(() => step.until(context));
+    await pause(step.settle ?? 120);
+  }
+  await pause(300);
+  input.write("q");
+  await running;
+  const sent = transport.calls.execute;
+  await client.close();
+  return {
+    types: sent.map((envelope) => envelope.type),
+    first: sent[0]?.payload ?? null,
+    rawAfter,
+  };
+};
+
+test("the_tui_answers_a_question_through_request_answer", async () => {
+  // 回答走 request.answer，绑原请求的完整引用；搜索只改本地状态。
+  const askRef = requestRef({ kind: "ask" });
+  const snapshot = snapshotFixture({
+    lastSeq: 0,
+    panes: [
+      paneSnapshot({
+        pendingApprovals: [{ ref: askRef, title: "要产出什么形式？", command: null, scope: null }],
+      }),
+    ],
+  });
+  const TAB = String.fromCharCode(9);
+  const DOWN = String.fromCharCode(27) + "[B";
+  const ENTER = String.fromCharCode(13);
+
+  const answered = await runTuiKeys(snapshot, [
+    // 切焦点后要等观察器下一轮把焦点同步给控制器，否则下一个键还按旧焦点判。
+    { key: TAB, until: (ctx) => ctx.client.view.focus === "management", settle: 320 },
+    { key: DOWN, settle: 200 },
+    { key: "a", until: (ctx) => ctx.painted().includes("回答「") },
+    { key: "先看清单", until: (ctx) => ctx.painted().includes("先看清单") },
+    { key: ENTER, until: (ctx) => ctx.transport.calls.execute.length > 0 },
+  ]);
+  const empty = await runTuiKeys(snapshot, [
+    { key: TAB, until: (ctx) => ctx.client.view.focus === "management", settle: 320 },
+    { key: DOWN, settle: 200 },
+    { key: "a", until: (ctx) => ctx.painted().includes("回答「") },
+    { key: ENTER, settle: 400 },
+  ]);
+
+  assert.deepEqual(
+    {
+      types: answered.types,
+      request: answered.first?.request ?? null,
+      text: answered.first?.text ?? null,
+      // 空回答不发命令：空白不是"回答了"。
+      emptyTypes: empty.types,
+      rawAfter: answered.rawAfter,
+    },
+    {
+      types: ["request.answer"],
+      request: askRef,
+      text: "先看清单",
+      emptyTypes: [],
+      rawAfter: false,
+    },
+  );
 });
