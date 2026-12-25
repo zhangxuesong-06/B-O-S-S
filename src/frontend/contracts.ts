@@ -104,7 +104,7 @@ export type ClientCommand =
   | { type: "preferences.import"; file: string; commandId?: string }
   | { type: "workspace.init"; root: string; branch: string; include: string[]; approve: boolean; commandId?: string }
   | { type: "release.audit"; acceptance: string; zip: string | null; out: string | null; commandId?: string }
-  | { type: "task.create"; template: TaskTemplate; goal: string; commandId?: string }
+  | ({ type: "task.create"; commandId?: string } & BackendPayloads["task.create"])
   | { type: "task.confirm"; graphId: string; revision: number; commandId?: string }
   /** 修订草稿：后端据此生成新版本（图打回 draft、revision 加一、hash 清空）。 */
   | ({ type: "task.update"; commandId?: string } & BackendPayloads["task.update"])
@@ -345,8 +345,29 @@ export function assertCommandRoutable(command: ClientCommand): void {
       const hasGoal = typeof command.goal === "string" && command.goal.length > 0;
       const hasDelegation = typeof command.delegation === "string";
       const hasChanges = Array.isArray(command.changes) && command.changes.length > 0;
-      if (!hasGoal && !hasDelegation && !hasChanges) {
-        throw new Error(`${type}: requires at least one of goal, delegation or changes`);
+      const hasAnswers = Array.isArray(command.answers) && command.answers.length > 0;
+      if (!hasGoal && !hasDelegation && !hasChanges && !hasAnswers) {
+        throw new Error(
+          `${type}: requires at least one of goal, delegation, changes or answers`,
+        );
+      }
+      // 回答按问题标识提交：每条至少要给出选项或非空文本，否则后端按
+      // ERR_PLAN_ANSWER_INVALID 拒——在这里拦下，免得用户白等一轮。
+      if (hasAnswers) {
+        for (const answer of command.answers ?? []) {
+          if (!answer || typeof answer.questionId !== "string" || !answer.questionId) {
+            throw new Error(`${type}: answers[].questionId is required`);
+          }
+          const optionId = answer.optionId;
+          const text = answer.text;
+          const hasOption = typeof optionId === "string" && optionId.length > 0;
+          const hasText = typeof text === "string" && text.trim().length > 0;
+          if (!hasOption && !hasText) {
+            throw new Error(
+              `${type}: answer for ${answer.questionId} needs an optionId or non-empty text`,
+            );
+          }
+        }
       }
       return;
     }

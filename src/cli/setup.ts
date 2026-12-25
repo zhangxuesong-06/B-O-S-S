@@ -29,8 +29,10 @@ import { discoverModels, type ModelProvider } from "./model-catalog.js";
 import { dataDirFor, loadProjectState } from "./settings.js";
 import {
   buildUpdate,
+  checkAnswers,
   describeDraft,
   parseListInput,
+  type DraftAnswer,
   type DraftView,
   type NodeEdit,
 } from "../ui/draft-confirm.js";
@@ -289,6 +291,120 @@ export type WizardPrompt = (question: string, fallback: string) => Promise<strin
 const MAX_DRAFT_ROUNDS = 8;
 
 /**
+ * 回答被拒时给用户的说法。
+ *
+ * 只按后端给的稳定错误码分类：版本过期、问题失效、选项不认识、重复冲突、
+ * 回答不完整、Lead 重新出图失败——各自能做的事不同。认不出的码不替后端猜，
+ * 只复述它的说明。
+ */
+const describeAnswerFailure = (code: string | null, detail: string | null): string[] => {
+  const lines: string[] = [];
+  switch (code) {
+    case "ERR_PLAN_REVISION_STALE":
+      lines.push("草案已经换了新版本：这次回答作废，请按下面重新显示的草案再答一次。");
+      break;
+    case "ERR_PLAN_ANSWER_STALE":
+      lines.push("这道题已经答过、或已随新版本失效：你填的文字已保留，请重新选择。");
+      break;
+    case "ERR_PLAN_ANSWER_UNKNOWN_OPTION":
+      lines.push("你选的选项已经不在当前问题里：请重新选择，不要沿用旧版本的选项。");
+      break;
+    case "ERR_PLAN_ANSWER_CONFLICT":
+      lines.push("同一道题收到了互相冲突的两条回答：请只保留一条。");
+      break;
+    case "ERR_PLAN_ANSWER_INVALID":
+      lines.push("回答不完整：开放题要填文字，选择题要先选一项。");
+      break;
+    case "ERR_PLAN_PROPOSAL_INVALID":
+    case "ERR_PLAN_REPLAN_FAILED":
+    case "ERR_PLAN_REJECTED":
+      lines.push("Lead 没能按你的回答重新出图：草案保持原样，可以重试、继续编辑，或换一个 Lead。");
+      break;
+    default:
+      break;
+  }
+  if (detail) lines.push(`后端说明：${detail}`);
+  return lines;
+};
+
+/**
+ * 逐题收集回答；返回的每一条都按**问题标识与选项标识**提交。
+ *
+ * 选项序号只是显示顺序，标签会变——只有标识是后端认的东西，所以这里把用户
+ * 选的序号换成后端给的 `optionId`，从不自己编选项。认不出的输入不猜：既不当
+ * 成第一项，也不当成"选中了"，这道题本次就不回答。
+ *
+ * `previous` 记住用户上次填的文字：回答被拒（版本过期、问题失效）后重新出图
+ * 时，原话仍在，开放题直接回车即沿用。**选项不记**：旧选项标识在新版本里可能
+ * 已不存在，沿用等于替用户选了一个他没选的东西。
+ */
+async function collectAnswers(
+  draft: DraftView,
+  prompt: WizardPrompt,
+  previous: Map<string, string>,
+): Promise<DraftAnswer[]> {
+  const answers: DraftAnswer[] = [];
+  for (const question of draft.questions) {
+    console.log("");
+    console.log(`问题：${question.text}`);
+    const remembered = previous.get(question.id);
+    if (remembered) console.log(`  你上次填的是：${remembered}`);
+
+    if (question.options.length === 0) {
+      const raw = (
+        await prompt(
+          "  你的回答（回车=沿用上次填写的内容；输入 - 跳过这道题）：",
+          remembered ?? "",
+        )
+      ).trim();
+      if (raw === "-" || !raw) {
+        console.log("  这道题本次不回答。");
+        continue;
+      }
+      answers.push({ questionId: question.id, text: raw });
+      continue;
+    }
+
+    question.options.forEach((option, index) => {
+      console.log(
+        `  ${index + 1}. ${option.label}${option.impact ? ` — ${option.impact}` : ""}`,
+      );
+    });
+    if (question.recommendedOptionId) {
+      const recommended = question.options.find(
+        (option) => option.id === question.recommendedOptionId,
+      );
+      console.log(
+        `  推荐：${recommended?.label ?? question.recommendedOptionId}` +
+          (question.recommendationReason ? `（${question.recommendationReason}）` : ""),
+      );
+    }
+    const picked = (
+      await prompt(`  选择 [1-${question.options.length}]（回车=暂不回答）：`, "")
+    ).trim();
+    if (!picked) {
+      console.log("  这道题本次不回答。");
+      continue;
+    }
+    const index = Number(picked) - 1;
+    const option = Number.isInteger(index) ? question.options[index] : undefined;
+    if (!option) {
+      console.log(`  无法识别选项编号「${picked}」：这道题本次不回答。`);
+      continue;
+    }
+    const extra = (
+      await prompt("  补充说明（可留空；回车=沿用上次填写的内容）：", remembered ?? "")
+    ).trim();
+    answers.push({
+      questionId: question.id,
+      optionId: option.id,
+      ...(extra && extra !== "-" ? { text: extra } : {}),
+    });
+  }
+  return answers;
+}
+
+/**
  * 收集一次修订。返回 null 表示用户没有改动任何东西。
  *
  * 节点编辑只带用户碰过的字段：没改的键不出现，后端因此不动它们。空输入按
@@ -422,10 +538,19 @@ export async function runGoalWizard(
   }
 
   // 确认页：把草案摊开给人看，旧向导是创建后立刻确认并启动——用户看到的图
-  // 只是通知，不是可审阅的草案。多节点待确认、含澄清或有阻塞项时必须拍板；
-  // 明确的小修改且后端判定可直接开始时保留短路径。
-  const previewTask = task as { preview?: { requiresConfirmation?: boolean } };
-  const hintNeedsConfirm = previewTask.preview?.requiresConfirmation === true;
+  // 只是通知，不是可审阅的草案。多节点待确认、含待决问题/澄清或有阻塞项时必须
+  // 拍板；明确的小修改且后端判定可直接开始时保留短路径。
+  const previewTask = task as {
+    preview?: { requiresConfirmation?: boolean; questions?: unknown };
+    blockers?: unknown;
+  };
+  const hintNeedsConfirm =
+    previewTask.preview?.requiresConfirmation === true ||
+    // 回执里的待决问题与阻塞项同样要过确认页：只认 requiresConfirmation 会让
+    // "有问题但后端没标确认"的草案被直接确认并开跑。
+    (Array.isArray(previewTask.preview?.questions) &&
+      previewTask.preview.questions.length > 0) ||
+    (Array.isArray(previewTask.blockers) && previewTask.blockers.length > 0);
   if (!autoApprove && hintNeedsConfirm) {
     // 修订循环：每次调整由后端生成新版本，重新取图再显示；确认用**刚显示的**
     // 版本。用户看到的草案与确认的图必须一致。
@@ -435,6 +560,8 @@ export async function runGoalWizard(
     // 无条件落到确认，那等于替用户确认了一张他没点头的图。
     let confirmed: { graphId: string; revision: number } | null = null;
     let exhausted = false;
+    // 回答被拒后保留用户填过的文字（按问题标识记）；选项一律不记。
+    const previousTexts = new Map<string, string>();
     for (let round = 0; round < MAX_DRAFT_ROUNDS; round += 1) {
       const snapshot = await client.reload({ graphId });
       const draft = describeDraft(snapshot, graphId);
@@ -457,22 +584,67 @@ export async function runGoalWizard(
       }
       if (draft.blockerDetails.length > 0) {
         console.log("");
-        console.log("上面的阻塞项可以在本页调整解除：改目标、改分工或改节点范围与验收。");
+        console.log("上面的阻塞项可以在本页调整解除：回答问题、改目标、改分工或改节点范围与验收。");
       }
-      // 澄清问题在动态提案契约到位前没有回答通道：如实说明，不猜选项。
-      if (draft.clarifications.length > 0) {
+      // 旧快照只有字符串澄清、没有结构化问题时：如实说明没有回答通道，不猜选项。
+      if (draft.questions.length === 0 && draft.clarifications.length > 0) {
         console.log("");
-        console.log("后端要求先回答上面的问题；本向导暂不支持在确认页内回答，可以改目标绕过。");
+        console.log("后端要求先回答上面的问题，但这份草案没有可提交的问题标识：可以改目标绕过。");
       }
 
+      const pendingQuestions = draft.questions.length;
       const answer = (
-        await prompt("确认这张任务图并开始？[y=确认 / a=调整 / N=取消]：", "n")
+        await prompt(
+          pendingQuestions > 0
+            ? "确认这张任务图并开始？[y=确认 / a=调整 / q=回答问题 / N=取消]："
+            : "确认这张任务图并开始？[y=确认 / a=调整 / N=取消]：",
+          "n",
+        )
       ).trim();
 
       if (/^y(es)?$/i.test(answer)) {
+        if (pendingQuestions > 0) {
+          // 还有待决问题：后端会挡住确认，这里先说清楚，别让用户白等一轮。
+          console.log("");
+          console.log(`还有 ${pendingQuestions} 道问题没回答，不能直接确认：先回答（q）或调整（a）。`);
+          for (const question of draft.questions) console.log(`  ${question.text}`);
+          continue;
+        }
         // 用户点头的是**当前显示的这个版本**。
         confirmed = { graphId: draft.graphId, revision: draft.revision };
         break;
+      }
+      if (/^q(uestions?)?$/i.test(answer) && pendingQuestions > 0) {
+        const answers = await collectAnswers(draft, prompt, previousTexts);
+        if (answers.length === 0) {
+          console.log("没有回答任何问题：草案保持原样。");
+          continue;
+        }
+        const problems = checkAnswers(draft, answers);
+        if (problems.length > 0) {
+          console.log("回答没有发出去：");
+          for (const problem of problems) console.log(`  ${problem}`);
+          continue;
+        }
+        const updated = await client.send(
+          buildUpdate(draft, { kind: "answers", answers }),
+        );
+        if (updated.status !== "completed") {
+          // 被拒（版本过期、问题已失效、选项不认识、Lead 重规划失败）：保留原话，
+          // 下一轮按新草案重选，不沿用旧选项标识。
+          for (const item of answers) {
+            const text = (item.text ?? "").trim();
+            if (text) previousTexts.set(item.questionId, text);
+          }
+          console.log("回答未被接受：");
+          const failure = describeAnswerFailure(updated.code, updated.detail);
+          for (const line of failure) console.log(`  ${line}`);
+          if (failure.length === 0) console.log(`  ${updated.status}`);
+          continue;
+        }
+        console.log("已按你的回答重新出图，请重新审阅。");
+        if (round === MAX_DRAFT_ROUNDS - 1) exhausted = true;
+        continue;
       }
       if (!/^a(djust)?$/i.test(answer)) {
         console.log("已取消：任务图保留为草案，没有启动运行。");

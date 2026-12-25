@@ -6244,3 +6244,658 @@ test("terminal_pane_snapshot_path_deep_copies_rich_fields", async () => {
     },
   );
 });
+
+const proposalQuestions = [
+  {
+    id: "q_form",
+    text: "要产出什么形式？",
+    options: [
+      { id: "opt_a", label: "甲方案", impact: "只读，不改文件" },
+      { id: "opt_b", label: "乙方案" },
+    ],
+    recommendedOptionId: "opt_a",
+    recommendationReason: "风险最低",
+  },
+  { id: "q_open", text: "还有什么补充？", options: [] },
+];
+
+const graphWithProposal = (base, revision, questions, over = {}) => ({
+  ...base.graph,
+  graphId: "tg_q",
+  revision,
+  state: "draft",
+  preview: {
+    mode: "team",
+    nodeCount: 2,
+    requiresConfirmation: true,
+    clarifications: questions.map((question) => question.text),
+    reasons: [],
+    questions,
+    source: "lead",
+    ...over,
+  },
+  blockers:
+    questions.length > 0
+      ? [
+          {
+            code: "PLAN_QUESTION_UNANSWERED",
+            severity: "error",
+            message: questions[0].text,
+            path: questions[0].id,
+          },
+        ]
+      : [],
+});
+
+test("draft_questions_and_candidates_come_from_the_proposal", async () => {
+  // 问题、选项、候选、推荐与理由全部来自后端提案：前端不生成、不补全、
+  // 不按任务类型写死。开放题（options 为空）如实标成开放题。
+  const { describeDraft } = await import("../dist/ui/draft-confirm.js");
+  const base = snapshotFixture();
+  const draft = describeDraft(
+    {
+      ...base,
+      graph: graphWithProposal(base, 1, proposalQuestions, {
+        candidates: [
+          { id: "c_1", label: "候选一", summary: "摘要一", impact: "影响一", recommended: true, reason: "理由一" },
+          { id: "c_2", label: "候选二" },
+        ],
+        recommendedCandidateId: "c_1",
+        recommendationReason: "默认先预览",
+      }),
+    },
+    "tg_q",
+  );
+
+  // 旧快照：只有字符串澄清，没有结构化问题——只显示原文，不从字符串猜选项。
+  const legacy = describeDraft(
+    {
+      ...base,
+      graph: {
+        ...base.graph,
+        graphId: "tg_q",
+        preview: {
+          mode: "team",
+          nodeCount: 2,
+          requiresConfirmation: true,
+          clarifications: ["只有一句话的澄清"],
+          reasons: [],
+        },
+      },
+    },
+    "tg_q",
+  );
+
+  // 形状不对的提案字段不能让渲染抛错。
+  const malformed = describeDraft(
+    {
+      ...base,
+      graph: {
+        ...base.graph,
+        graphId: "tg_q",
+        preview: {
+          mode: "team",
+          nodeCount: 2,
+          requiresConfirmation: true,
+          clarifications: [],
+          reasons: [],
+          questions: "oops",
+          candidates: { nope: true },
+        },
+      },
+    },
+    "tg_q",
+  );
+
+  const has = (lines, needle) => lines.some((line) => line.includes(needle));
+
+  assert.deepEqual(
+    {
+      questions: draft.questions,
+      candidates: draft.candidates,
+      source: draft.source,
+      leadError: draft.leadError,
+      leadErrorKind: draft.leadErrorKind,
+      requiresConfirmation: draft.requiresConfirmation,
+      blocker: draft.blockerDetails[0],
+      showsQuestion: has(draft.lines, "要产出什么形式？（q_form）"),
+      showsOptionImpact: has(draft.lines, "1. 甲方案 — 只读，不改文件"),
+      showsRecommendation: has(draft.lines, "推荐：甲方案（风险最低）"),
+      showsOpenQuestion: has(draft.lines, "开放题：没有选项，请直接输入你的回答。"),
+      showsCandidates: has(draft.lines, "候选方案："),
+      showsRecommendedCandidate: has(draft.lines, "推荐方案：候选一（默认先预览）"),
+      showsSource: has(draft.lines, "提案来源：Lead 动态提案"),
+      legacyQuestions: legacy.questions,
+      legacyShowsRawText: has(legacy.lines, "只有一句话的澄清"),
+      malformedQuestions: malformed.questions,
+      malformedCandidates: malformed.candidates,
+    },
+    {
+      questions: [
+        {
+          id: "q_form",
+          text: "要产出什么形式？",
+          options: [
+            { id: "opt_a", label: "甲方案", impact: "只读，不改文件" },
+            { id: "opt_b", label: "乙方案", impact: null },
+          ],
+          recommendedOptionId: "opt_a",
+          recommendationReason: "风险最低",
+        },
+        {
+          id: "q_open",
+          text: "还有什么补充？",
+          options: [],
+          recommendedOptionId: null,
+          recommendationReason: null,
+        },
+      ],
+      candidates: [
+        { id: "c_1", label: "候选一", summary: "摘要一", impact: "影响一", recommended: true, reason: "理由一" },
+        { id: "c_2", label: "候选二", summary: null, impact: null, recommended: false, reason: null },
+      ],
+      source: "lead",
+      leadError: null,
+      leadErrorKind: null,
+      requiresConfirmation: true,
+      blocker: {
+        code: "PLAN_QUESTION_UNANSWERED",
+        message: "要产出什么形式？",
+        answerable: true,
+        path: "q_form",
+      },
+      showsQuestion: true,
+      showsOptionImpact: true,
+      showsRecommendation: true,
+      showsOpenQuestion: true,
+      showsCandidates: true,
+      showsRecommendedCandidate: true,
+      showsSource: true,
+      legacyQuestions: [],
+      legacyShowsRawText: true,
+      malformedQuestions: [],
+      malformedCandidates: [],
+    },
+  );
+});
+
+test("lead_error_kinds_tell_the_user_what_they_can_do", async () => {
+  const { describeLeadError } = await import("../dist/ui/draft-confirm.js");
+  assert.deepEqual(
+    {
+      noProposal: describeLeadError("no_proposal", "没有可解析的 JSON"),
+      invalid: describeLeadError("invalid_proposal", "重复的 candidate id"),
+      validation: describeLeadError("validation_failed", "只读角色带 writeScopes"),
+      planning: describeLeadError("planning_failed", "端口启动失败"),
+      unknownKind: describeLeadError(null, "后端没说哪一类"),
+      nothing: describeLeadError(null, null),
+    },
+    {
+      noProposal: ["Lead 没有给出可解析的提案：可以重试，或换一个 Lead。", "后端原因：没有可解析的 JSON"],
+      invalid: ["Lead 的提案没通过形状校验：可以调整约束，或直接在下面编辑草案。", "后端原因：重复的 candidate id"],
+      validation: ["Lead 的提案没通过整图校验：可以调整约束，或直接在下面编辑草案。", "后端原因：只读角色带 writeScopes"],
+      planning: ["规划会话本身运行异常：检查运行环境后重试。", "后端原因：端口启动失败"],
+      unknownKind: ["Lead 规划没有成功。", "后端原因：后端没说哪一类"],
+      nothing: [],
+    },
+  );
+});
+
+test("answers_are_submitted_by_id_and_never_guess_options", async () => {
+  // 回答按问题标识与选项标识提交；选项序号只是显示顺序，认不出的输入不猜。
+  const { buildUpdate, checkAnswers } = await import("../dist/ui/draft-confirm.js");
+  const draft = {
+    graphId: "tg_q",
+    revision: 3,
+    lines: [],
+    requiresConfirmation: true,
+    clarifications: [],
+    blockers: [],
+    blockerDetails: [],
+    nodes: [],
+    questions: [
+      {
+        id: "q_form",
+        text: "要产出什么形式？",
+        options: [
+          { id: "opt_a", label: "甲方案", impact: null },
+          { id: "opt_b", label: "乙方案", impact: null },
+        ],
+        recommendedOptionId: "opt_a",
+        recommendationReason: null,
+      },
+      {
+        id: "q_open",
+        text: "还有什么补充？",
+        options: [],
+        recommendedOptionId: null,
+        recommendationReason: null,
+      },
+    ],
+    candidates: [],
+    recommendedCandidateId: null,
+    recommendationReason: null,
+    source: null,
+    leadError: null,
+    leadErrorKind: null,
+  };
+
+  const updated = buildUpdate(draft, {
+    kind: "answers",
+    answers: [
+      { questionId: "q_form", optionId: "opt_b", text: "  先看清单  " },
+      { questionId: "q_open", text: "我自己写一段" },
+    ],
+  });
+
+  const throwsWith = (command) => {
+    try {
+      clientCommandCheck(command);
+      return "no-throw";
+    } catch (error) {
+      return error.message;
+    }
+  };
+
+  assert.deepEqual(
+    {
+      updated,
+      ok: checkAnswers(draft, [
+        { questionId: "q_form", optionId: "opt_b" },
+        { questionId: "q_open", text: "我自己写一段" },
+      ]),
+      unknownQuestion: checkAnswers(draft, [{ questionId: "q_gone", text: "x" }]),
+      unknownOption: checkAnswers(draft, [{ questionId: "q_form", optionId: "opt_z" }]),
+      choiceWithoutOption: checkAnswers(draft, [{ questionId: "q_form", text: "我选甲" }]),
+      openWithOption: checkAnswers(draft, [{ questionId: "q_open", optionId: "opt_a", text: "x" }]),
+      openWithoutText: checkAnswers(draft, [{ questionId: "q_open", text: "   " }]),
+      duplicate: checkAnswers(draft, [
+        { questionId: "q_form", optionId: "opt_a" },
+        { questionId: "q_form", optionId: "opt_b" },
+      ]),
+      empty: checkAnswers(draft, []),
+      // 客户端命令校验：只带回答的更新可以通过；缺选项又缺文本的回答被拦下。
+      routable: throwsWith({
+        type: "task.update",
+        graphId: "tg_q",
+        revision: 3,
+        answers: [{ questionId: "q_form", optionId: "opt_b" }],
+      }),
+      emptyAnswer: throwsWith({
+        type: "task.update",
+        graphId: "tg_q",
+        revision: 3,
+        answers: [{ questionId: "q_form" }],
+      }),
+      nothingAtAll: throwsWith({ type: "task.update", graphId: "tg_q", revision: 3 }),
+    },
+    {
+      updated: {
+        type: "task.update",
+        graphId: "tg_q",
+        revision: 3,
+        answers: [
+          { questionId: "q_form", optionId: "opt_b", text: "先看清单" },
+          { questionId: "q_open", text: "我自己写一段" },
+        ],
+      },
+      ok: [],
+      unknownQuestion: [
+        "问题「q_gone」不在当前草案里：可能已被回答或已随新版本失效，请重新审阅后再答。",
+      ],
+      unknownOption: [
+        "选项「opt_z」不属于问题「要产出什么形式？」：请重新选择，不要沿用旧版本的选项。",
+      ],
+      choiceWithoutOption: ["问题「要产出什么形式？」需要先从选项里选一个。"],
+      openWithOption: ["问题「还有什么补充？」是开放题，不能带选项。"],
+      openWithoutText: ["问题「还有什么补充？」需要填写回答。"],
+      duplicate: ["问题「要产出什么形式？」被回答了两次：请只保留一条。"],
+      empty: ["没有可提交的回答。"],
+      routable: "no-throw",
+      emptyAnswer: "task.update: answer for q_form needs an optionId or non-empty text",
+      nothingAtAll: "task.update: requires at least one of goal, delegation, changes or answers",
+    },
+  );
+});
+
+/** 向导测试共用的运行桩：run.start 时把起始行与终态事件推回去。 */
+const wizardTransport = (base, snapshots) => {
+  const transport = fakeTransport(snapshots[0], []);
+  const inner = transport.execute.bind(transport);
+  transport.execute = async (envelope) => {
+    if (envelope.type === "run.start") {
+      transport.push(
+        backendEvent(6, "run.started", { runId: "run_new", graphId: "tg_q", revision: 1, status: "running" }, { origin: "scheduler", source: "backend" }),
+      );
+      transport.push(
+        backendEvent(7, "run.finished", { runId: "run_new", status: "completed", reason: null }, { origin: "scheduler", source: "backend" }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return inner(envelope);
+  };
+  transport.snapshots = snapshots;
+  return transport;
+};
+
+test("wizard_answers_questions_by_id_and_confirms_the_new_revision", async () => {
+  const { runGoalWizard } = await import("../dist/cli/setup.js");
+  const base = snapshotFixture();
+  const transport = wizardTransport(base, [
+    { ...base, graph: graphWithProposal(base, 1, proposalQuestions) },
+    { ...base, graph: graphWithProposal(base, 1, proposalQuestions) },
+    { ...base, graph: graphWithProposal(base, 2, []) },
+  ]);
+  transport.setReceipt((envelope) => {
+    if (envelope.type === "task.create") {
+      return {
+        status: "completed",
+        result: {
+          task: {
+            graphId: "tg_q",
+            revision: 1,
+            state: "draft",
+            nodeCount: 2,
+            issues: [],
+            preview: {
+              mode: "team",
+              nodeCount: 2,
+              requiresConfirmation: true,
+              clarifications: proposalQuestions.map((question) => question.text),
+              reasons: [],
+              questions: proposalQuestions,
+            },
+          },
+          daemonCount: 1,
+        },
+      };
+    }
+    if (envelope.type === "task.update") {
+      return {
+        status: "completed",
+        result: { task: { graphId: "tg_q", revision: 2, state: "draft", hash: null }, daemonCount: 1 },
+      };
+    }
+    if (envelope.type === "task.confirm") {
+      return { status: "completed", result: { plan: { graphId: "tg_q", revision: envelope.payload.revision, hash: "h" } } };
+    }
+    if (envelope.type === "run.start") {
+      return { status: "completed", result: { runId: "run_new", graphId: "tg_q", status: "running", background: true } };
+    }
+    return { status: "rejected", detail: `unexpected ${envelope.type}` };
+  });
+
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  let confirmAsks = 0;
+  const prompt = async (question, fallback) => {
+    if (question.includes("确认这张任务图")) {
+      confirmAsks += 1;
+      return confirmAsks === 1 ? "q" : "y";
+    }
+    if (question.includes("选择 [1-")) return "2";
+    if (question.includes("补充说明")) return "  先看清单  ";
+    if (question.includes("你的回答")) return "我自己写一段";
+    return fallback;
+  };
+  const log = console.log;
+  console.log = () => {};
+  try {
+    await runGoalWizard(client, "整理一批资料", prompt, false, "change-and-verify");
+  } finally {
+    console.log = log;
+  }
+
+  const update = transport.calls.execute.find((envelope) => envelope.type === "task.update");
+  const confirm = transport.calls.execute.find((envelope) => envelope.type === "task.confirm");
+  await client.close();
+
+  assert.deepEqual(
+    {
+      // 选的是第 2 项，发出去的是后端给的选项标识，不是序号也不是标签。
+      answers: update?.payload?.answers ?? null,
+      updateRevision: update?.payload?.revision ?? null,
+      confirmRevision: confirm?.payload?.revision ?? null,
+    },
+    {
+      answers: [
+        { questionId: "q_form", optionId: "opt_b", text: "先看清单" },
+        { questionId: "q_open", text: "我自己写一段" },
+      ],
+      updateRevision: 1,
+      confirmRevision: 2,
+    },
+  );
+});
+
+test("wizard_refuses_to_confirm_while_questions_are_pending", async () => {
+  const { runGoalWizard } = await import("../dist/cli/setup.js");
+  const base = snapshotFixture();
+  const transport = wizardTransport(base, [
+    { ...base, graph: graphWithProposal(base, 1, proposalQuestions) },
+  ]);
+  transport.setReceipt((envelope) => {
+    if (envelope.type === "task.create") {
+      return {
+        status: "completed",
+        result: {
+          task: {
+            graphId: "tg_q",
+            revision: 1,
+            state: "draft",
+            nodeCount: 2,
+            issues: [],
+            preview: {
+              mode: "team",
+              nodeCount: 2,
+              requiresConfirmation: true,
+              clarifications: proposalQuestions.map((question) => question.text),
+              reasons: [],
+              questions: proposalQuestions,
+            },
+          },
+          daemonCount: 1,
+        },
+      };
+    }
+    return { status: "rejected", detail: `unexpected ${envelope.type}` };
+  });
+
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  let confirmAsks = 0;
+  const prompt = async (question, fallback) => {
+    if (question.includes("确认这张任务图")) {
+      confirmAsks += 1;
+      return confirmAsks === 1 ? "y" : "n";
+    }
+    return fallback;
+  };
+  const log = console.log;
+  console.log = () => {};
+  try {
+    await runGoalWizard(client, "整理一批资料", prompt, false, "change-and-verify");
+  } finally {
+    console.log = log;
+  }
+  const types = transport.calls.execute.map((envelope) => envelope.type);
+  await client.close();
+
+  assert.deepEqual({ confirmAsks, types }, { confirmAsks: 2, types: ["task.create"] });
+});
+
+test("a_stale_answer_keeps_the_text_and_never_reuses_the_old_option", async () => {
+  // 回答被拒（问题已随新版本失效）后：保留用户填的文字，但**不**沿用旧选项
+  // 标识——新版本里同一个序号已经是另一个选项了。
+  const { runGoalWizard } = await import("../dist/cli/setup.js");
+  const base = snapshotFixture();
+  const first = proposalQuestions.slice(0, 1);
+  const renamed = [
+    {
+      id: "q_form",
+      text: "要产出什么形式？",
+      options: [
+        { id: "opt_x", label: "新甲方案" },
+        { id: "opt_y", label: "新乙方案" },
+      ],
+      recommendedOptionId: null,
+      recommendationReason: null,
+    },
+  ];
+  const transport = wizardTransport(base, [
+    { ...base, graph: graphWithProposal(base, 1, first) },
+    { ...base, graph: graphWithProposal(base, 1, first) },
+    { ...base, graph: graphWithProposal(base, 2, renamed) },
+    { ...base, graph: graphWithProposal(base, 2, renamed) },
+  ]);
+  let updateCount = 0;
+  transport.setReceipt((envelope) => {
+    if (envelope.type === "task.create") {
+      return {
+        status: "completed",
+        result: {
+          task: {
+            graphId: "tg_q",
+            revision: 1,
+            state: "draft",
+            nodeCount: 2,
+            issues: [],
+            preview: {
+              mode: "team",
+              nodeCount: 2,
+              requiresConfirmation: true,
+              clarifications: first.map((question) => question.text),
+              reasons: [],
+              questions: first,
+            },
+          },
+          daemonCount: 1,
+        },
+      };
+    }
+    if (envelope.type === "task.update") {
+      updateCount += 1;
+      if (updateCount === 1) {
+        return {
+          status: "failed",
+          code: "ERR_PLAN_ANSWER_STALE",
+          detail: "unknown or stale question: q_form",
+          result: null,
+        };
+      }
+      return {
+        status: "completed",
+        result: { task: { graphId: "tg_q", revision: 3, state: "draft", hash: null }, daemonCount: 1 },
+      };
+    }
+    return { status: "rejected", detail: `unexpected ${envelope.type}` };
+  });
+
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  const supplementFallbacks = [];
+  let confirmAsks = 0;
+  const prompt = async (question, fallback) => {
+    if (question.includes("确认这张任务图")) {
+      confirmAsks += 1;
+      return confirmAsks <= 2 ? "q" : "n";
+    }
+    if (question.includes("选择 [1-")) return "1";
+    if (question.includes("补充说明")) {
+      supplementFallbacks.push(fallback);
+      // 第一轮真的填一段文字；被拒后第二轮直接回车，沿用上一轮填的内容。
+      return supplementFallbacks.length === 1 ? "保留这段话" : fallback;
+    }
+    return fallback;
+  };
+  const log = console.log;
+  console.log = () => {};
+  try {
+    await runGoalWizard(client, "整理一批资料", prompt, false, "change-and-verify");
+  } finally {
+    console.log = log;
+  }
+  const updates = transport.calls.execute.filter((envelope) => envelope.type === "task.update");
+  await client.close();
+
+  assert.deepEqual(
+    {
+      first: updates[0]?.payload?.answers ?? null,
+      second: updates[1]?.payload?.answers ?? null,
+      // 第二轮的补充说明默认沿用上一轮填的文字。
+      supplementFallbacks,
+    },
+    {
+      first: [{ questionId: "q_form", optionId: "opt_a", text: "保留这段话" }],
+      second: [{ questionId: "q_form", optionId: "opt_x", text: "保留这段话" }],
+      supplementFallbacks: ["", "保留这段话"],
+    },
+  );
+});
+
+test("an_unrecognised_option_number_is_not_turned_into_a_choice", async () => {
+  const { runGoalWizard } = await import("../dist/cli/setup.js");
+  const base = snapshotFixture();
+  const first = proposalQuestions.slice(0, 1);
+  const transport = wizardTransport(base, [
+    { ...base, graph: graphWithProposal(base, 1, first) },
+  ]);
+  transport.setReceipt((envelope) => {
+    if (envelope.type === "task.create") {
+      return {
+        status: "completed",
+        result: {
+          task: {
+            graphId: "tg_q",
+            revision: 1,
+            state: "draft",
+            nodeCount: 2,
+            issues: [],
+            preview: {
+              mode: "team",
+              nodeCount: 2,
+              requiresConfirmation: true,
+              clarifications: first.map((question) => question.text),
+              reasons: [],
+              questions: first,
+            },
+          },
+          daemonCount: 1,
+        },
+      };
+    }
+    return { status: "rejected", detail: `unexpected ${envelope.type}` };
+  });
+
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+
+  let confirmAsks = 0;
+  const prompt = async (question, fallback) => {
+    if (question.includes("确认这张任务图")) {
+      confirmAsks += 1;
+      return confirmAsks === 1 ? "q" : "n";
+    }
+    // 超出范围的编号：既不当成第一项，也不当成"选中了"。
+    if (question.includes("选择 [1-")) return "9";
+    return fallback;
+  };
+  const log = console.log;
+  console.log = () => {};
+  try {
+    await runGoalWizard(client, "整理一批资料", prompt, false, "change-and-verify");
+  } finally {
+    console.log = log;
+  }
+  const types = transport.calls.execute.map((envelope) => envelope.type);
+  await client.close();
+
+  assert.deepEqual({ types }, { types: ["task.create"] });
+});
