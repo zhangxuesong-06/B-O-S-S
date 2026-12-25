@@ -5,6 +5,10 @@
  * 算宽度会让每行超宽，真实终端里逐行折行错位。组合符号（变体选择符、零宽
  * 连接符）不占位。
  *
+ * **转义序列占 0 列且不能被切开**：原生窗格的样式（颜色、粗体、反显）以 ANSI
+ * 转义序列的形式混在文本里，按字符算宽度会把一整串转义算成十几列，裁剪时还
+ * 可能把序列切成两半——那样剩下的半截会被终端当成乱码或漏到别的窗格上。
+ *
  * 渲染层（`transcript.ts`）与 TUI 层（`cli/watch-tui.ts`）共用这一份规则：
  * 两边各写一份迟早会分叉，而分叉只在真实终端里才显形。
  */
@@ -37,25 +41,65 @@ export const displayWidth = (char: string): number => {
   return 1;
 };
 
+/** 一段文本：可见字符按列算，转义序列占 0 列。 */
+interface Segment {
+  text: string;
+  width: number;
+  escape: boolean;
+}
+
+/** CSI 与两字节转义序列；只认这两类，别的按普通字符算。 */
+const ESCAPE = /\u001b\[[0-9;?]*[ -\/]*[@-~]|\u001b[@-Z\\-_]/g;
+
+/** 把一行拆成可见字符与转义序列；转义序列整体保留，不参与宽度。 */
+const segments = (text: string): Segment[] => {
+  const out: Segment[] = [];
+  let index = 0;
+  ESCAPE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ESCAPE.exec(text)) !== null) {
+    for (const char of text.slice(index, match.index)) {
+      out.push({ text: char, width: displayWidth(char), escape: false });
+    }
+    out.push({ text: match[0], width: 0, escape: true });
+    index = match.index + match[0].length;
+  }
+  for (const char of text.slice(index)) {
+    out.push({ text: char, width: displayWidth(char), escape: false });
+  }
+  return out;
+};
+
+/**
+ * 内容里带转义序列时补一个复位：裁剪可能把收尾的复位切掉，样式会漏到
+ * 后面的窗格上。纯文本不加任何东西。
+ */
+const closeStyle = (text: string): string =>
+  text.includes("\u001b") ? `${text}\u001b[0m` : text;
+
 /** 整行的显示宽度（列数）。 */
 export const lineWidth = (text: string): number =>
-  [...text].reduce((sum, char) => sum + displayWidth(char), 0);
+  segments(text).reduce((sum, segment) => sum + segment.width, 0);
 
 /**
  * 按显示宽度裁到至多 `columns` 列，不补齐。
  *
- * 放不下整个宽字符就停：截在半个宽字符中间会显示成乱码。
+ * 放不下整个宽字符就停：截在半个宽字符中间会显示成乱码。转义序列占 0 列，
+ * 整段保留——裁剪不会把序列切成两半。
  */
 export const clipColumns = (text: string, columns: number): string => {
   let width = 0;
   let kept = "";
-  for (const char of text) {
-    const next = displayWidth(char);
-    if (width + next > columns) break;
-    kept += char;
-    width += next;
+  for (const segment of segments(text)) {
+    if (segment.escape) {
+      kept += segment.text;
+      continue;
+    }
+    if (width + segment.width > columns) break;
+    kept += segment.text;
+    width += segment.width;
   }
-  return kept;
+  return closeStyle(kept);
 };
 
 /** 裁到 `columns` 列并补齐到正好 `columns` 列。 */
@@ -69,14 +113,19 @@ export const fitColumns = (text: string, columns: number): string => {
  *
  * 宽字符被窗口切开时只补占位空格、不留半个字符：按列拼行时半个宽字符会让
  * 后面的所有列错位。文本不够长时在尾部补空格——拼出来的每行必须正好占满
- * 自己那一格，窗格才不会互相覆盖。
+ * 自己那一格，窗格才不会互相覆盖。转义序列整段保留（占 0 列），所以从别的
+ * 窗格切过来的一段不会带上半截序列。
  */
 export const sliceColumns = (text: string, from: number, to: number): string => {
   const want = Math.max(0, to - from);
   let column = 0;
   let kept = "";
-  for (const char of text) {
-    const next = displayWidth(char);
+  for (const segment of segments(text)) {
+    if (segment.escape) {
+      kept += segment.text;
+      continue;
+    }
+    const next = segment.width;
     const start = column;
     column += next;
     if (column <= from) continue;
@@ -87,7 +136,7 @@ export const sliceColumns = (text: string, from: number, to: number): string => 
       if (column >= to) break;
       continue;
     }
-    kept += char;
+    kept += segment.text;
   }
-  return kept + " ".repeat(Math.max(0, want - lineWidth(kept)));
+  return closeStyle(kept + " ".repeat(Math.max(0, want - lineWidth(kept))));
 };

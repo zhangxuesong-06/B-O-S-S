@@ -5,6 +5,7 @@ import test from "node:test";
 
 import { makeRequestRef } from "../dist/messaging/ask-user.js";
 import { requestKey } from "../dist/core/validate.js";
+import { lineWidth } from "../dist/ui/text-width.js";
 import { FrontendClient } from "../dist/frontend/client.js";
 import { pickPendingRequest, startRun } from "../dist/frontend/cli-shell.js";
 import { assertCommandRoutable as clientCommandCheck } from "../dist/frontend/contracts.js";
@@ -883,14 +884,18 @@ test("terminal_pane_requires_a_takeover_lease_for_input", () => {
   const lines = renderTerminalPane(manual, { columns: 40, rows: 6 });
   const view = createViewState([{ ...pane("pane_term", "test-author"), source: "terminal", attach: "observing", manualTakeover: true }]);
   const actual = {
-    banner: lines[0].includes("人工接管"),
+    // 接管提示必须看得见：窄窗格里状态行放不下时，正文首行给出同一条提示。
+    banner: lines.some((line) => line.includes("人工接管")),
     showsScreen: lines.some((line) => line.includes("$ hello")),
+    // 按显示宽度裁：任何一行都不许超出窗格列数（宽字符占 2 列）。
+    widest: Math.max(...lines.map((line) => lineWidth(line))),
     inputBlocked: terminalCommands(manual, { type: "input", data: "y" }),
     synthesizedRequests: listApprovals(view).length,
   };
   assert.deepEqual(actual, {
     banner: true,
     showsScreen: true,
+    widest: 40,
     inputBlocked: [],
     synthesizedRequests: 0,
   });
@@ -7125,6 +7130,139 @@ test("the_tui_answers_a_question_through_request_answer", async () => {
       text: "先看清单",
       emptyTypes: [],
       rawAfter: false,
+    },
+  );
+});
+
+const stripAnsi = (text) => text.replace(/\u001b\[[0-9;?]*[ -\/]*[@-~]/g, "");
+
+test("native_screen_cells_render_styles_cursor_and_scrollback", async () => {
+  // 富屏幕字段（P0 屏幕格式）必须真的画出来：有 cells 就带样式与光标，
+  // jagged 行与缺行照常处理，每行正好占满列数。
+  const { renderScreenLines } = await import("../dist/ui/terminal-render.js");
+  const screen = {
+    columns: 10,
+    rows: 3,
+    lines: ["$ hello", "世界", ""],
+    alternateScreen: false,
+    cursor: { row: 1, col: 2, visible: true },
+    cells: [
+      [{ text: "$", fg: "#ff0000" }, { text: " " }, { text: "h" }],
+      [
+        { text: "世", width: 2 },
+        { text: "" },
+        { text: "界", width: 2 },
+        { text: "" },
+      ],
+    ],
+    scrollback: ["旧行一", "旧行二"],
+  };
+
+  const plain = renderScreenLines(screen, { rows: 3, columns: 10 });
+  const scrolled = renderScreenLines(screen, { rows: 3, columns: 10, scrollOffset: 1 });
+  const cursorPastCells = renderScreenLines(
+    {
+      columns: 10,
+      rows: 1,
+      lines: ["$ h"],
+      alternateScreen: false,
+      cursor: { row: 0, col: 8, visible: true },
+      cells: [[{ text: "$" }, { text: " " }, { text: "h" }]],
+    },
+    { rows: 1, columns: 10 },
+  );
+  const missingRow = renderScreenLines(
+    {
+      columns: 6,
+      rows: 2,
+      lines: ["第一行", "第二行"],
+      alternateScreen: false,
+      cells: [[{ text: "第" }, { text: "一" }, { text: "行" }]],
+    },
+    { rows: 2, columns: 6 },
+  );
+  const broken = renderScreenLines(
+    { columns: 5, rows: 2, lines: "oops", cells: "nope", cursor: 5, scrollback: 3 },
+    { rows: 2, columns: 5 },
+  );
+
+  assert.deepEqual(
+    {
+      count: plain.length,
+      widths: plain.map((line) => lineWidth(line)),
+      // 颜色按格输出；光标所在格反显。
+      row0Colour: plain[0].includes("\u001b[38;2;255;0;0m"),
+      row0Text: stripAnsi(plain[0]).trimEnd(),
+      row1Inverse: plain[1].includes("\u001b[7m"),
+      row1Text: stripAnsi(plain[1]).trimEnd(),
+      // 缺行退回纯文本 lines。
+      missingRowText: missingRow.map((line) => stripAnsi(line).trimEnd()),
+      // 往回翻先露出 scrollback 的历史行。
+      scrolledFirst: stripAnsi(scrolled[0]).trimEnd(),
+      // 光标落在没有格的列上：补一个反显空格，位置仍然对齐。
+      cursorPastCellsInverse: cursorPastCells[0].includes("\u001b[7m"),
+      cursorPastCellsWidth: lineWidth(cursorPastCells[0]),
+      // 畸形字段不能让渲染抛错。
+      brokenCount: broken.length,
+      brokenWidths: broken.map((line) => lineWidth(line)),
+      zeroRows: renderScreenLines(screen, { rows: 0, columns: 10 }).length,
+    },
+    {
+      count: 3,
+      widths: [10, 10, 10],
+      row0Colour: true,
+      row0Text: "$ h",
+      row1Inverse: true,
+      row1Text: "世界",
+      missingRowText: ["第一行", "第二行"],
+      scrolledFirst: "旧行二",
+      cursorPastCellsInverse: true,
+      cursorPastCellsWidth: 10,
+      brokenCount: 2,
+      brokenWidths: [5, 5],
+      zeroRows: 0,
+    },
+  );
+});
+
+test("width_functions_treat_escape_sequences_as_zero_width_and_atomic", async () => {
+  // 样式转义序列占 0 列且不能被切开：按字符算会把一整串转义算成十几列，
+  // 裁剪还可能留下半截序列，终端会把剩下的当乱码或漏到别的窗格上。
+  const { lineWidth, clipColumns, fitColumns, sliceColumns } = await import(
+    "../dist/ui/text-width.js"
+  );
+  const styled = "\u001b[31m中文\u001b[0m";
+  const clipped = clipColumns(styled, 3);
+  const window = sliceColumns(styled, 2, 4);
+
+  assert.deepEqual(
+    {
+      styledWidth: lineWidth(styled),
+      clippedWidth: lineWidth(clipped),
+      clippedText: stripAnsi(clipped),
+      // 裁剪后不留半截序列，且补一个复位，样式不会漏到后面的窗格。
+      clippedEndsWithReset: clipped.endsWith("\u001b[0m"),
+      fittedWidth: lineWidth(fitColumns(styled, 6)),
+      windowWidth: lineWidth(window),
+      windowText: stripAnsi(window),
+      // 纯文本行为不变。
+      plainCjk: lineWidth("中文"),
+      plainClip: clipColumns("中文", 3),
+      plainFit: fitColumns("abc", 5),
+      plainSlice: sliceColumns("中文abc", 2, 5),
+    },
+    {
+      styledWidth: 4,
+      clippedWidth: 2,
+      clippedText: "中",
+      clippedEndsWithReset: true,
+      fittedWidth: 6,
+      windowWidth: 2,
+      windowText: "文",
+      plainCjk: 4,
+      plainClip: "中",
+      plainFit: "abc  ",
+      plainSlice: "文a",
     },
   );
 });

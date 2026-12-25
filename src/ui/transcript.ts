@@ -1017,8 +1017,14 @@ export function renderView(state: ViewState, size: Size): Frame {
       : "";
     const room = bodyRows - (footer ? 1 : 0);
     if (pane.source === "terminal") {
-      // 终端窗格显示宿主给出的屏幕缓冲，而不是结构化条目。
-      rows.push(...terminalBodyLines(pane, room));
+      // 终端窗格显示宿主给出的屏幕缓冲，而不是结构化条目；按窗格列数渲染，
+      // 往回翻走 scrollback（结构化窗格的 scrollOffset 翻的是条目）。
+      rows.push(
+        ...terminalBodyLines(pane, room, {
+          columns: Math.max(1, rect.width - 1),
+          scrollOffset: pane.scrollOffset,
+        }),
+      );
     } else {
       const visible = pane.entries.slice(pane.scrollOffset, pane.scrollOffset + room);
       for (const entry of visible) {

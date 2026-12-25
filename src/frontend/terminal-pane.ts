@@ -7,6 +7,8 @@
  */
 
 import type { Size } from "../ui/layout.js";
+import { fitColumns } from "../ui/text-width.js";
+import { renderScreenLines } from "../ui/terminal-render.js";
 import type {
   ClientCommand,
   BackendEvent,
@@ -213,16 +215,40 @@ export interface TerminalBodyInput {
   screen?: ScreenBuffer | null;
 }
 
-/** 屏幕区内容：人工接管提示在前，随后是屏幕缓冲的最近若干行。 */
+/** 屏幕区渲染的补充参数；不给时按屏幕自己的列数、只看主屏底部。 */
+export interface TerminalBodyOptions {
+  /** 窗格可用的列数；每行按它补齐，拼窗格时才不会互相覆盖。 */
+  columns?: number;
+  /** 往回翻的行数：先露出 scrollback 的历史行。 */
+  scrollOffset?: number;
+}
+
+/**
+ * 屏幕区内容：人工接管提示在前，随后是屏幕缓冲渲染出的若干行。
+ *
+ * 渲染交给 `ui/terminal-render`：有 `cells` 就带样式与光标，没有就退回纯文本；
+ * 每行正好占满列数。
+ */
 export function terminalBodyLines(
   pane: TerminalBodyInput,
   rows: number,
+  options: TerminalBodyOptions = {},
 ): string[] {
   if (rows <= 0) return [];
   const lines: string[] = [];
   if (pane.manualTakeover) lines.push(MANUAL_TAKEOVER_NOTICE);
-  if (pane.screen) lines.push(...pane.screen.lines);
-  else lines.push("（无屏幕数据）");
+  if (pane.screen) {
+    const columns = options.columns ?? Math.max(1, pane.screen.columns || 80);
+    lines.push(
+      ...renderScreenLines(pane.screen, {
+        rows: rows - lines.length,
+        columns,
+        scrollOffset: options.scrollOffset ?? 0,
+      }),
+    );
+  } else {
+    lines.push("（无屏幕数据）");
+  }
   return lines.slice(-rows);
 }
 
@@ -240,7 +266,8 @@ export function renderTerminalPane(
 ): string[] {
   const columns = Math.max(1, size.columns);
   const rows = Math.max(1, size.rows);
-  return [terminalStatusLine(state), ...terminalBodyLines(state, rows - 1)]
+  // 按显示宽度裁：样式转义序列占 0 列，按码元切会把序列切成两半。
+  return [terminalStatusLine(state), ...terminalBodyLines(state, rows - 1, { columns })]
     .slice(0, rows)
-    .map((line) => line.slice(0, columns));
+    .map((line) => fitColumns(line, columns));
 }
