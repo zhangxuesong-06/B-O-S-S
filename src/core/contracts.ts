@@ -623,6 +623,8 @@ export interface TaskGraphPreviewSnapshot {
   /** 提案来源：lead/fixture/template/fallback。 */
   source?: "lead" | "fixture" | "template" | "fallback";
   leadError?: string;
+  /** Lead 规划失败分类（与 leadError 配套；旧客户端忽略）。 */
+  leadErrorKind?: "no_proposal" | "invalid_proposal" | "validation_failed" | "planning_failed";
 }
 
 export interface TaskGraphDelegationSnapshot {
@@ -901,11 +903,15 @@ export interface ScreenBuffer {
   lines: string[];
   /** 是否处于备用屏幕（全屏 TUI）。 */
   alternateScreen: boolean;
-  /** 可选增量字段（P0 屏幕格式提案；旧客户端忽略）。 */
+  /** 可选增量字段（P0 屏幕格式，2026-12-25 前端确认）。 */
   cursor?: ScreenCursor;
-  /** 仅当存在颜色/样式/宽字符时出现，rows × columns。 */
+  /**
+   * 仅当存在颜色/样式/宽字符时出现：每行一个数组、行内按列下标索引。
+   * 行数不保证等于 rows，行内长度可短于 columns（尾部省略表示默认空白格）；
+   * 宽字符 `width: 2` 后紧跟一个 `text: ""` 占位格，行内下标等于视觉列。
+   */
   cells?: ScreenCell[][];
-  /** 主屏滚出顶部的历史行（旧客户端忽略，最多保留容量上限）。 */
+  /** 主屏滚出顶部的历史纯文本行（旧客户端忽略；最多 1000 行，旧→新）。 */
   scrollback?: string[];
 }
 

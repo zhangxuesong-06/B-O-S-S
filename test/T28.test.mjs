@@ -944,7 +944,12 @@ test("service_terminal_commands_dispatch_update_snapshot_and_emit_valid_events",
   assert.equal(resizedPane.screen.rows, 20);
   assert.equal(afterResize.terminals[0].columns, 60);
   allEvents = validEvents();
-  assert.ok(allEvents.some((event) => event.kind === "pane.screen" && event.payload.paneId === "pane_tui"));
+  const screenEvent = allEvents.find((event) => event.kind === "pane.screen" && event.payload.paneId === "pane_tui");
+  assert.ok(screenEvent);
+  // 新字段沿事件 payload 原样到前端（不是只到快照）。
+  assert.equal(screenEvent.payload.screen.cursor.row, resizedPane.screen.cursor.row);
+  assert.equal(screenEvent.payload.screen.cursor.visible, resizedPane.screen.cursor.visible);
+  assert.equal(resizedPane.screen.cursor.visible, true);
 
   // 释放：别人的释放被拒，持有者的释放完成；租约保留并带 releasedAt。
   const wrongRelease = await send(
@@ -1144,7 +1149,7 @@ test("terminal_host_version_is_declared_for_package_evidence", () => {
   assert.match(TERMINAL_HOST_VERSION, /^\d+\.\d+\.\d+/);
 });
 
-test("rich_screen_fields_survive_snapshot_contract_and_malformed_cells_are_rejected", async () => {
+test("rich_screen_fields_survive_snapshot_contract_and_ragged_cells_are_accepted", async () => {
   const { host, fakes } = fakeHost();
   await host.create(spec());
   fakes[0].feed("\u001b[1;38;2;10;20;30m中\u001b[0m\u001b[?25l");
@@ -1166,6 +1171,19 @@ test("rich_screen_fields_survive_snapshot_contract_and_malformed_cells_are_rejec
   assert.equal(pane.screen.cells[0][0].fg, "#0a141e");
   assert.equal(pane.screen.cells[0][0].bold, true);
   assert.equal(pane.screen.cells[0][1].text, "");
+  assert.deepEqual(pane.screen.cells[1], []);
+
+  // 行数少于 rows、行内短于 columns、光标暂时越出画面都不得整份拒帧。
+  const ragged = JSON.parse(JSON.stringify(raw));
+  const raggedScreen = ragged.panes.find((item) => item.paneId === "pane_tui").screen;
+  raggedScreen.cells.pop();
+  raggedScreen.cells[0].pop();
+  raggedScreen.cursor = { row: 50, col: 99, visible: true };
+  const raggedSnapshot = assertBackendSnapshot(ragged);
+  const raggedPane = raggedSnapshot.panes.find((item) => item.paneId === "pane_tui");
+  assert.equal(raggedPane.screen.cells.length, 9);
+  assert.equal(raggedPane.screen.cells[0].length, 1);
+  assert.deepEqual(raggedPane.screen.cursor, { row: 50, col: 99, visible: true });
 
   const badWidth = JSON.parse(JSON.stringify(raw));
   badWidth.panes.find((item) => item.paneId === "pane_tui").screen.cells[0][0].width = 3;
@@ -1173,10 +1191,17 @@ test("rich_screen_fields_survive_snapshot_contract_and_malformed_cells_are_rejec
     () => assertBackendSnapshot(badWidth),
     (error) => error.code === "ERR_RANGE",
   );
-  const badShape = JSON.parse(JSON.stringify(raw));
-  badShape.panes.find((item) => item.paneId === "pane_tui").screen.cells.pop();
+  const negativeCursor = JSON.parse(JSON.stringify(raw));
+  negativeCursor.panes.find((item) => item.paneId === "pane_tui").screen.cursor.col = -1;
   assert.throws(
-    () => assertBackendSnapshot(badShape),
+    () => assertBackendSnapshot(negativeCursor),
+    (error) => error.code === "ERR_RANGE",
+  );
+  const tooLong = JSON.parse(JSON.stringify(raw));
+  tooLong.panes.find((item) => item.paneId === "pane_tui").screen.cells[0] =
+    Array.from({ length: 41 }, () => ({ text: " " }));
+  assert.throws(
+    () => assertBackendSnapshot(tooLong),
     (error) => error.code === "ERR_RANGE",
   );
 });

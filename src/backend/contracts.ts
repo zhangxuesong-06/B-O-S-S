@@ -620,6 +620,14 @@ const assertGraph = (value: unknown, path: string): TaskGraphSnapshot | null => 
     if (preview.leadError !== undefined) {
       graph.preview.leadError = stringField(preview, "leadError", at);
     }
+    if (preview.leadErrorKind !== undefined) {
+      graph.preview.leadErrorKind = oneOf(preview.leadErrorKind, `${at}.leadErrorKind`, "ERR_TYPE", [
+        "no_proposal",
+        "invalid_proposal",
+        "validation_failed",
+        "planning_failed",
+      ] as const);
+    }
   }
   if (record.delegation !== undefined) {
     const delegation = requiredRecord(record.delegation, `${path}.delegation`);
@@ -822,10 +830,10 @@ const assertScreen = (value: unknown, path: string): ScreenBuffer | null => {
   }
   if (record.cursor !== undefined) {
     const cursor = requiredRecord(record.cursor, `${path}.cursor`);
+    // 光标坐标为 0 起始非负整数；旧行残留/尺寸变化时允许暂时超出当前
+    // rows/columns，前端自行夹取，不因整帧越界把有样式快照全部拒掉。
     const row = requiredInteger(cursor.row, `${path}.cursor.row`, 0);
     const col = requiredInteger(cursor.col, `${path}.cursor.col`, 0);
-    if (row >= screen.rows) fail("ERR_RANGE", `${path}.cursor.row`, "must be within rows");
-    if (col >= screen.columns) fail("ERR_RANGE", `${path}.cursor.col`, "must be within columns");
     screen.cursor = {
       row,
       col,
@@ -833,15 +841,15 @@ const assertScreen = (value: unknown, path: string): ScreenBuffer | null => {
     };
   }
   if (record.cells !== undefined) {
+    // cells 是每行一个数组、行内按列下标索引的可变长度二维数组：
+    // 行数不保证等于 rows（ConPTY 旧行残留/截断），行内也不能要求等长；
+    // 只校验每行是数组且长度不超过 columns。
     const cells = requiredArray(record.cells, `${path}.cells`);
-    if (cells.length !== screen.rows) {
-      fail("ERR_RANGE", `${path}.cells`, "row count must equal rows");
-    }
     screen.cells = cells.map((row, rowIndex) => {
       const rowPath = `${path}.cells[${rowIndex}]`;
       const entries = requiredArray(row, rowPath);
-      if (entries.length !== screen.columns) {
-        fail("ERR_RANGE", rowPath, "column count must equal columns");
+      if (entries.length > screen.columns) {
+        fail("ERR_RANGE", rowPath, "column count cannot exceed columns");
       }
       return entries.map((entry, colIndex) => {
         const at = `${rowPath}[${colIndex}]`;

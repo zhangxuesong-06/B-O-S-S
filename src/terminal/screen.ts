@@ -646,11 +646,23 @@ export class TerminalScreen {
       "inverse",
       "strike",
     ] as const;
-    return this.#grid.map((row, rowIndex) =>
-      row.map((text, colIndex) => {
+    // 不强制等长二维数组：每行按列下标存放，去掉尾部默认空白格；
+    // 行数仍保留 rows 以维持行下标，但契约/校验允许行数少于 rows 或行内更短。
+    return this.#grid.map((row, rowIndex) => {
+      let lastRich = -1;
+      for (let col = 0; col < this.#cols; col += 1) {
+        const text = row[col]!;
+        const style = this.#styles[rowIndex]?.[col];
+        if ((style !== null && style !== undefined) || text !== " ") {
+          lastRich = col;
+        }
+      }
+      const out: ScreenCell[] = [];
+      for (let col = 0; col <= lastRich; col += 1) {
+        const text = row[col]!;
         const cell: ScreenCell = { text };
         if (text !== "" && charWidth(text) === 2) cell.width = 2;
-        const style = this.#styles[rowIndex]?.[colIndex];
+        const style = this.#styles[rowIndex]?.[col];
         if (style) {
           for (const attr of styleAttrs) {
             const value = style[attr];
@@ -659,9 +671,10 @@ export class TerminalScreen {
             }
           }
         }
-        return cell;
-      }),
-    );
+        out.push(cell);
+      }
+      return out;
+    });
   }
 
   /** 当前屏幕快照（与契约的 ScreenBuffer 同形；富字段为可选增量）。 */

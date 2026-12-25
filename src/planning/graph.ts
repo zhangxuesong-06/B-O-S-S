@@ -82,6 +82,13 @@ export interface PlanAnswer {
   text?: string | null;
 }
 
+/** Lead 规划失败的结构化分类（`leadError` 仍是可读字符串，保留兼容）。 */
+export type LeadErrorKind =
+  | "no_proposal"       // 规划会话未完成/超时，或没有返回可解析的结构化提案
+  | "invalid_proposal"  // 返回了 JSON，但提案形状/唯一性/引用校验失败
+  | "validation_failed" // 提案结构可解析，但宿主对整图/约束的校验拒绝
+  | "planning_failed";  // 规划会话运行本身异常（端口/网络/权限等）
+
 export interface PlanPreview {
   mode: string;
   nodeCount: number;
@@ -95,6 +102,7 @@ export interface PlanPreview {
   recommendationReason?: string | null;
   source?: "lead" | "fixture" | "template" | "fallback";
   leadError?: string;
+  leadErrorKind?: LeadErrorKind;
 }
 
 export interface PlanningContext {
@@ -177,6 +185,7 @@ export interface PlanSessionState {
   context: PlanningContext;
   answers: PlanAnswer[];
   leadError?: string;
+  leadErrorKind?: LeadErrorKind;
 }
 
 export interface TaskGraph {
