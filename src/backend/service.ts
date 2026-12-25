@@ -49,6 +49,7 @@ import {
   decideRun,
   deliverRun,
   preflightRun,
+  rerunVerification,
   runTask,
   updateTask,
 } from "../cli/tasks.js";
@@ -1448,17 +1449,16 @@ export class BackendService {
         };
       }
       case "verification.run": {
-        // 验收命令由运行本身在组合后执行，服务不能替它跑——否则"这个验收
-        // 结果来自哪次运行"就说不清了。但这条命令叫 run，回读一个已有结果
-        // 冒充"刚跑完"会误导用户，所以如实说没做，并把已有结果一并给出
-        // 供界面显示（放在 detail 里说明它是旧的）。
-        const run = state.runs[text("runId")];
-        if (!run) throw new Error(`unknown run: ${text("runId")}`);
-        throw new Error(
-          run.verification
-            ? "verification.run is not implemented: this run already recorded a verification result; the service cannot re-run it"
-            : "verification.run is not implemented: verification is executed by the run itself",
-        );
+        // 只重跑运行记录的真实测试文件并更新状态；无法重跑的旧结果标 source:"recorded"。
+        const result = await rerunVerification(state, text("runId"));
+        const exit = result.exitCode === null || result.exitCode === undefined ? "unknown" : String(result.exitCode);
+        return {
+          result,
+          detail:
+            result.source === "rerun"
+              ? `verification re-run: exit ${exit}`
+              : `verification not re-run; recorded result returned (exit ${exit})`,
+        };
       }
       case "artifact.preview": {
         // 只读预览：按运行登记的真实产物读受限文本差异或二进制摘要。
@@ -1810,6 +1810,7 @@ export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "request.deny",
   "attempt.stop",
   "artifact.preview",
+  "verification.run",
   "terminal.attach",
   "terminal.detach",
   "terminal.takeover",

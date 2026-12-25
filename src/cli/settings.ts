@@ -94,6 +94,14 @@ export interface ProjectRunState {
     stdout: string;
     stderr: string;
     attempts: number;
+    /** 宿主验收实际运行的测试文件（相对验证工作区，供 verification.run 重跑）。 */
+    files?: string[];
+    /** 验证副本目录；没有可重跑工作区时为 null 或缺省。 */
+    workspace?: string | null;
+    /** 最近一次执行时间（ISO）。 */
+    executedAt?: string;
+    /** 结果来源：run（运行自身）或 rerun（verification.run 重跑）。 */
+    source?: string;
   };
   /**
    * 团队运行的证据摘要，快照据此给出 `run.team`。

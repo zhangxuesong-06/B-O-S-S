@@ -1,5 +1,6 @@
 /** 任务命令（T14）。 */
 
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -1654,6 +1655,123 @@ export async function artifactPreview(
   return { ...(await previewArtifact({ runId, preview, artifact })), deliveryStatus: run.delivery.status };
 }
 
+const recordedVerificationResult = (
+  runId: string,
+  recorded: NonNullable<ProjectRunState["verification"]>,
+): Record<string, unknown> => ({
+  runId,
+  source: "recorded",
+  rerunnable: false,
+  executedAt: recorded.executedAt ?? null,
+  command: recorded.command,
+  exitCode: recorded.exitCode,
+  stdout: recorded.stdout,
+  stderr: recorded.stderr,
+  attempts: recorded.attempts,
+});
+
+/**
+ * 重新执行一次运行记录的宿主验收（B8 `verification.run`）。
+ *
+ * 只重跑运行记录里由测试成员提交的 JS 测试文件（在记录的验证副本目录内，
+ * 直接调用当前 Node，不解析任意 shell 命令）；返回新的退出码、输出与执行
+ * 时间。旧结果不冒充新结果：无法重跑时明确标 `source:"recorded"`。
+ */
+export async function rerunVerification(
+  state: ProjectState,
+  runId: string,
+): Promise<Record<string, unknown>> {
+  const run = state.runs[runId];
+  if (!run) throw new Error(`unknown run: ${runId}`);
+  const recorded = run.verification;
+  if (!recorded) {
+    throw new Error(`run ${runId} has no recorded verification result`);
+  }
+  const files = recorded.files ?? [];
+  const workspace = recorded.workspace ?? null;
+  if (!recorded.command || !workspace || files.length === 0) {
+    return recordedVerificationResult(runId, recorded);
+  }
+  if (!path.isAbsolute(workspace)) {
+    throw new Error("recorded verification workspace must be an absolute path");
+  }
+  const root = path.resolve(workspace);
+  const targets: string[] = [];
+  for (const relative of files) {
+    const normalized = relative.replace(/\\/g, "/");
+    if (!normalized || path.isAbsolute(normalized) || normalized.split("/").includes("..")) {
+      throw new Error(`verification file escapes its workspace: ${relative}`);
+    }
+    const target = path.resolve(root, normalized);
+    if (!target.startsWith(`${root}${path.sep}`)) {
+      throw new Error(`verification file escapes its workspace: ${relative}`);
+    }
+    try {
+      await readFile(target);
+    } catch {
+      throw new Error(`verification file is missing from workspace: ${relative}`);
+    }
+    targets.push(target);
+  }
+  let exitCode = 0;
+  let stdout = "";
+  let stderr = "";
+  for (const target of targets) {
+    const result = spawnSync(process.execPath, [target], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 120_000,
+      windowsHide: true,
+    });
+    stdout += result.stdout ?? "";
+    stderr += result.stderr ?? "";
+    if (result.error) {
+      stderr += `${stderr ? "\n" : ""}${result.error.message}`;
+      exitCode = 1;
+      break;
+    }
+    if ((result.status ?? 1) !== 0) {
+      exitCode = result.status ?? 1;
+      break;
+    }
+  }
+  const executedAt = new Date().toISOString();
+  const attempts = recorded.attempts + 1;
+  const previous = {
+    source: recorded.source ?? "recorded",
+    executedAt: recorded.executedAt ?? null,
+    command: recorded.command,
+    exitCode: recorded.exitCode,
+    stdout: recorded.stdout,
+    stderr: recorded.stderr,
+    attempts: recorded.attempts,
+  };
+  run.verification = {
+    ...recorded,
+    command: recorded.command,
+    exitCode,
+    stdout,
+    stderr,
+    attempts,
+    files: [...files],
+    workspace,
+    executedAt,
+    source: "rerun",
+  };
+  return {
+    runId,
+    source: "rerun",
+    rerunnable: true,
+    executedAt,
+    command: recorded.command,
+    exitCode,
+    stdout,
+    stderr,
+    attempts,
+    previous,
+  };
+}
+
 /**
  * 多节点真实运行：Lead 只读分析，成员各建尝试副本，宿主组合并跑测试。
  * 测试失败时退回实现节点重跑一次；交付仍等用户批准。
@@ -1831,7 +1949,15 @@ async function runGraphTask(
   else delete run.reason;
   run.pendingRequests = [];
   run.fenceEvidence = result.fenceEvidence;
-  run.verification = result.verification;
+  run.verification = {
+    ...result.verification,
+    ...(result.verification.files ? { files: [...result.verification.files] } : {}),
+    ...(result.verification.workspace !== undefined
+      ? { workspace: result.verification.workspace }
+      : {}),
+    executedAt: new Date().toISOString(),
+    source: "run",
+  };
   // 记下每个节点的真实结局。窗格状态会把 failed 折成 done、blocked 折成
   // awaiting_user（`UiPane.status` 只有五档，表达不了这两档），所以快照不能
   // 只看窗格——否则失败的成员在界面上显示成"已完成"。

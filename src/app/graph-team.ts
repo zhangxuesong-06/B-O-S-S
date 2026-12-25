@@ -113,6 +113,10 @@ export interface GraphTeamResult {
     stdout: string;
     stderr: string;
     attempts: number;
+    /** 宿主实际执行的测试文件（相对验证工作区，用于 verification.run 重跑）。 */
+    files?: string[];
+    /** 验证工作区副本；未运行验证时为 null。 */
+    workspace?: string | null;
   };
 }
 
@@ -476,6 +480,8 @@ export async function runGraphTeam(
         stdout: "",
         stderr: "",
         attempts: 0,
+        files: [],
+        workspace: null,
       },
     };
   };
@@ -556,6 +562,7 @@ export async function runGraphTeam(
   let stderr = "";
   let testAttempts = 0;
   let failureText = "";
+  let testFiles: string[] = [];
 
   const runHostTests = async (): Promise<boolean> => {
     testAttempts += 1;
@@ -563,7 +570,7 @@ export async function runGraphTeam(
     // 验收只用测试成员自己提交的测试文件：实现成员的测试不能替它验收。
     // 目录与文件名不再绑定模板的 tests/ 与 csv.test.cjs：确认图里可以是
     // checks/convert.test.cjs 或 lib/ 下的 *.test.js（B7）。
-    const testFiles = (cases?.changed ?? []).filter((relative) =>
+    testFiles = (cases?.changed ?? []).filter((relative) =>
       /(^|\/)(test|tests|checks)\/.+\.(cjs|mjs|js)$/i.test(relative) ||
       /\.(test|spec)\.(cjs|mjs|js)$/i.test(relative),
     );
@@ -627,7 +634,15 @@ export async function runGraphTeam(
       preview: null,
       fenceEvidence,
       view,
-      verification: { command: testCommand, exitCode, stdout, stderr, attempts: testAttempts },
+      verification: {
+        command: testCommand,
+        exitCode,
+        stdout,
+        stderr,
+        attempts: testAttempts,
+        files: [...testFiles],
+        workspace: verifyRoot,
+      },
     };
   }
 
@@ -644,7 +659,15 @@ export async function runGraphTeam(
     preview,
     fenceEvidence,
     view,
-    verification: { command: testCommand, exitCode, stdout, stderr, attempts: testAttempts },
+    verification: {
+      command: testCommand,
+      exitCode,
+      stdout,
+      stderr,
+      attempts: testAttempts,
+      files: [...testFiles],
+      workspace: verifyRoot,
+    },
   };
 }
 

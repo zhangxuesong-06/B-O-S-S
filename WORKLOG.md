@@ -40,6 +40,12 @@
 
 ## 工作记录
 
+### 2026-12-25 — 实现 `verification.run`（重跑记录的真实宿主测试 + 旧结果标来源）
+
+- **状态**：`runGraphTask` 记录验收 `files/workspace/executedAt/source:"run"`；`graph-team` 结果带实际测试文件与验证副本（失败/成功返回均带）。`ProjectRunState.verification` 扩展可选内部字段，公共快照仍只投影原五字段。
+- **命令**：`rerunVerification(state,runId)` 在验证副本内用当前 Node 重跑记录的测试文件（拒绝路径逃逸/缺失文件、不解析任意 shell、不改项目目录），更新 `exitCode/stdout/stderr/attempts/executedAt/source:"rerun"`；回执含 `previous` 旧结果来源与时间。旧记录无 `files/workspace` 返回 `source:"recorded", rerunnable:false`，不冒充重跑；未知 run/无验收/坏路径失败且状态不变。`service.ts` 接入 `verification.run` 并加入 `IMPLEMENTED_COMMANDS`。
+- **测试**：新增 `test/verification-run.test.mjs`（3 项：重跑成功→失败与 previous/attempts、旧记录与错误路径、真实 `createService` 提交并持久化）；`backend-service-dispatch` 未实现清单移除 `verification.run`；`T24` 回归全过。全量 **408 项：393 通过 / 0 失败 / 15 跳过**，日志 `E:/boss-test-tmp/p2-full-regression-2026-12-25d.log`。交接 `docs/TO-FRONTEND-2026-12-25f.md`。剩余未实现命令 7 个：`run.pause/resume/retry`、`attempt.retry`、`member.send/input.enable/revoke`。
+
 ### 2026-12-25 — 实现 `artifact.preview`（真实产物登记 + 受限只读差异）
 
 - **产物登记**：`ProjectRunState.artifacts` 新增（settings.ts）；`src/workspace/artifact-preview.ts` 从真实交付预览 `preview.json` 派生 `{artifactId,nodeId,attemptId,path,sha256,verified}`（`artifactId` 由 runId+相对路径哈希稳定生成；多节点按节点 changed 归属，无归属落到写岗位）。`runSelectedAgent`/`runGraphTask` 在写出预览后登记；读模型快照 `artifacts[]` 与节点 `artifactIds` 真实投影并通过契约校验。
