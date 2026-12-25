@@ -10,6 +10,7 @@
  * - 方向键 / j / k 翻阅（窗格里滚动，待办区里移动选中项）
  * - `/` 进入搜索输入，`a` 对选中的提问进入回答输入
  * - Enter 展开当前窗格 / 查看选中的待办
+ * - 焦点在窗格且当前窗格是终端时：`t` 接管、`T` 释放、`i` 进入原生输入
  * - `q` 离开观察；**输入文本时按字面收录 `q`**
  *
  * 文本输入阶段（搜索与回答共用一套编辑）：
@@ -20,8 +21,14 @@
  * - 输入阶段只归编辑器：浏览、切焦点、退出、决定键一律不生效——输入时唯一
  *   键盘焦点就在这一行文本上
  *
- * 两种输入的用途不同，路由也不同：搜索只改本地浏览状态；回答按**原请求的完整
- * 引用**发出 `request.answer`。控制器只产生效果，命令由 `watchTui` 构造。
+ * 原生输入阶段（`native`）：
+ * - 按键**原样转发**给终端窗格（`q`、Ctrl+C、方向键都是给成员的，不是给界面的），
+ *   不转义、不加换行；只有 `Ctrl+]`（`\u001d`）退出原生输入，租约保留
+ * - 只有本客户端持有有效接管租约才能进入；没有租约时按 `i` 只给提示，不发命令
+ *
+ * 三种输入的用途不同，路由也不同：搜索只改本地浏览状态；回答按**原请求的完整
+ * 引用**发出 `request.answer`；原生输入走 `terminal.input`（需租约）。控制器只
+ * 产生效果，命令由 `watchTui` 构造。
  *
  * 序列必须按完整字节判：方向键以 ESC 开头，用 `includes` 会把方向键当退出。
  */
@@ -30,7 +37,18 @@ import type { ManagementAction } from "../ui/management.js";
 import type { ApprovalView } from "../ui/management.js";
 
 /** 控制器当前处于哪个阶段。 */
-export type InputMode = "browse" | "search" | "answer";
+export type InputMode = "browse" | "search" | "answer" | "native";
+
+/** 当前窗格的终端状态；非终端窗格为 null。 */
+export interface TerminalContext {
+  paneId: string;
+  /** 连接状态：未连接 / 只读观察 / 已接管。 */
+  attach: "detached" | "observing" | "taken-over";
+  /** 本客户端是否持有接管租约。 */
+  leased: boolean;
+  /** 窗格是否给了 takeover 能力。 */
+  canTakeover: boolean;
+}
 
 /** 控制器对外暴露的动作；`watchTui` 照着执行。 */
 export type InputEffect =
@@ -48,6 +66,13 @@ export type InputEffect =
   | { type: "activateApproval"; approval: ApprovalView | null }
   /** 管理区的决定：按完整引用发出，命令由调用方构造。 */
   | { type: "decide"; action: "approve" | "reject" | "answer"; approval: ApprovalView }
+  /** 终端接管 / 释放；租约与操作者由调用方按客户端身份构造。 */
+  | { type: "terminalTakeover"; paneId: string }
+  | { type: "terminalRelease"; paneId: string }
+  /** 原生输入：按键原样转发，不转义、不加换行。 */
+  | { type: "terminalInput"; paneId: string; data: string }
+  /** 只给用户看的一行说明，不产生命令。 */
+  | { type: "notice"; lines: string[] }
   | { type: "redraw" };
 
 export interface InputState {
@@ -60,6 +85,8 @@ export interface InputState {
   selected: number;
   /** 回答阶段绑定的待办；提交时按它的完整引用发命令。 */
   answering: ApprovalView | null;
+  /** 原生输入阶段绑定的终端窗格。 */
+  nativePaneId: string;
 }
 
 /** 初始状态：窗格焦点、没有选中项。 */
@@ -69,6 +96,7 @@ export const initialInputState = (): InputState => ({
   cursor: 0,
   selected: -1,
   answering: null,
+  nativePaneId: "",
 });
 
 /**
@@ -192,6 +220,7 @@ const editText = (
  *
  * `approvals` 是当前待办列表——管理区移动选中项与 Enter 查看都要它。
  * `activePaneId` 是当前窗格；`focus` 决定方向键作用在哪一侧。
+ * `terminal` 是当前窗格的终端状态（不是终端窗格时为 null 或缺省）。
  */
 export function handleKey(
   state: InputState,
@@ -201,11 +230,27 @@ export function handleKey(
     activePaneId: string;
     approvals: ApprovalView[];
     paneEntryCount: number;
+    terminal?: TerminalContext | null;
   },
 ): { effects: InputEffect[]; state: InputState } {
-  const hit = classify(chunk);
   const next: InputState = { ...state };
   const effects: InputEffect[] = [];
+
+  // 原生输入阶段：按键原样转发，不分类、不转义、不加换行——`q`、Ctrl+C、方向键
+  // 都是给成员的。只有 Ctrl+] 退出原生输入，租约保留。
+  if (state.mode === "native") {
+    if (chunk === "\u001d") {
+      next.mode = "browse";
+      next.nativePaneId = "";
+      effects.push({ type: "redraw" });
+      return { effects, state: next };
+    }
+    if (chunk.length === 0 || !state.nativePaneId) return { effects, state };
+    effects.push({ type: "terminalInput", paneId: state.nativePaneId, data: chunk });
+    return { effects, state: next };
+  }
+
+  const hit = classify(chunk);
 
   // 文本输入阶段（搜索与回答共用一套编辑）：字符按字面收录，`q` 也是普通字符；
   // 浏览、切焦点、退出、决定键在输入阶段一律不生效——输入时唯一焦点就是这行文本。
@@ -290,6 +335,58 @@ export function handleKey(
         effects.push({ type: "redraw" });
         return { effects, state: next };
       }
+    }
+    // 终端窗格的接管与原生输入入口：焦点在窗格一侧时才生效，避免和管理区的
+    // 决定键撞车。没有租约就不进原生输入——只给提示，不发命令。
+    const terminal = context.terminal ?? null;
+    if (context.focus === "transcript" && terminal && (hit.text === "t" || hit.text === "T" || hit.text === "i")) {
+      if (hit.text === "t") {
+        if (terminal.attach === "observing" && terminal.canTakeover) {
+          effects.push({ type: "terminalTakeover", paneId: terminal.paneId });
+          effects.push({ type: "redraw" });
+          return { effects, state: next };
+        }
+        effects.push({
+          type: "notice",
+          lines: [
+            terminal.attach === "taken-over"
+              ? `窗格 ${terminal.paneId} 已被接管：${terminal.leased ? "按 i 进入原生输入，按 T 释放" : "租约在别人手里，先让对方释放"}`
+              : terminal.attach === "detached"
+                ? `窗格 ${terminal.paneId} 未连接：先连接再接管`
+                : `窗格 ${terminal.paneId} 没有 takeover 能力`,
+          ],
+        });
+        effects.push({ type: "redraw" });
+        return { effects, state: next };
+      }
+      if (hit.text === "T") {
+        if (terminal.leased) {
+          effects.push({ type: "terminalRelease", paneId: terminal.paneId });
+          effects.push({ type: "redraw" });
+          return { effects, state: next };
+        }
+        effects.push({
+          type: "notice",
+          lines: [`窗格 ${terminal.paneId} 没有本客户端持有的租约：没有可释放的东西`],
+        });
+        effects.push({ type: "redraw" });
+        return { effects, state: next };
+      }
+      // `i`：只有本客户端持有有效租约才能进原生输入。
+      if (terminal.leased) {
+        next.mode = "native";
+        next.nativePaneId = terminal.paneId;
+        effects.push({ type: "redraw" });
+        return { effects, state: next };
+      }
+      effects.push({
+        type: "notice",
+        lines: [
+          `窗格 ${terminal.paneId} 还没有本客户端的接管租约：先按 t 接管，再按 i 进入原生输入`,
+        ],
+      });
+      effects.push({ type: "redraw" });
+      return { effects, state: next };
     }
     if (hit.text === " ") {
       effects.push({ type: "browse", action: { type: "expand", paneId: context.activePaneId } });

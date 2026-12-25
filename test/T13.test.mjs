@@ -7352,3 +7352,121 @@ test("terminal_input_carries_raw_key_sequences_unchanged", async () => {
     },
   );
 });
+
+test("terminal_takeover_release_and_native_input_routing", async () => {
+  // 接管 / 释放 / 原生输入的路由：没有本客户端的租约就不进原生输入，按键也不转发。
+  const { handleKey, initialInputState } = await import("../dist/cli/dashboard-input.js");
+  const observing = { paneId: "pane_term", attach: "observing", leased: false, canTakeover: true };
+  const leased = { paneId: "pane_term", attach: "taken-over", leased: true, canTakeover: true };
+  const base = {
+    focus: "transcript",
+    activePaneId: "pane_term",
+    approvals: [],
+    paneEntryCount: 0,
+  };
+
+  const takeover = handleKey(initialInputState(), "t", { ...base, terminal: observing });
+  const noLease = handleKey(initialInputState(), "i", { ...base, terminal: observing });
+  const enter = handleKey(initialInputState(), "i", { ...base, terminal: leased });
+  const forwardQ = handleKey(enter.state, "q", { ...base, terminal: leased });
+  const forwardCtrlC = handleKey(enter.state, "\u0003", { ...base, terminal: leased });
+  const forwardArrow = handleKey(enter.state, "\u001b[A", { ...base, terminal: leased });
+  const exit = handleKey(enter.state, "\u001d", { ...base, terminal: leased });
+  const release = handleKey(initialInputState(), "T", { ...base, terminal: leased });
+  const releaseWithout = handleKey(initialInputState(), "T", { ...base, terminal: observing });
+
+  assert.deepEqual(
+    {
+      takeover: takeover.effects,
+      noLeaseMode: noLease.state.mode,
+      noLeaseFirstEffect: noLease.effects[0]?.type ?? null,
+      enterMode: enter.state.mode,
+      enterPane: enter.state.nativePaneId,
+      // 原生输入阶段：q、Ctrl+C、方向键都原样转发，不退出、不当浏览键。
+      forwardQ: forwardQ.effects,
+      forwardCtrlC: forwardCtrlC.effects,
+      forwardArrow: forwardArrow.effects,
+      exitMode: exit.state.mode,
+      exitEffects: exit.effects,
+      release: release.effects,
+      releaseWithoutFirstEffect: releaseWithout.effects[0]?.type ?? null,
+    },
+    {
+      takeover: [{ type: "terminalTakeover", paneId: "pane_term" }, { type: "redraw" }],
+      noLeaseMode: "browse",
+      noLeaseFirstEffect: "notice",
+      enterMode: "native",
+      enterPane: "pane_term",
+      forwardQ: [{ type: "terminalInput", paneId: "pane_term", data: "q" }],
+      forwardCtrlC: [{ type: "terminalInput", paneId: "pane_term", data: "\u0003" }],
+      forwardArrow: [{ type: "terminalInput", paneId: "pane_term", data: "\u001b[A" }],
+      exitMode: "browse",
+      exitEffects: [{ type: "redraw" }],
+      release: [{ type: "terminalRelease", paneId: "pane_term" }, { type: "redraw" }],
+      releaseWithoutFirstEffect: "notice",
+    },
+  );
+});
+
+const terminalPaneSnapshot = (over = {}) =>
+  paneSnapshot({
+    paneId: "pane_term",
+    nodeId: "cases",
+    attemptId: "att_cases_1",
+    sessionId: "sess_cases",
+    role: "test-author",
+    source: "terminal",
+    capabilities: ["observe", "takeover"],
+    entries: [],
+    lastProgressAt: null,
+    screen: { columns: 20, rows: 3, lines: ["$ "], alternateScreen: false },
+    ...over,
+  });
+
+test("the_tui_takes_over_and_forwards_raw_keys_to_the_terminal", async () => {
+  // 观察器里的接管与原生输入：按键原样发给 terminal.input（不转义、不加换行），
+  // 操作者是本客户端；Ctrl+] 退出输入后不再转发。
+  const leased = snapshotFixture({
+    lastSeq: 0,
+    panes: [terminalPaneSnapshot({ attach: "taken-over", operator: "boss-cli" })],
+  });
+  const observing = snapshotFixture({
+    lastSeq: 0,
+    panes: [terminalPaneSnapshot({ attach: "observing", operator: null })],
+  });
+
+  const forwarded = await runTuiKeys(leased, [
+    { key: "i", until: (ctx) => ctx.painted().includes("原生输入") },
+    { key: "ls\r", until: (ctx) => ctx.transport.calls.execute.length > 0 },
+    { key: "\u001d", settle: 150 },
+  ]);
+  const withoutLease = await runTuiKeys(observing, [
+    { key: "i", until: (ctx) => ctx.painted().includes("接管租约") },
+    { key: "q", settle: 150 },
+  ]);
+  const takeover = await runTuiKeys(observing, [
+    { key: "t", until: (ctx) => ctx.transport.calls.execute.length > 0 },
+  ]);
+
+  assert.deepEqual(
+    {
+      types: forwarded.types,
+      data: forwarded.first?.data ?? null,
+      operator: forwarded.first?.operator ?? null,
+      paneId: forwarded.first?.paneId ?? null,
+      // 没有租约：只给提示，不发命令。
+      withoutLeaseTypes: withoutLease.types,
+      takeoverTypes: takeover.types,
+      takeoverOperator: takeover.first?.operator ?? null,
+    },
+    {
+      types: ["terminal.input"],
+      data: "ls\r",
+      operator: "boss-cli",
+      paneId: "pane_term",
+      withoutLeaseTypes: [],
+      takeoverTypes: ["terminal.takeover"],
+      takeoverOperator: "boss-cli",
+    },
+  );
+});

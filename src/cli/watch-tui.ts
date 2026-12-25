@@ -11,12 +11,14 @@
 
 import { readFile } from "node:fs/promises";
 
-import type { FrontendClient } from "../frontend/client.js";
+import { CLI_CLIENT_ID, type FrontendClient } from "../frontend/client.js";
 import type { ClientReceipt } from "../frontend/contracts.js";
+import type { TerminalAction } from "../frontend/terminal-pane.js";
 import { listApprovals, type ApprovalView, type ManagementAction } from "../ui/management.js";
 import { renderView, type ViewState } from "../ui/transcript.js";
 import { handleKey, initialInputState } from "./dashboard-input.js";
 import { describeDecision } from "../ui/decision-feedback.js";
+import { describeTerminal, isCompleted } from "../ui/terminal-feedback.js";
 import {
   fitColumns,
   lineWidth as lineWidthOf,
@@ -52,6 +54,13 @@ export interface ViewSource {
    * 返回命令回执，由调用方用 `describeDecision` 说给用户听。
    */
   act?(action: ManagementAction): Promise<ClientReceipt[]>;
+  /**
+   * 对终端窗格做动作：接管、释放、输入、改变尺寸。
+   *
+   * 原生输入要求本客户端持有有效接管租约——没有租约时调用方不该发，控制器也
+   * 不会产生这种效果。
+   */
+  terminal?(paneId: string, action: TerminalAction): Promise<ClientReceipt[]>;
 }
 
 /** 文件来源：读不到（运行尚未写出第一帧）时返回 null。 */
@@ -95,6 +104,9 @@ export function clientViewSource(client: FrontendClient, runId: string): ViewSou
     },
     act(action: ManagementAction): Promise<ClientReceipt[]> {
       return client.act(action);
+    },
+    terminal(paneId: string, action: TerminalAction): Promise<ClientReceipt[]> {
+      return client.terminal(paneId, action);
     },
     close(): void {
       // 客户端的生命周期由创建它的一方负责；这里不关闭它。
@@ -210,6 +222,16 @@ export function snapshotViewSource(client: FrontendClient, runId: string): ViewS
       }
       return receipts;
     },
+    async terminal(paneId: string, action: TerminalAction): Promise<ClientReceipt[]> {
+      // 终端动作同样不改本地浏览状态；重载后由 apply 恢复。
+      if (last) capture(last);
+      const receipts = await client.terminal(paneId, action);
+      if (last) {
+        capture(client.view);
+        last = apply(client.view);
+      }
+      return receipts;
+    },
     close(): void {
       closed = true;
     },
@@ -301,6 +323,43 @@ export async function watchTui(
   let redraw = false;
   /** 上一条命令的反馈行；画在底部，替代会被下一帧盖掉的 console.log。 */
   let feedback: string[] = [];
+  /** 当前窗格（用于终端接管与原生输入的判定）；没有视图时为 null。 */
+  let lastPane: ViewState["panes"][number] | null = null;
+  /** 终端上下文：只有当前窗格是终端时才有。 */
+  const terminalContext = () => {
+    const pane = lastPane;
+    if (!pane || pane.source !== "terminal") return null;
+    return {
+      paneId: pane.id,
+      attach: pane.attach ?? "detached",
+      leased: pane.attach === "taken-over" && pane.operator === CLI_CLIENT_ID,
+      canTakeover: (pane.capabilities ?? []).includes("takeover"),
+    };
+  };
+  /** 发一条终端命令并把回执说给用户听；原生输入只在出错时刷反馈行。 */
+  const runTerminal = (
+    paneId: string,
+    action: TerminalAction,
+    kind: "takeover" | "release" | "input",
+  ): void => {
+    void (async () => {
+      try {
+        const receipts = (await view.terminal?.(paneId, action)) ?? [];
+        const receipt = receipts[0] ?? null;
+        // 成功的原生输入不刷反馈：屏幕上就能看到效果，每敲一键刷一行会把画面冲掉。
+        if (kind === "input" && isCompleted(receipt)) {
+          redraw = true;
+          return;
+        }
+        feedback = describeTerminal(kind, paneId, receipt);
+      } catch (error) {
+        feedback = [
+          `终端 ${paneId} ${kind === "input" ? "输入" : kind === "takeover" ? "接管" : "释放"}没有发出去：${error instanceof Error ? error.message : String(error)}`,
+        ];
+      }
+      redraw = true;
+    })();
+  };
   const onKey = (chunk: Buffer | string): void => {
     const text = chunk.toString();
     const context = {
@@ -308,6 +367,7 @@ export async function watchTui(
       activePaneId: lastActivePaneId,
       approvals: view.approvals?.() ?? [],
       paneEntryCount: lastEntryCount,
+      terminal: terminalContext(),
     };
     const result = handleKey(inputState, text, context);
     inputState = result.state;
@@ -316,6 +376,21 @@ export async function watchTui(
         case "quit":
           stop();
           return;
+        case "notice":
+          feedback = effect.lines;
+          redraw = true;
+          break;
+        case "terminalTakeover":
+          // 操作者必须是本客户端：后端按信封身份核验租约归属。
+          runTerminal(effect.paneId, { type: "takeover", operator: CLI_CLIENT_ID }, "takeover");
+          break;
+        case "terminalRelease":
+          runTerminal(effect.paneId, { type: "release" }, "release");
+          break;
+        case "terminalInput":
+          // 按键原样转发：不转义、不加换行（后端 2026-12-25c）。
+          runTerminal(effect.paneId, { type: "input", data: effect.data }, "input");
+          break;
         case "focusToggle":
           view.browse?.({
             type: "focus",
@@ -454,6 +529,23 @@ export async function watchTui(
         lastActivePaneId = state.activePaneId;
         const active = state.panes.find((pane) => pane.id === state.activePaneId);
         lastEntryCount = active ? active.entries.length : 0;
+        lastPane = active ?? null;
+      }
+      // 原生输入的前提是租约仍在：租约被释放、窗格换了或断线，就退回浏览并说明，
+      // 否则按键会继续发给一个已经不属于我们的终端。
+      if (inputState.mode === "native") {
+        const terminal = terminalContext();
+        const lostPaneId = inputState.nativePaneId;
+        const stillOurs =
+          terminal !== null &&
+          terminal.leased &&
+          terminal.paneId === lostPaneId;
+        if (!stillOurs) {
+          inputState = { ...inputState, mode: "browse", nativePaneId: "" };
+          feedback = [
+            `终端 ${lostPaneId} 的接管租约已失效：退出原生输入，按键回到浏览`,
+          ];
+        }
       }
       const columns = Math.max(40, out.columns ?? 120);
       const rows = Math.max(10, out.rows ?? 32);
@@ -483,12 +575,18 @@ export async function watchTui(
       const draft = inputState.draft;
       const marked =
         draft.slice(0, inputState.cursor) + "|" + draft.slice(inputState.cursor);
+      const terminal = terminalContext();
+      const browseHint =
+        "Tab 切焦点  方向键翻阅  / 搜索  y 批准  n 拒绝  a 回答  q 退出" +
+        (terminal ? "  t 接管  T 释放  i 原生输入" : "");
       const hint =
         inputState.mode === "search"
           ? `搜索：${marked}（Enter 确认，Esc 取消）`
           : inputState.mode === "answer"
             ? `回答「${inputState.answering?.title ?? ""}」：${marked}（Enter 提交，Esc 取消）`
-            : "Tab 切焦点  方向键翻阅  / 搜索  y 批准  n 拒绝  a 回答  q 退出";
+            : inputState.mode === "native"
+              ? `原生输入 → ${inputState.nativePaneId}：按键原样转发（Ctrl+] 退出输入，租约保留）`
+              : browseHint;
       // 反馈行画在提示之上：全屏模式下 console.log 会被下一帧盖掉。
       if (feedback.length > 0) {
         for (const line of feedback) out.write(`\n${fitLine(line, columns)}`);
