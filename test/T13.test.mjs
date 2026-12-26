@@ -1871,7 +1871,8 @@ test("goal_wizard_runs_everything_through_commands", async () => {
     {
       interactive: {
         types: ["task.create", "task.confirm", "run.start", "request.approve", "delivery.approve"],
-        asked: 2,
+        // 许可、是否重跑验收（默认不重跑）、写回方式：三问。
+        asked: 3,
       },
       automatic: {
         types: ["task.create", "task.confirm", "run.start", "request.approve", "delivery.approve"],
@@ -7572,3 +7573,403 @@ test("terminal_input_feedback_only_flags_incomplete_writes", async () => {
   );
 });
 
+
+test("member_control_keys_route_only_when_the_pane_allows_them", async () => {
+  // 后端 2026-12-26 起 member.send / member.input.enable / member.revoke 真生效；
+  // 入口不满足就只给提示，不发命令。
+  const { handleKey, initialInputState } = await import("../dist/cli/dashboard-input.js");
+  const base = {
+    focus: "transcript",
+    activePaneId: "pane_impl",
+    approvals: [],
+    paneEntryCount: 0,
+  };
+  const ready = {
+    paneId: "pane_impl",
+    canStop: true,
+    canRevoke: true,
+    canToggleInput: true,
+    inputEnabled: true,
+    canSendMember: true,
+  };
+  const inputOff = { ...ready, inputEnabled: false, canSendMember: false };
+  const noCaps = {
+    ...ready,
+    canStop: false,
+    canRevoke: false,
+    canToggleInput: false,
+    inputEnabled: false,
+    canSendMember: false,
+  };
+
+  const stop = handleKey(initialInputState(), "s", { ...base, pane: ready });
+  const revoke = handleKey(initialInputState(), "x", { ...base, pane: ready });
+  const toggle = handleKey(initialInputState(), "m", { ...base, pane: ready });
+  const enterSend = handleKey(initialInputState(), "M", { ...base, pane: ready });
+  const typed = handleKey(enterSend.state, "继续写", { ...base, pane: ready });
+  const submitted = handleKey(typed.state, "\r", { ...base, pane: ready });
+  const emptySubmit = handleKey(enterSend.state, "\r", { ...base, pane: ready });
+  const cancelled = handleKey(enterSend.state, "\u001b", { ...base, pane: ready });
+  const deniedSend = handleKey(initialInputState(), "M", { ...base, pane: inputOff });
+  const deniedStop = handleKey(initialInputState(), "s", { ...base, pane: noCaps });
+  const deniedRevoke = handleKey(initialInputState(), "x", { ...base, pane: noCaps });
+
+  const firstType = (entry) => entry.effects[0]?.type ?? null;
+  const hasMemberSend = (entry) =>
+    entry.effects.some((effect) => effect.type === "memberSend");
+
+  assert.deepEqual(
+    {
+      stop: stop.effects,
+      revoke: revoke.effects,
+      toggle: toggle.effects,
+      enterMode: enterSend.state.mode,
+      enterPane: enterSend.state.memberPaneId,
+      submittedEffects: submitted.effects,
+      submittedMode: submitted.state.mode,
+      emptySubmitFirst: firstType(emptySubmit),
+      emptySubmitSends: hasMemberSend(emptySubmit),
+      cancelledMode: cancelled.state.mode,
+      cancelledSends: hasMemberSend(cancelled),
+      deniedSendFirst: firstType(deniedSend),
+      deniedSendMode: deniedSend.state.mode,
+      deniedStopFirst: firstType(deniedStop),
+      deniedRevokeFirst: firstType(deniedRevoke),
+    },
+    {
+      stop: [{ type: "paneStop", paneId: "pane_impl" }, { type: "redraw" }],
+      revoke: [{ type: "paneRevoke", paneId: "pane_impl" }, { type: "redraw" }],
+      toggle: [{ type: "memberInputToggle", paneId: "pane_impl" }, { type: "redraw" }],
+      enterMode: "member",
+      enterPane: "pane_impl",
+      submittedEffects: [
+        { type: "memberSend", paneId: "pane_impl", text: "继续写" },
+        { type: "redraw" },
+      ],
+      submittedMode: "browse",
+      emptySubmitFirst: "notice",
+      emptySubmitSends: false,
+      cancelledMode: "browse",
+      cancelledSends: false,
+      deniedSendFirst: "notice",
+      deniedSendMode: "browse",
+      deniedStopFirst: "notice",
+      deniedRevokeFirst: "notice",
+    },
+  );
+});
+
+test("member_feedback_never_upgrades_delivered_into_executed", async () => {
+  // `delivered` 只表示交到协议调用；跨进程/已结束没有活会话时后端 failed。
+  const { describeMemberAction } = await import("../dist/ui/member-feedback.js");
+  const receipt = (over = {}) => ({
+    commandId: "c1",
+    type: "member.send",
+    acceptedAt: "2026-01-01T00:00:00.000Z",
+    completedAt: "2026-01-01T00:00:01.000Z",
+    status: "completed",
+    detail: null,
+    code: null,
+    result: null,
+    ...over,
+  });
+
+  assert.deepEqual(
+    {
+      noCommand: describeMemberAction("send", "pane_impl", null, "窗格能力不满足"),
+      disabled: describeMemberAction(
+        "send",
+        "pane_impl",
+        receipt({ status: "rejected", code: "ERR_MEMBER_INPUT_DISABLED", detail: "member input disabled" }),
+      ),
+      noLiveSession: describeMemberAction(
+        "send",
+        "pane_impl",
+        receipt({ status: "failed", code: "ERR_DISPATCH_FAILED", detail: "no live member session for node implement" }),
+      ),
+      revoke: describeMemberAction("revoke", "pane_impl", receipt({ result: { revoked: true } })),
+      inputOn: describeMemberAction("input", "pane_impl", receipt({ result: { enabled: true } })),
+      inputOff: describeMemberAction("input", "pane_impl", receipt({ result: { enabled: false } })),
+      sent: describeMemberAction(
+        "send",
+        "pane_impl",
+        receipt({ result: { delivery: { state: "delivered" } } }),
+      ),
+      queued: describeMemberAction(
+        "send",
+        "pane_impl",
+        receipt({ result: { delivery: { state: "queued" } } }),
+      ),
+    },
+    {
+      noCommand: ["窗格 pane_impl 发给成员没有发出命令：窗格能力不满足"],
+      disabled: ["窗格 pane_impl 发给成员被拒：成员输入还没开启，先开启再发。"],
+      noLiveSession: [
+        "窗格 pane_impl 发给成员不可用：本进程没有这个成员的活会话（跨进程观察或尝试已结束）。",
+        "要到发起这次运行的那个窗口里操作。",
+      ],
+      revoke: [
+        "窗格 pane_impl 撤销已完成：输入已关闭，并停止了当前这次尝试。",
+        "撤销只影响当前活跃尝试：以后的新运行仍按项目配置与确认图重新授权。",
+      ],
+      inputOn: ["窗格 pane_impl 成员输入开关：成员输入已开启（按 M 发消息）。"],
+      inputOff: ["窗格 pane_impl 成员输入开关：成员输入已关闭。"],
+      sent: [
+        "窗格 pane_impl 发给成员已受理：已交到协议调用。",
+        "交到协议调用不代表成员已经执行或已读；结果以后续运行状态为准。",
+      ],
+      queued: [
+        "窗格 pane_impl 发给成员已受理：已排队。",
+        "交到协议调用不代表成员已经执行或已读；结果以后续运行状态为准。",
+      ],
+    },
+  );
+});
+
+test("the_tui_sends_a_message_to_a_live_member", async () => {
+  // 端到端：成员输入已开启时按 M 输入、回车发出 member.send；按 m 发开关命令。
+  const owned = { ...runHeader(), ownerReachable: true };
+  const member = paneSnapshot({
+    paneId: "pane_impl",
+    capabilities: ["observe", "approve", "answer", "stop", "revoke", "retry", "send"],
+    inputEnabled: true,
+    entries: [],
+    lastProgressAt: null,
+  });
+  const snapshot = snapshotFixture({ lastSeq: 0, run: owned, panes: [member] });
+
+  const sent = await runTuiKeys(snapshot, [
+    { key: "M", until: (ctx) => ctx.painted().includes("发给成员") },
+    { key: "继续写", until: (ctx) => ctx.painted().includes("继续写") },
+    { key: "\r", until: (ctx) => ctx.transport.calls.execute.some((e) => e.type === "member.send") },
+  ]);
+  const toggled = await runTuiKeys(snapshot, [
+    { key: "m", until: (ctx) => ctx.transport.calls.execute.some((e) => e.type === "member.input.enable") },
+  ]);
+
+  const sendPayload = sent.all.find((entry) => entry.type === "member.send")?.payload ?? null;
+  const togglePayload =
+    toggled.all.find((entry) => entry.type === "member.input.enable")?.payload ?? null;
+
+  assert.deepEqual(
+    {
+      sendText: sendPayload?.text ?? null,
+      sendPane: sendPayload?.paneId ?? null,
+      sendAttempt: sendPayload?.attemptId ?? null,
+      toggleEnabled: togglePayload?.enabled ?? null,
+    },
+    {
+      sendText: "继续写",
+      sendPane: "pane_impl",
+      sendAttempt: "att_impl_1",
+      // 开关是"取反"：当前已开启，发出去的是关闭。
+      toggleEnabled: false,
+    },
+  );
+});
+
+test("artifact_preview_and_verification_readings_stay_honest", async () => {
+  // 差异预览与验收重跑的读法：命令没完成不显示业务内容；`recorded` 不是"重跑成功"。
+  const { readArtifactPreview, formatArtifactPreview, readVerification, formatVerification } =
+    await import("../dist/frontend/cli-shell.js");
+  const receipt = (type, over = {}) => ({
+    commandId: "c1",
+    type,
+    acceptedAt: "2026-01-01T00:00:00.000Z",
+    completedAt: "2026-01-01T00:00:01.000Z",
+    status: "completed",
+    detail: null,
+    code: null,
+    result: null,
+    ...over,
+  });
+
+  const textDiff = formatArtifactPreview(
+    receipt("artifact.preview", {
+      result: {
+        path: "src/a.ts",
+        mode: "replace",
+        previewStatus: "ready",
+        deliveryStatus: "pending",
+        binary: false,
+        truncated: false,
+        added: 2,
+        removed: 1,
+        beforeBytes: 10,
+        afterBytes: 12,
+        diff: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1,2 @@\n-old\n+new\n+more",
+      },
+    }),
+  );
+  const binary = formatArtifactPreview(
+    receipt("artifact.preview", {
+      result: {
+        path: "logo.png",
+        mode: "create",
+        previewStatus: "ready",
+        binary: true,
+        truncated: false,
+        beforeBytes: 0,
+        afterBytes: 2048,
+        note: "binary file: 0 -> 2048 bytes",
+        diff: null,
+      },
+    }),
+  );
+  const rejected = formatArtifactPreview(
+    receipt("artifact.preview", { status: "failed", code: "ERR_ARTIFACT_CHANGED", detail: "candidate changed" }),
+  );
+  const recorded = formatVerification(
+    receipt("verification.run", {
+      result: {
+        runId: "run_1",
+        source: "recorded",
+        rerunnable: false,
+        executedAt: "2026-01-01T00:00:00.000Z",
+        command: null,
+        exitCode: 1,
+        stdout: "",
+        stderr: "",
+        attempts: 1,
+      },
+    }),
+  );
+  const rerun = formatVerification(
+    receipt("verification.run", {
+      detail: "verification re-run: exit 0",
+      result: {
+        runId: "run_1",
+        source: "rerun",
+        rerunnable: true,
+        executedAt: "2026-01-02T00:00:00.000Z",
+        command: null,
+        exitCode: 0,
+        stdout: "ok\n",
+        stderr: "",
+        attempts: 2,
+        previous: { source: "run", executedAt: null, command: null, exitCode: 1, stdout: "", stderr: "", attempts: 1 },
+      },
+    }),
+  );
+
+  assert.deepEqual(
+    {
+      textDiffHead: textDiff[0],
+      textDiffCounts: textDiff[1],
+      textDiffHasHunk: textDiff.some((line) => line.includes("@@ -1 +1,2 @@")),
+      binaryLine: binary[1],
+      binaryNote: binary[2],
+      rejected: rejected[0],
+      recordedHead: recorded[0],
+      recordedExit: recorded[1],
+      rerunHead: rerun[0],
+      rerunPrevious: rerun[2],
+      readArtifactKeepsNulls: readArtifactPreview(receipt("artifact.preview")).diff === null,
+      readVerificationSource: readVerification(rerun[0] ? receipt("verification.run", { result: { source: "rerun" } }) : receipt("verification.run")).source,
+    },
+    {
+      textDiffHead: "差异预览：src/a.ts · 替换 · ready",
+      textDiffCounts: "+2 / -1",
+      textDiffHasHunk: true,
+      binaryLine: "二进制文件，不给文本差异（0 → 2048 字节）",
+      binaryNote: "说明：binary file: 0 -> 2048 bytes",
+      rejected: "差异预览失败：candidate changed",
+      recordedHead: "这次运行没有记录可重跑的测试文件：以下是原记录，没有重跑。",
+      recordedExit: "退出码 1，第 1 次，2026-01-01T00:00:00.000Z",
+      rerunHead: "已重跑验收（rerun）",
+      rerunPrevious: "上一次：来源 run，退出码 1，第 1 次",
+      readArtifactKeepsNulls: true,
+      readVerificationSource: "rerun",
+    },
+  );
+});
+
+test("the_wizard_can_rerun_verification_after_the_run", async () => {
+  // 向导在运行结束后问一次"重跑验收"；答 y 才发 verification.run，并把结果说给用户。
+  const { runGoalWizard } = await import("../dist/cli/setup.js");
+  const delivered = snapshotFixture({
+    run: runHeader({ runId: "run_new", status: "completed", unresolvedRequests: 0 }),
+    panes: [],
+    nodes: [],
+    requests: [],
+    delivery: { status: "pending", pending: 0, deletions: 0, detail: "", items: [] },
+  });
+  const transport = fakeTransport(snapshotFixture(), []);
+  transport.snapshots = [snapshotFixture(), delivered];
+  const inner = transport.execute.bind(transport);
+  transport.execute = async (envelope) => {
+    if (envelope.type === "run.start") {
+      transport.push(
+        backendEvent(6, "run.started", {
+          run: { runId: "run_new", graphId: "tg_new", revision: 1, status: "running", pendingRequests: [] },
+        }, { origin: "scheduler", source: "backend" }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      transport.push(
+        backendEvent(7, "run.finished", { runId: "run_new", status: "completed", reason: null }, { origin: "scheduler", source: "backend" }),
+      );
+    }
+    return inner(envelope);
+  };
+  transport.setReceipt((envelope) => {
+    switch (envelope.type) {
+      case "task.create":
+        return { status: "completed", result: { task: { graphId: "tg_new", revision: 1, state: "draft", nodeCount: 1, issues: [] }, daemonCount: 1 } };
+      case "task.confirm":
+        return { status: "completed", result: { graphId: "tg_new", revision: 1, hash: "h" } };
+      case "run.start":
+        return { status: "completed", result: { runId: "run_new", graphId: "tg_new", status: "running", background: true } };
+      case "verification.run":
+        return {
+          status: "completed",
+          detail: "verification re-run: exit 0",
+          result: {
+            runId: "run_new",
+            source: "rerun",
+            rerunnable: true,
+            executedAt: "2026-12-26T00:00:00.000Z",
+            command: null,
+            exitCode: 0,
+            stdout: "ok\n",
+            stderr: "",
+            attempts: 2,
+            previous: { source: "run", executedAt: null, command: null, exitCode: 1, stdout: "", stderr: "", attempts: 1 },
+          },
+        };
+      default:
+        return { status: "rejected", detail: `unexpected ${envelope.type}` };
+    }
+  });
+
+  const client = new FrontendClient(transport);
+  await client.open();
+  transport.deliver();
+  const printed = [];
+  const log = console.log;
+  console.log = (...args) => {
+    printed.push(args.join(" "));
+  };
+  try {
+    await runGoalWizard(
+      client,
+      "修正一个错字",
+      async (question, fallback) =>
+        question.includes("重跑验收") ? "y" : question.includes("写回方式") ? "3" : fallback,
+      false,
+      "single-edit",
+    );
+  } finally {
+    console.log = log;
+  }
+  const types = transport.calls.execute.map((envelope) => envelope.type);
+  await client.close();
+
+  assert.deepEqual(
+    {
+      reran: types.includes("verification.run"),
+      showsRerun: printed.some((line) => line.includes("已重跑验收")),
+      showsPrevious: printed.some((line) => line.includes("上一次：来源 run，退出码 1，第 1 次")),
+    },
+    { reran: true, showsRerun: true, showsPrevious: true },
+  );
+});

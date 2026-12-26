@@ -778,44 +778,254 @@ export async function decideDelivery(
   }
   if (autoApprove) return client.send({ type: "delivery.approve", runId });
 
-  const choice = (
-    await prompt(
-      "写回方式：1 全部就绪，2 勾选文件，3 暂不处理，4 拒绝交付（默认 3）：",
-      "3",
-    )
-  ).trim();
+  for (;;) {
+    const choice = (
+      await prompt(
+        "写回方式：1 全部就绪，2 勾选文件，3 暂不处理，4 拒绝交付，5 查看某个文件的差异（默认 3）：",
+        "3",
+      )
+    ).trim();
 
-  // 暂不处理不发任何命令。
-  if (choice === "3" || choice === "") {
-    console.log("暂不处理：改动仍在预览里，没有写回任何文件。");
-    return null;
-  }
-  if (choice === "4") return client.send({ type: "delivery.reject", runId });
-  // 省略 selectedPaths = 交付全部就绪文件。
-  if (choice !== "2") return client.send({ type: "delivery.approve", runId });
+    // 看差异是只读的：看完回到同一个菜单，不改变交付状态。
+    if (choice === "5") {
+      await showArtifactDiff(client, runId, prompt);
+      continue;
+    }
 
-  const items = delivery.items;
-  for (const [index, item] of items.entries()) {
-    console.log(`  ${index + 1}. ${item.path}${item.status === "conflict" ? "（冲突）" : ""}`);
-  }
-  const answer = (await prompt("要写回的编号（逗号分隔，直接回车=暂不处理）：", "")).trim();
-  const tokens = answer.split(/[\s,，]+/).filter(Boolean);
-  if (tokens.length === 0) {
-    console.log("没有选择任何文件：改动仍在预览里，没有写回任何文件。");
-    return null;
-  }
-  const picked = new Set<number>();
-  for (const token of tokens) {
-    const index = Number(token);
-    if (!Number.isInteger(index) || index < 1 || index > items.length) {
-      // 认不出的输入不猜：既不能当成省略（会写回全部），也不能悄悄少写。
-      console.log(`无法识别编号「${token}」，暂不处理：没有写回任何文件。`);
+    // 暂不处理不发任何命令。
+    if (choice === "3" || choice === "") {
+      console.log("暂不处理：改动仍在预览里，没有写回任何文件。");
       return null;
     }
-    picked.add(index);
+    if (choice === "4") return client.send({ type: "delivery.reject", runId });
+    // 省略 selectedPaths = 交付全部就绪文件。
+    if (choice !== "2") return client.send({ type: "delivery.approve", runId });
+
+    const items = delivery.items;
+    for (const [index, item] of items.entries()) {
+      console.log(`  ${index + 1}. ${item.path}${item.status === "conflict" ? "（冲突）" : ""}`);
+    }
+    const answer = (await prompt("要写回的编号（逗号分隔，直接回车=暂不处理）：", "")).trim();
+    const tokens = answer.split(/[\s,，]+/).filter(Boolean);
+    if (tokens.length === 0) {
+      console.log("没有选择任何文件：改动仍在预览里，没有写回任何文件。");
+      return null;
+    }
+    const picked = new Set<number>();
+    for (const token of tokens) {
+      const index = Number(token);
+      if (!Number.isInteger(index) || index < 1 || index > items.length) {
+        // 认不出的输入不猜：既不能当成省略（会写回全部），也不能悄悄少写。
+        console.log(`无法识别编号「${token}」，暂不处理：没有写回任何文件。`);
+        return null;
+      }
+      picked.add(index);
+    }
+    const selectedPaths = [...picked]
+      .sort((a, b) => a - b)
+      .map((index) => (items[index - 1] as { path: string }).path);
+    return client.send({ type: "delivery.approve", runId, selectedPaths });
   }
-  const selectedPaths = [...picked]
-    .sort((a, b) => a - b)
-    .map((index) => (items[index - 1] as { path: string }).path);
-  return client.send({ type: "delivery.approve", runId, selectedPaths });
+}
+
+/** 逐文件差异预览的读法（后端 2026-12-25e）。 */
+export interface ArtifactPreviewView {
+  command: ClientReceipt["status"];
+  detail: string | null;
+  code: string | null;
+  path: string | null;
+  mode: string | null;
+  previewStatus: string | null;
+  deliveryStatus: string | null;
+  binary: boolean;
+  truncated: boolean;
+  added: number | null;
+  removed: number | null;
+  beforeBytes: number | null;
+  afterBytes: number | null;
+  note: string | null;
+  diff: string | null;
+}
+
+const asTextOrNull = (value: unknown): string | null =>
+  typeof value === "string" && value.length > 0 ? value : null;
+
+/** 读一条 `artifact.preview` 回执；不抛错，被拒/失败/未知都如实给出。 */
+export function readArtifactPreview(receipt: ClientReceipt): ArtifactPreviewView {
+  const result = receipt.status === "completed" ? asRecord(receipt.result) : null;
+  return {
+    command: receipt.status,
+    detail: receipt.detail ?? null,
+    code: receipt.code ?? null,
+    path: asTextOrNull(result?.path),
+    mode: asTextOrNull(result?.mode),
+    previewStatus: asTextOrNull(result?.previewStatus),
+    deliveryStatus: asTextOrNull(result?.deliveryStatus),
+    binary: result?.binary === true,
+    truncated: result?.truncated === true,
+    added: readCount(result?.added),
+    removed: readCount(result?.removed),
+    beforeBytes: readCount(result?.beforeBytes),
+    afterBytes: readCount(result?.afterBytes),
+    note: asTextOrNull(result?.note),
+    diff: typeof result?.diff === "string" ? result.diff : null,
+  };
+}
+
+/** 差异预览的显示行；命令没完成时不显示任何"差异"。 */
+export function formatArtifactPreview(receipt: ClientReceipt): string[] {
+  const view = readArtifactPreview(receipt);
+  if (view.command !== "completed") {
+    const reason = view.detail ?? view.code ?? "未说明原因";
+    return [`差异预览${COMMAND_WORDS[view.command] ?? view.command}：${reason}`];
+  }
+  const lines: string[] = [];
+  const head = [view.path ?? "（未知路径）"];
+  if (view.mode) head.push(view.mode === "replace" ? "替换" : "新建");
+  if (view.previewStatus) head.push(view.previewStatus);
+  lines.push(`差异预览：${head.join(" · ")}`);
+  if (view.binary) {
+    const size =
+      view.beforeBytes === null && view.afterBytes === null
+        ? ""
+        : `（${view.beforeBytes ?? "?"} → ${view.afterBytes ?? "?"} 字节）`;
+    lines.push(`二进制文件，不给文本差异${size}`);
+    if (view.note) lines.push(`说明：${view.note}`);
+  } else {
+    lines.push(
+      `+${view.added ?? "未报告"} / -${view.removed ?? "未报告"}` +
+        (view.truncated ? "（差异被截断）" : ""),
+    );
+    if (view.diff) {
+      for (const line of view.diff.split("\n")) lines.push(`  ${line}`);
+    } else if (view.truncated) {
+      lines.push("文件过大或差异超限：后端没有展开正文。");
+    }
+  }
+  if (view.deliveryStatus) lines.push(`交付状态：${view.deliveryStatus}`);
+  return lines;
+}
+
+/** 交付菜单里看某个文件的差异：按快照登记的产物选，再发只读的 artifact.preview。 */
+async function showArtifactDiff(
+  client: FrontendClient,
+  runId: string,
+  prompt: Prompt,
+): Promise<void> {
+  const artifacts = client.snapshot.artifacts ?? [];
+  if (artifacts.length === 0) {
+    console.log("这次运行还没有登记产物：没有可查看的差异。");
+    return;
+  }
+  artifacts.forEach((artifact, index) => {
+    console.log(
+      `  ${index + 1}. ${artifact.path}${artifact.verified ? "" : "（未验收）"}`,
+    );
+  });
+  const answer = (
+    await prompt(`查看哪个文件 [1-${artifacts.length}]（直接回车=返回）：`, "")
+  ).trim();
+  if (answer === "") return;
+  const index = Number(answer) - 1;
+  const artifact = Number.isInteger(index) ? artifacts[index] : undefined;
+  if (!artifact) {
+    // 认不出的编号不猜：既不当成第一个，也不发命令。
+    console.log(`无法识别编号「${answer}」：没有查看任何差异。`);
+    return;
+  }
+  const receipt = await client.send({
+    type: "artifact.preview",
+    runId,
+    artifactId: artifact.artifactId,
+  });
+  for (const line of formatArtifactPreview(receipt)) console.log(line);
+}
+
+/** 重跑验收的读法（后端 2026-12-25f）。 */
+export interface VerificationView {
+  command: ClientReceipt["status"];
+  detail: string | null;
+  code: string | null;
+  /** `rerun` 真跑了；`recorded` 只是把旧记录读出来。 */
+  source: string | null;
+  rerunnable: boolean | null;
+  executedAt: string | null;
+  exitCode: number | null;
+  attempts: number | null;
+  stdout: string;
+  stderr: string;
+  previous: { source: string | null; exitCode: number | null; attempts: number | null } | null;
+}
+
+export function readVerification(receipt: ClientReceipt): VerificationView {
+  const result = receipt.status === "completed" ? asRecord(receipt.result) : null;
+  const previous = asRecord(result?.previous);
+  return {
+    command: receipt.status,
+    detail: receipt.detail ?? null,
+    code: receipt.code ?? null,
+    source: asTextOrNull(result?.source),
+    rerunnable: typeof result?.rerunnable === "boolean" ? result.rerunnable : null,
+    executedAt: asTextOrNull(result?.executedAt),
+    exitCode: readCount(result?.exitCode),
+    attempts: readCount(result?.attempts),
+    stdout: typeof result?.stdout === "string" ? result.stdout : "",
+    stderr: typeof result?.stderr === "string" ? result.stderr : "",
+    previous: previous
+      ? {
+          source: asTextOrNull(previous.source),
+          exitCode: readCount(previous.exitCode),
+          attempts: readCount(previous.attempts),
+        }
+      : null,
+  };
+}
+
+/**
+ * 重跑验收的显示行。
+ *
+ * `recorded` 不是"重跑成功"：后端没有可重跑的测试文件时只把旧结果读出来，
+ * 界面必须照实说，否则用户以为刚刚验过。
+ */
+export function formatVerification(receipt: ClientReceipt): string[] {
+  const view = readVerification(receipt);
+  if (view.command !== "completed") {
+    const reason = view.detail ?? view.code ?? "未说明原因";
+    return [`重跑验收${COMMAND_WORDS[view.command] ?? view.command}：${reason}`];
+  }
+  const lines: string[] = [];
+  if (view.source === "recorded") {
+    lines.push("这次运行没有记录可重跑的测试文件：以下是原记录，没有重跑。");
+  } else {
+    lines.push(`已重跑验收（${view.source ?? "来源未报告"}）`);
+  }
+  lines.push(
+    `退出码 ${view.exitCode ?? "未报告"}，第 ${view.attempts ?? "未报告"} 次` +
+      (view.executedAt ? `，${view.executedAt}` : ""),
+  );
+  if (view.previous) {
+    lines.push(
+      `上一次：来源 ${view.previous.source ?? "未报告"}，退出码 ${view.previous.exitCode ?? "未报告"}，第 ${view.previous.attempts ?? "未报告"} 次`,
+    );
+  }
+  if (view.detail) lines.push(`说明：${view.detail}`);
+  const tail = (text: string): string[] =>
+    text.length === 0 ? [] : text.split("\n").slice(-20).map((line) => `  ${line}`);
+  if (view.stdout) {
+    lines.push("标准输出（末 20 行）：");
+    lines.push(...tail(view.stdout));
+  }
+  if (view.stderr) {
+    lines.push("标准错误（末 20 行）：");
+    lines.push(...tail(view.stderr));
+  }
+  return lines;
+}
+
+/** 重跑这次运行记录的验收测试文件。 */
+export async function rerunVerification(
+  client: FrontendClient,
+  runId: string,
+): Promise<ClientReceipt> {
+  return client.send({ type: "verification.run", runId });
 }

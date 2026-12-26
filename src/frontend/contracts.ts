@@ -137,7 +137,11 @@ export type ClientCommand =
   | { type: "terminal.input"; runId: string; paneId: string; operator: string; data: string; commandId?: string }
   | { type: "terminal.resize"; runId: string; paneId: string; columns: number; rows: number; commandId?: string }
   | { type: "delivery.approve"; runId: string; selectedPaths?: string[]; commandId?: string }
-  | { type: "delivery.reject"; runId: string; commandId?: string };
+  | { type: "delivery.reject"; runId: string; commandId?: string }
+  /** 逐文件差异预览（只读，不写文件、不回写项目状态）。 */
+  | ({ type: "artifact.preview"; commandId?: string } & BackendPayloads["artifact.preview"])
+  /** 重跑运行记录的验收测试文件；不能重跑时如实标 `recorded`。 */
+  | ({ type: "verification.run"; commandId?: string } & BackendPayloads["verification.run"]);
 
 /**
  * 客户端自己合成的回执。
@@ -315,6 +319,13 @@ export function assertCommandRoutable(command: ClientCommand): void {
       ) {
         throw new Error(`${type}: selectedPaths must be non-empty strings`);
       }
+      return;
+    case "artifact.preview":
+      requireText(type, "runId", command.runId);
+      requireText(type, "artifactId", command.artifactId);
+      return;
+    case "verification.run":
+      requireText(type, "runId", command.runId);
       return;
     case "run.pause":
     case "run.resume":

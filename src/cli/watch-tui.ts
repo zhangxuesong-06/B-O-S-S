@@ -12,12 +12,14 @@
 import { readFile } from "node:fs/promises";
 
 import { CLI_CLIENT_ID, type FrontendClient } from "../frontend/client.js";
-import type { ClientReceipt } from "../frontend/contracts.js";
+import type { ClientReceipt, FrontendCapability } from "../frontend/contracts.js";
 import type { TerminalAction } from "../frontend/terminal-pane.js";
 import { listApprovals, type ApprovalView, type ManagementAction } from "../ui/management.js";
 import { renderView, type ViewState } from "../ui/transcript.js";
 import { handleKey, initialInputState } from "./dashboard-input.js";
 import { describeDecision } from "../ui/decision-feedback.js";
+import { describeMemberAction } from "../ui/member-feedback.js";
+import { canRequestStop, describeStop } from "../ui/stop-feedback.js";
 import { describeResize, describeTerminal, isCleanInput } from "../ui/terminal-feedback.js";
 import {
   fitColumns,
@@ -327,6 +329,8 @@ export async function watchTui(
   let lastPane: ViewState["panes"][number] | null = null;
   /** 当前运行头；判"属主是否可达"要用它。 */
   let lastRun: ViewState["run"] | null = null;
+  /** 当前整份视图；成员控制入口（停止）要按运行状态判。 */
+  let lastState: ViewState | null = null;
   /**
    * 终端上下文：只有当前窗格是终端时才有。
    *
@@ -370,6 +374,28 @@ export async function watchTui(
   /** 终端尺寸：按窗格几何取整、钳到 [1, 1000]（后端建议的安全上限）。 */
   const clampSize = (value: number): number =>
     Math.min(1000, Math.max(1, Math.floor(value)));
+  /**
+   * 成员控制上下文：只有当前窗格是结构化成员时才有。
+   *
+   * 判据与 `managementCommands` 对齐——不满足就不给入口，避免"点了却没发命令"。
+   * 后端 2026-12-26：三条命令只对本进程内活着的成员会话生效，跨进程或已结束的
+   * 尝试会 `failed`，所以停止入口还要求属主可达且运行进行中。
+   */
+  const paneControlContext = () => {
+    const pane = lastPane;
+    if (!pane || pane.source === "terminal") return null;
+    const allows = (capability: FrontendCapability): boolean =>
+      pane.capabilities === undefined || pane.capabilities.includes(capability);
+    const canSend = pane.canSend === true && allows("send");
+    return {
+      paneId: pane.id,
+      canStop: lastState ? canRequestStop(pane, lastState) : false,
+      canRevoke: allows("revoke"),
+      canToggleInput: canSend,
+      inputEnabled: pane.inputEnabled === true,
+      canSendMember: canSend && pane.inputEnabled === true,
+    };
+  };
   /** 每个窗格上次发出去的尺寸；同尺寸不重发（后端建议防抖）。 */
   const lastResize = new Map<string, { columns: number; rows: number }>();
   /** 发一条终端命令并把回执说给用户听；原生输入只在需要时才刷反馈行。 */
@@ -408,6 +434,7 @@ export async function watchTui(
       approvals: view.approvals?.() ?? [],
       paneEntryCount: lastEntryCount,
       terminal: terminalContext(),
+      pane: paneControlContext(),
     };
     const result = handleKey(inputState, text, context);
     inputState = result.state;
@@ -420,6 +447,56 @@ export async function watchTui(
           feedback = effect.lines;
           redraw = true;
           break;
+        case "paneStop": {
+          const paneId = effect.paneId;
+          void (async () => {
+            try {
+              const receipts = (await view.act?.({ type: "stop", paneId })) ?? [];
+              feedback = describeStop(
+                "attempt",
+                paneId,
+                receipts[0] ?? null,
+                receipts.length === 0 ? "窗格没有 stop 能力，或路由不完整" : undefined,
+              ).lines;
+            } catch (error) {
+              feedback = [
+                `停止 ${paneId} 没有发出去：${error instanceof Error ? error.message : String(error)}`,
+              ];
+            }
+            redraw = true;
+          })();
+          break;
+        }
+        case "paneRevoke":
+        case "memberInputToggle":
+        case "memberSend": {
+          const paneId = effect.paneId;
+          const action: ManagementAction =
+            effect.type === "paneRevoke"
+              ? { type: "revoke", paneId }
+              : effect.type === "memberInputToggle"
+                ? { type: "toggleMemberInput", paneId }
+                : { type: "sendMember", paneId, text: effect.text };
+          const kind =
+            effect.type === "paneRevoke" ? "revoke" : effect.type === "memberInputToggle" ? "input" : "send";
+          void (async () => {
+            try {
+              const receipts = (await view.act?.(action)) ?? [];
+              feedback = describeMemberAction(
+                kind,
+                paneId,
+                receipts[0] ?? null,
+                receipts.length === 0 ? "窗格能力或路由不满足，没有产生命令" : undefined,
+              );
+            } catch (error) {
+              feedback = [
+                `窗格 ${paneId} 的成员命令没有发出去：${error instanceof Error ? error.message : String(error)}`,
+              ];
+            }
+            redraw = true;
+          })();
+          break;
+        }
         case "terminalTakeover":
           // 操作者必须是本客户端：后端按信封身份核验租约归属。
           runTerminal(effect.paneId, { type: "takeover", operator: CLI_CLIENT_ID }, "takeover");
@@ -571,6 +648,7 @@ export async function watchTui(
         lastEntryCount = active ? active.entries.length : 0;
         lastPane = active ?? null;
         lastRun = state.run;
+        lastState = state;
       }
       // 原生输入的前提是租约仍在、且这个终端仍可操作：租约被释放、窗格换了、
       // 断线或属主不可达，就退回浏览并说明，否则按键会继续发给一个已经不属于
@@ -638,17 +716,21 @@ export async function watchTui(
           );
         }
       }
+      const paneControl = paneControlContext();
       const browseHint =
         "Tab 切焦点  方向键翻阅  / 搜索  y 批准  n 拒绝  a 回答  q 退出" +
-        (terminal?.operable ? "  t 接管  T 释放  i 原生输入" : "");
+        (terminal?.operable ? "  t 接管  T 释放  i 原生输入" : "") +
+        (paneControl ? "  s 停止  x 撤销  m 成员输入  M 发消息" : "");
       const hint =
         inputState.mode === "search"
           ? `搜索：${marked}（Enter 确认，Esc 取消）`
           : inputState.mode === "answer"
             ? `回答「${inputState.answering?.title ?? ""}」：${marked}（Enter 提交，Esc 取消）`
-            : inputState.mode === "native"
-              ? `原生输入 → ${inputState.nativePaneId}：按键原样转发（Ctrl+] 退出输入，租约保留）`
-              : browseHint;
+            : inputState.mode === "member"
+              ? `发给成员 ${inputState.memberPaneId}：${marked}（Enter 发送，Esc 取消）`
+              : inputState.mode === "native"
+                ? `原生输入 → ${inputState.nativePaneId}：按键原样转发（Ctrl+] 退出输入，租约保留）`
+                : browseHint;
       // 反馈行画在提示之上：全屏模式下 console.log 会被下一帧盖掉。
       if (feedback.length > 0) {
         for (const line of feedback) out.write(`\n${fitLine(line, columns)}`);

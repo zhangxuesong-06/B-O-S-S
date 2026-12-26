@@ -11,6 +11,8 @@
  * - `/` 进入搜索输入，`a` 对选中的提问进入回答输入
  * - Enter 展开当前窗格 / 查看选中的待办
  * - 焦点在窗格且当前窗格是终端时：`t` 接管、`T` 释放、`i` 进入原生输入
+ * - 焦点在窗格且当前窗格是结构化成员时：`s` 停止这次尝试、`x` 撤销、
+ *   `m` 开关成员输入、`M` 发消息给成员（进入成员消息输入）
  * - `q` 离开观察；**输入文本时按字面收录 `q`**
  *
  * 文本输入阶段（搜索与回答共用一套编辑）：
@@ -26,9 +28,9 @@
  *   不转义、不加换行；只有 `Ctrl+]`（`\u001d`）退出原生输入，租约保留
  * - 只有本客户端持有有效接管租约才能进入；没有租约时按 `i` 只给提示，不发命令
  *
- * 三种输入的用途不同，路由也不同：搜索只改本地浏览状态；回答按**原请求的完整
- * 引用**发出 `request.answer`；原生输入走 `terminal.input`（需租约）。控制器只
- * 产生效果，命令由 `watchTui` 构造。
+ * 四种输入的用途不同，路由也不同：搜索只改本地浏览状态；回答按**原请求的完整
+ * 引用**发出 `request.answer`；成员消息走 `member.send`（需输入已开启）；原生输入
+ * 走 `terminal.input`（需租约）。控制器只产生效果，命令由 `watchTui` 构造。
  *
  * 序列必须按完整字节判：方向键以 ESC 开头，用 `includes` 会把方向键当退出。
  */
@@ -37,7 +39,7 @@ import type { ManagementAction } from "../ui/management.js";
 import type { ApprovalView } from "../ui/management.js";
 
 /** 控制器当前处于哪个阶段。 */
-export type InputMode = "browse" | "search" | "answer" | "native";
+export type InputMode = "browse" | "search" | "answer" | "member" | "native";
 
 /** 当前窗格的终端状态；非终端窗格为 null。 */
 export interface TerminalContext {
@@ -61,6 +63,21 @@ export interface TerminalContext {
   readonlyReason: string | null;
 }
 
+/** 当前窗格能做的成员控制；不是结构化窗格时为 null。 */
+export interface PaneControlContext {
+  paneId: string;
+  /** 停止这次尝试（`attempt.stop`）：属主可达、运行进行中、窗格有 stop 能力。 */
+  canStop: boolean;
+  /** 撤销（`member.revoke`）：窗格有 revoke 能力。 */
+  canRevoke: boolean;
+  /** 成员输入开关（`member.input.enable`）：窗格有 send 能力。 */
+  canToggleInput: boolean;
+  /** 成员输入当前是否已开启。 */
+  inputEnabled: boolean;
+  /** 能否发消息给成员：send 能力 + 输入已开启。 */
+  canSendMember: boolean;
+}
+
 /** 控制器对外暴露的动作；`watchTui` 照着执行。 */
 export type InputEffect =
   | { type: "quit" }
@@ -73,6 +90,11 @@ export type InputEffect =
   | { type: "answerStart"; approval: ApprovalView }
   | { type: "answerUpdate"; text: string }
   | { type: "answerEnd"; approval: ApprovalView; text: string | null }
+  /** 成员控制：命令由调用方按窗格归属构造。 */
+  | { type: "paneStop"; paneId: string }
+  | { type: "paneRevoke"; paneId: string }
+  | { type: "memberInputToggle"; paneId: string }
+  | { type: "memberSend"; paneId: string; text: string }
   | { type: "selectApproval"; delta: number }
   | { type: "activateApproval"; approval: ApprovalView | null }
   /** 管理区的决定：按完整引用发出，命令由调用方构造。 */
@@ -98,6 +120,8 @@ export interface InputState {
   answering: ApprovalView | null;
   /** 原生输入阶段绑定的终端窗格。 */
   nativePaneId: string;
+  /** 成员消息输入阶段绑定的窗格。 */
+  memberPaneId: string;
 }
 
 /** 初始状态：窗格焦点、没有选中项。 */
@@ -108,6 +132,7 @@ export const initialInputState = (): InputState => ({
   selected: -1,
   answering: null,
   nativePaneId: "",
+  memberPaneId: "",
 });
 
 /**
@@ -232,6 +257,7 @@ const editText = (
  * `approvals` 是当前待办列表——管理区移动选中项与 Enter 查看都要它。
  * `activePaneId` 是当前窗格；`focus` 决定方向键作用在哪一侧。
  * `terminal` 是当前窗格的终端状态（不是终端窗格时为 null 或缺省）。
+ * `pane` 是当前窗格能做的成员控制（不是结构化窗格时为 null 或缺省）。
  */
 export function handleKey(
   state: InputState,
@@ -242,6 +268,7 @@ export function handleKey(
     approvals: ApprovalView[];
     paneEntryCount: number;
     terminal?: TerminalContext | null;
+    pane?: PaneControlContext | null;
   },
 ): { effects: InputEffect[]; state: InputState } {
   const next: InputState = { ...state };
@@ -262,6 +289,41 @@ export function handleKey(
   }
 
   const hit = classify(chunk);
+
+  // 成员消息输入阶段：与搜索/回答共用一套编辑，但提交的是 `member.send`。
+  if (state.mode === "member") {
+    if (!hit) return { effects, state };
+    if (!state.memberPaneId) return { effects, state };
+    if ("key" in hit && (hit.key === "escape" || hit.key === "ctrl-c")) {
+      next.mode = "browse";
+      next.draft = "";
+      next.cursor = 0;
+      next.memberPaneId = "";
+      effects.push({ type: "redraw" });
+      return { effects, state: next };
+    }
+    if ("key" in hit && hit.key === "enter") {
+      const text = state.draft.trim();
+      next.mode = "browse";
+      next.draft = "";
+      next.cursor = 0;
+      next.memberPaneId = "";
+      if (text.length === 0) {
+        // 空白内容不发给成员：只含空白的字符串不算"用户说了什么"。
+        effects.push({ type: "notice", lines: ["没有发送：内容是空的。"] });
+      } else {
+        effects.push({ type: "memberSend", paneId: state.memberPaneId, text });
+      }
+      effects.push({ type: "redraw" });
+      return { effects, state: next };
+    }
+    const edited = editText(state.draft, state.cursor, hit);
+    if (!edited) return { effects, state };
+    next.draft = edited.draft;
+    next.cursor = edited.cursor;
+    effects.push({ type: "redraw" });
+    return { effects, state: next };
+  }
 
   // 文本输入阶段（搜索与回答共用一套编辑）：字符按字面收录，`q` 也是普通字符；
   // 浏览、切焦点、退出、决定键在输入阶段一律不生效——输入时唯一焦点就是这行文本。
@@ -346,6 +408,55 @@ export function handleKey(
         effects.push({ type: "redraw" });
         return { effects, state: next };
       }
+    }
+    // 成员控制入口（后端 2026-12-26 起三条命令真生效）：焦点在窗格一侧时
+    // `s` 停止这次尝试、`x` 撤销、`m` 切换成员输入、`M` 发消息给成员。
+    // 入口不满足就只给提示，不发命令——不让用户点了才被拒。
+    const pane = context.pane ?? null;
+    if (
+      context.focus === "transcript" &&
+      pane &&
+      (hit.text === "s" || hit.text === "x" || hit.text === "m" || hit.text === "M")
+    ) {
+      const deny = (reason: string) => {
+        effects.push({ type: "notice", lines: [`窗格 ${pane.paneId}：${reason}`] });
+        effects.push({ type: "redraw" });
+        return { effects, state: next };
+      };
+      if (hit.text === "s") {
+        if (!pane.canStop) {
+          return deny("现在不能停止（属主不可达、运行已结束，或窗格没有 stop 能力）");
+        }
+        effects.push({ type: "paneStop", paneId: pane.paneId });
+        effects.push({ type: "redraw" });
+        return { effects, state: next };
+      }
+      if (hit.text === "x") {
+        if (!pane.canRevoke) return deny("没有 revoke 能力，不能撤销");
+        effects.push({ type: "paneRevoke", paneId: pane.paneId });
+        effects.push({ type: "redraw" });
+        return { effects, state: next };
+      }
+      if (hit.text === "m") {
+        if (!pane.canToggleInput) return deny("没有 send 能力，不能开关成员输入");
+        effects.push({ type: "memberInputToggle", paneId: pane.paneId });
+        effects.push({ type: "redraw" });
+        return { effects, state: next };
+      }
+      // `M`：只有输入已开启才能发消息。
+      if (!pane.canSendMember) {
+        return deny(
+          pane.canToggleInput
+            ? "成员输入还没开启：先按 m 开启，再按 M 发消息"
+            : "没有 send 能力，不能给成员发消息",
+        );
+      }
+      next.mode = "member";
+      next.draft = "";
+      next.cursor = 0;
+      next.memberPaneId = pane.paneId;
+      effects.push({ type: "redraw" });
+      return { effects, state: next };
     }
     // 终端窗格的接管与原生输入入口：焦点在窗格一侧时才生效，避免和管理区的
     // 决定键撞车。没有租约就不进原生输入——只给提示，不发命令。

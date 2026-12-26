@@ -15,7 +15,9 @@ import {
   createDecisionPrompter,
   decideDelivery,
   formatDeliveryReceipt,
+  formatVerification,
   legacyWatch,
+  rerunVerification,
   startRun,
   type StartRunOutcome,
 } from "../frontend/cli-shell.js";
@@ -720,6 +722,15 @@ export async function runGoalWizard(
   if (watched.view) {
     console.log("");
     console.log(watched.view.lines.join(String.fromCharCode(10)));
+  }
+  // 重跑验收（后端 2026-12-25f）：不能重跑时后端如实标 `recorded`，界面照实说。
+  // 默认不重跑；空回车即跳过。
+  if (!autoApprove) {
+    const again = (await prompt("重跑验收？[y/N]：", "")).trim();
+    if (/^y(es)?$/i.test(again)) {
+      const verified = await rerunVerification(client, outcome.runId);
+      for (const line of formatVerification(verified)) console.log(line);
+    }
   }
   const receipt = await decideDelivery(client, outcome.runId, prompt, autoApprove);
   if (receipt) {
