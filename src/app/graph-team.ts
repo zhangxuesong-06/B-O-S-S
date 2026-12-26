@@ -60,6 +60,7 @@ export interface GraphTeamOptions {
   onView?: (view: ViewState) => void | Promise<void>;
   onSession?: Parameters<typeof runSoloAgent>[0]["onSession"];
   onSessionEnd?: Parameters<typeof runSoloAgent>[0]["onSessionEnd"];
+  onMemberControl?: Parameters<typeof runSoloAgent>[0]["onMemberControl"];
   /**
    * 登记某个节点的中止控制器。
    *
@@ -388,12 +389,15 @@ export async function runGraphTeam(
           pane.status = live.status;
           pane.pendingApprovals = [...live.pendingApprovals];
           pane.lastProgressAt = live.lastProgressAt;
-          void writeView().catch(() => undefined);
+          pane.inputEnabled = live.inputEnabled;
+          pane.canSend = live.canSend;
+          return writeView().catch(() => undefined);
         },
         timeoutMs: options.timeoutMs,
         portFactory: options.portFactory,
         ...(options.onSession ? { onSession: options.onSession } : {}),
         ...(options.onSessionEnd ? { onSessionEnd: options.onSessionEnd } : {}),
+        ...(options.onMemberControl ? { onMemberControl: options.onMemberControl } : {}),
         abort: controller.signal,
       });
     } finally {
@@ -427,6 +431,7 @@ export async function runGraphTeam(
             : "failed"
       ) as PaneStatus;
       pane.pendingApprovals = [];
+      pane.inputEnabled = false;
       await writeView();
     }
     const nodeResult: GraphTeamNodeResult = {

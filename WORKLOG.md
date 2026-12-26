@@ -40,6 +40,12 @@
 
 ## 工作记录
 
+### 2026-12-26 — 实现 `member.input.enable` / `member.send` / `member.revoke`（活跃成员会话控制）
+
+- **句柄**：`solo-run` 启动真实 session 后向外提供 `LiveMemberControl`（route/sessionId/inputEnabled/sendMessage/setInputEnabled）；`tasks`、`graph-team` 透传 `onMemberControl`；`service.run.start` 登记 `#memberControls`（`runId:nodeId:attemptId`），`onSessionEnd` 与运行收尾清理。输入默认关闭，切换更新本地 view 的 `inputEnabled` 并经 `onView` 写盘（solo 的 `onView` 返回保存 Promise，graph-team 同步 pane 状态），结束时回落 false。
+- **命令**：`service.ts` 实现三命令并加入 `IMPLEMENTED_COMMANDS`；`member.input.enable` 校验后调用 handle、发 `pane.input {paneId,sessionId,enabled}`；`member.send` 校验 inputEnabled 后调用 `RuntimePort.send({kind:"message"})`，回执带 `delivery`；`member.revoke` 关闭输入、发事件并中止当前尝试（运行 blocked/stopped by user）。三命令跳过整份项目状态保存（避免覆盖后台运行进度）；无活跃句柄明确失败。未实现命令剩 `run.pause/resume/retry`、`attempt.retry`。
+- **测试**：新增 `test/member-controls.test.mjs`（真实 `createService` + 假端口：未开启拒发、开启同步快照/视图、send 到端口、关闭、revoke 停端口、结束后失败）；`backend-service-dispatch` 未实现清单更新为 4 个；全量 **409 项：394 通过 / 0 失败 / 15 跳过**，日志 `E:/boss-test-tmp/p2-full-regression-2026-12-26.log`。交接 `docs/TO-FRONTEND-2026-12-26.md`。
+
 ### 2026-12-25 — 实现 `verification.run`（重跑记录的真实宿主测试 + 旧结果标来源）
 
 - **状态**：`runGraphTask` 记录验收 `files/workspace/executedAt/source:"run"`；`graph-team` 结果带实际测试文件与验证副本（失败/成功返回均带）。`ProjectRunState.verification` 扩展可选内部字段，公共快照仍只投影原五字段。

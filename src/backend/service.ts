@@ -79,6 +79,7 @@ import { ReceiptStore } from "./receipt-store.js";
 import { processAlive, reconcileRuns } from "./recovery.js";
 import { loadCapabilityAssessments } from "./capability-evidence.js";
 import type { LeadPlanner } from "../planning/graph.js";
+import type { LiveMemberControl } from "../app/solo-run.js";
 import type { TerminalHost, TerminalPaneRecord } from "../terminal/contracts.js";
 import type { ViewState } from "../ui/transcript.js";
 import { ConPtyTerminalHost } from "../terminal/host.js";
@@ -301,6 +302,28 @@ export class BackendService {
    * 所以同一个键上任一时刻最多一个条目；节点结束立刻删除。
    */
   #aborts = new Map<string, AbortController>();
+  /** 活跃成员会话控制句柄：runId:nodeId:attemptId → 句柄。 */
+  #memberControls = new Map<string, LiveMemberControl>();
+
+  #memberKey(runId: string, nodeId: string, attemptId: string): string {
+    return `${runId}:${nodeId}:${attemptId}`;
+  }
+
+  #requireLiveMember(runId: string, nodeId: string, attemptId: string): LiveMemberControl {
+    const control = this.#memberControls.get(this.#memberKey(runId, nodeId, attemptId));
+    if (!control) {
+      throw new Error(
+        `no live member session for node ${nodeId} attempt ${attemptId} in run ${runId}`,
+      );
+    }
+    return control;
+  }
+
+  #clearRunMemberControls(runId: string): void {
+    for (const key of [...this.#memberControls.keys()]) {
+      if (key.startsWith(`${runId}:`)) this.#memberControls.delete(key);
+    }
+  }
 
   constructor(options: ServiceOptions) {
     this.#deps = { ...defaultDeps(), ...stripUndefined(options) };
@@ -745,6 +768,7 @@ export class BackendService {
     if (
       !BACKGROUND_COMMANDS.has(command.type) &&
       !SIDECAR_COMMANDS.has(command.type) &&
+      !LIVE_CONTROL_COMMANDS.has(command.type) &&
       !READ_ONLY_COMMANDS.has(command.type) &&
       !PRE_SAVED_COMMANDS.has(command.type) &&
       !TERMINAL_COMMANDS.has(command.type)
@@ -1087,7 +1111,16 @@ export class BackendService {
               // 原生 TUI 窗格启动失败不影响结构化会话本身。
             }
           },
+          onMemberControl: (control) => {
+            this.#memberControls.set(
+              this.#memberKey(control.route.runId, control.route.nodeId, control.route.attemptId),
+              control,
+            );
+          },
           onSessionEnd: async (session) => {
+            this.#memberControls.delete(
+              this.#memberKey(session.route.runId, session.route.nodeId, session.route.attemptId),
+            );
             const terminalSessionId = this.#nativeTerminals.get(session.sessionId);
             if (!terminalSessionId) return;
             this.#nativeTerminals.delete(session.sessionId);
@@ -1150,6 +1183,7 @@ export class BackendService {
         })
           .then(async (finished) => {
             this.#ownedRuns.delete(finished.runId);
+            this.#clearRunMemberControls(finished.runId);
             // 终态事件之前先把最终视图与待决差量补齐：运行已经落盘，这里
             // 从磁盘读最后一次视图，确保独立观察者收到的最后一帧与快照一致。
             let finalState = state;
@@ -1187,6 +1221,7 @@ export class BackendService {
             const capturedRunId = runIdRef.value;
             if (capturedRunId) {
               this.#ownedRuns.delete(capturedRunId);
+              this.#clearRunMemberControls(capturedRunId);
               // 已登记的运行要把终态落盘：只标内存里的 state 不够——服务
               // 命令每次从 project.json 重读；同时失效待决、注销控制器，并
               // 用**这次**运行的 runId 发终态（不能用"同图最近一次运行"，
@@ -1393,13 +1428,68 @@ export class BackendService {
           detail: `stopping ${nodeId} attempt ${attemptId}`,
         };
       }
-      case "attempt.retry":
-      case "member.send":
-      case "member.input.enable":
+      case "member.input.enable": {
+        const runId = text("runId");
+        const nodeId = text("nodeId");
+        const attemptId = text("attemptId");
+        const paneId = text("paneId");
+        const enabled = payload.enabled === true;
+        const control = this.#requireLiveMember(runId, nodeId, attemptId);
+        await control.setInputEnabled(enabled);
+        this.#emitEvents([
+          paneEvent(
+            "pane.input",
+            control.route,
+            paneId,
+            { sessionId: control.route.sessionId, enabled: control.inputEnabled() },
+            { origin: "user", source: "structured" },
+          ),
+        ]);
+        return {
+          result: { runId, nodeId, attemptId, paneId, enabled: control.inputEnabled() },
+          detail: `member input ${control.inputEnabled() ? "enabled" : "disabled"}`,
+        };
+      }
+      case "member.send": {
+        const runId = text("runId");
+        const nodeId = text("nodeId");
+        const attemptId = text("attemptId");
+        const paneId = text("paneId");
+        const message = text("text");
+        const control = this.#requireLiveMember(runId, nodeId, attemptId);
+        if (!control.inputEnabled()) {
+          throw new Error(`member input is disabled for pane ${paneId}`);
+        }
+        const delivery = await control.sendMessage(message);
+        return {
+          result: { runId, nodeId, attemptId, paneId, delivery },
+          detail: `member message ${delivery.state}`,
+        };
+      }
       case "member.revoke": {
-        // 这些需要活着的成员会话句柄（发消息、开输入、撤权、重试）。契约
-        // 已经能校验谁能对什么做什么，但把命令送进会话还需要
-        // member-session 的接管入口。
+        const runId = text("runId");
+        const nodeId = text("nodeId");
+        const attemptId = text("attemptId");
+        const paneId = text("paneId");
+        const control = this.#requireLiveMember(runId, nodeId, attemptId);
+        await control.setInputEnabled(false);
+        this.#emitEvents([
+          paneEvent(
+            "pane.input",
+            control.route,
+            paneId,
+            { sessionId: control.route.sessionId, enabled: false },
+            { origin: "user", source: "structured" },
+          ),
+        ]);
+        const controller = this.#aborts.get(`${runId}:${nodeId}:${attemptId}`);
+        if (controller && !controller.signal.aborted) controller.abort();
+        return {
+          result: { runId, nodeId, attemptId, paneId, revoked: true },
+          detail: `revoked member ${nodeId} attempt ${attemptId} and stopped its attempt`,
+        };
+      }
+      case "attempt.retry": {
         throw new Error(`${type} needs a live member session handle, not available yet`);
       }
       case "request.answer": {
@@ -1780,6 +1870,13 @@ const SIDECAR_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "request.deny",
 ]);
 
+/** 只操作活跃会话句柄的控制命令：不触发整份项目状态回写。 */
+const LIVE_CONTROL_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
+  "member.send",
+  "member.input.enable",
+  "member.revoke",
+]);
+
 /** 不改变项目状态、只读取文件产物的命令：不触发整份状态回写。 */
 const READ_ONLY_COMMANDS: ReadonlySet<BackendCommandName> = new Set(["artifact.preview"]);
 
@@ -1809,6 +1906,9 @@ export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "request.approve",
   "request.deny",
   "attempt.stop",
+  "member.send",
+  "member.input.enable",
+  "member.revoke",
   "artifact.preview",
   "verification.run",
   "terminal.attach",
