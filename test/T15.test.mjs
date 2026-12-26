@@ -180,3 +180,70 @@ test("late_decision_after_revision_is_rejected", () => {
     (error) => error.code === "ERR_REVISION_MISMATCH",
   );
 });
+
+test("revision_state_round_trips_and_rejects_invalid_snapshots_atomically", async () => {
+  const revisions = await import("../dist/runs/revision.js");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const pathMod = (await import("node:path")).default;
+  const { testTmpRoot } = await import("./tmp-root.mjs");
+  const dir = await mkdtemp(pathMod.join(testTmpRoot(), "boss-t15-persist-"));
+  try {
+    revisions.resetRuns();
+    revisions.registerRun(
+      "run_persist",
+      graph,
+      { configId: "lead", mode: "fixed", online: true, candidates: ["lead"] },
+      ["A", "B"],
+    );
+    const refA = {
+      projectId: "proj",
+      runId: "run_persist",
+      revision: 1,
+      nodeId: "A",
+      attemptId: "att_run_persist_A_1",
+      sessionId: "member_A",
+      kind: "permit",
+      connectionEpoch: 1,
+      nativeId: "42",
+    };
+    revisions.registerPermission("run_persist", refA, "att_run_persist_A_1");
+    revisions.proposeRevision(
+      "run_persist",
+      { nodeIds: ["A"], acceptance: { A: ["重启后的新验收"] }, reason: "重启前修正" },
+      "lead",
+    );
+    const file = pathMod.join(dir, "revision-state.json");
+    await revisions.saveRevisionState(file);
+    assert.equal(await revisions.loadRevisionState(pathMod.join(dir, "missing.json")), false);
+
+    revisions.resetRuns();
+    assert.equal(await revisions.loadRevisionState(file), true);
+    const restored = revisions.getRun("run_persist");
+    assert.equal(restored.revision, 1);
+    assert.equal(restored.pendingPermissions.length, 1);
+    assert.equal(revisions.isPermissionAuthorized("run_persist", refA), true);
+    // 待处理提案也恢复：重启后仍可按原版本激活。
+    const activation = revisions.activateRevision("run_persist", 1);
+    assert.equal(activation.revision, 2);
+    assert.equal(activation.stalePermissions, 1);
+    assert.equal(revisions.isPermissionAuthorized("run_persist", refA), false);
+    assert.deepEqual(
+      revisions.getRun("run_persist").graph.nodes.find((node) => node.id === "A").acceptance,
+      ["重启后的新验收"],
+    );
+
+    const before = revisions.exportRevisionState();
+    assert.throws(
+      () => revisions.restoreRevisionState({ version: 1, runs: [{ runId: "bad" }], proposals: {} }),
+      (error) => error.code === "ERR_REVISION_STATE_INVALID",
+    );
+    assert.throws(
+      () => revisions.restoreRevisionState({ version: 2, runs: [], proposals: {} }),
+      (error) => error.code === "ERR_REVISION_STATE_INVALID",
+    );
+    assert.deepEqual(revisions.exportRevisionState(), before);
+  } finally {
+    revisions.resetRuns();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
