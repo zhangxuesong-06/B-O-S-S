@@ -44,6 +44,10 @@ import {
   previewSoloChanges,
   type SoloPreview,
 } from "../workspace/solo-delivery.js";
+import {
+  artifactsFromPreview,
+  previewArtifact,
+} from "../workspace/artifact-preview.js";
 import type { ViewState } from "../ui/transcript.js";
 import {
   confirm,
@@ -1616,6 +1620,41 @@ export async function deliverRun(
 }
 
 /**
+ * 按运行登记的真实产物输出受限只读预览（B8 `artifact.preview`）。
+ *
+ * 只读取交付预览登记的候选内容与当前基线，不执行命令、不写文件；候选
+ * 哈希与登记不一致时拒绝，二进制只给摘要，文本差异限制在 32000 字符内。
+ */
+export async function artifactPreview(
+  state: ProjectState,
+  runId: string,
+  artifactId: string,
+): Promise<Record<string, unknown>> {
+  const run = state.runs[runId];
+  if (!run) throw new Error(`unknown run: ${runId}`);
+  const artifact = (run.artifacts ?? []).find((item) => item.artifactId === artifactId);
+  if (!artifact) {
+    throw new Error(`unknown artifact: ${artifactId} is not registered for run ${runId}`);
+  }
+  if (!run.delivery?.previewPath) {
+    throw new Error(`run ${runId} has no delivery preview to inspect`);
+  }
+  let preview: SoloPreview;
+  try {
+    preview = JSON.parse(
+      await readFile(run.delivery.previewPath, "utf8"),
+    ) as SoloPreview;
+  } catch (error) {
+    throw new Error(
+      `artifact.preview cannot read delivery preview for run ${runId}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  return { ...(await previewArtifact({ runId, preview, artifact })), deliveryStatus: run.delivery.status };
+}
+
+/**
  * 多节点真实运行：Lead 只读分析，成员各建尝试副本，宿主组合并跑测试。
  * 测试失败时退回实现节点重跑一次；交付仍等用户批准。
  */
@@ -1825,6 +1864,32 @@ async function runGraphTask(
         ? { detail: "等待用户批准后写回" }
         : { applied: 0, detail: "没有需要交付的差异" }),
     };
+    // 真实预览登记产物；多节点组合预览按节点 changed 归属，无法归属时落到
+    // 写岗位节点（不编造只读节点产物）。
+    const owners = new Map<string, string>();
+    for (const nodeResult of result.nodes) {
+      for (const changed of nodeResult.changed) {
+        const relative = changed.replace(/\\/g, "/");
+        if (!owners.has(relative)) owners.set(relative, nodeResult.nodeId);
+      }
+    }
+    const writerNodes = graph.nodes.filter(
+      (candidate) => run.bindings?.[candidate.id] && !isReadOnlyNode(candidate),
+    );
+    const fallbackWriter = writerNodes[writerNodes.length - 1] ?? graph.nodes[0];
+    run.artifacts = artifactsFromPreview(
+      runId,
+      result.preview,
+      (relative) => {
+        const nodeId = owners.get(relative) ?? fallbackWriter?.id ?? graph.nodes[0]?.id ?? "";
+        const binding = run.bindings?.[nodeId];
+        return {
+          nodeId,
+          attemptId: binding?.attemptId ?? `att_${nodeId}_${graph.revision}`,
+        };
+      },
+      run.status === "completed",
+    );
   } else {
     run.delivery = {
       previewPath: "",
@@ -1833,6 +1898,7 @@ async function runGraphTask(
       status: "blocked",
       detail: result.reason ?? "no deliverable",
     };
+    run.artifacts = [];
   }
   await saveProjectState(state);
 
@@ -2037,6 +2103,15 @@ async function runSelectedAgent(
         : { applied: 0, detail: "没有需要交付的差异" }),
   };
   run.fenceEvidence = result.fenceEvidence;
+  run.artifacts = artifactsFromPreview(
+    runId,
+    preview,
+    () => ({
+      nodeId: node.id,
+      attemptId: run.bindings?.[node.id]?.attemptId ?? attemptId,
+    }),
+    completable,
+  );
   await saveProjectState(state);
 
   return {

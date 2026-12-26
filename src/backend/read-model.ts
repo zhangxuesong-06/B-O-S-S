@@ -174,7 +174,7 @@ export function buildSnapshot(input: SnapshotInput): BackendSnapshot {
       : [],
     terminals,
     requests: selected ? requestsOf(selected, panes) : [],
-    artifacts: [],
+    artifacts: selected ? artifactsOf(selected) : [],
     delivery: selected ? deliveryOf(selected, input.deliveryItems ?? []) : null,
     audit: { denials: 0, decisions: 0, stops: null },
     receipts: input.receipts ?? [],
@@ -431,6 +431,16 @@ const verificationOf = (
     attempts: run.verification.attempts,
   };
 };
+
+const artifactsOf = (run: ProjectRunState): ArtifactSnapshot[] =>
+  (run.artifacts ?? []).map((artifact) => ({
+    artifactId: artifact.artifactId,
+    nodeId: artifact.nodeId,
+    attemptId: artifact.attemptId,
+    path: artifact.path,
+    sha256: artifact.sha256,
+    verified: artifact.verified,
+  }));
 
 const listItemOf = (run: ProjectRunState): RunListItem => ({
   runId: run.runId,
@@ -738,7 +748,9 @@ const nodesOf = (
         .filter((edge) => edge.to === node.nodeId && edge.kind === "depends_on")
         .map((edge) => edge.from),
       attemptIds: attemptIdsOf(run, node.nodeId, nodePanes),
-      artifactIds: [],
+      artifactIds: (run.artifacts ?? [])
+        .filter((artifact) => artifact.nodeId === node.nodeId)
+        .map((artifact) => artifact.artifactId),
       paneIds: nodePanes.map((pane) => pane.paneId),
       readScopes: node.readScopes,
       writeScopes: node.writeScopes,

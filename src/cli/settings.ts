@@ -62,6 +62,18 @@ export interface ProjectRunState {
   /** 本次尝试实际生效的围栏证据，交付回执据此标注来源。 */
   fenceEvidence?: string[];
   /**
+   * 本次运行真实登记的文件产物（从交付预览派生，不凭空编造）。
+   * 只保存快照/预览需要的定位与哈希，不保存文件内容。
+   */
+  artifacts?: Array<{
+    artifactId: string;
+    nodeId: string;
+    attemptId: string;
+    path: string;
+    sha256: string;
+    verified: boolean;
+  }>;
+  /**
    * 每个节点的真实结局，按发生顺序。
    *
    * 与窗格状态分开记：`UiPane.status` 只有五档（`done` / `running` /
