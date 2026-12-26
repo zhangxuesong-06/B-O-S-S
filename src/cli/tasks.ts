@@ -870,6 +870,8 @@ export interface RunTaskOptions {
   /** 原生适配器会话启动/结束（P0 路线 A：宿主托管原生 TUI 窗格）。 */
   onSession?: (session: RuntimeSession) => void | Promise<void>;
   onSessionEnd?: (session: RuntimeSession) => void | Promise<void>;
+  /** 活跃成员会话控制句柄（member.send / input.enable / revoke）。 */
+  onMemberControl?: Parameters<typeof runSoloAgent>[0]["onMemberControl"];
   /**
    * 登记某个节点的中止控制器。
    *
@@ -1925,6 +1927,7 @@ async function runGraphTask(
     ...(options.onView ? { onView: options.onView } : {}),
     ...(options.onSession ? { onSession: options.onSession } : {}),
     ...(options.onSessionEnd ? { onSessionEnd: options.onSessionEnd } : {}),
+    ...(options.onMemberControl ? { onMemberControl: options.onMemberControl } : {}),
     permissionPreflight: async (node, agent) => {
       const binding = bindings[node.id];
       if (!binding) {
@@ -2163,8 +2166,8 @@ async function runSelectedAgent(
         ),
       onView: (view) => {
         latestView = view;
-        saveSoloView(runRoot, view).catch(() => {});
         void options.onView?.(view);
+        return saveSoloView(runRoot, view).catch(() => {});
       },
       onPending: async (pending) => {
         // 待决状态对外可见前，先把当前视图帧写实：第二个观察者看到请求时，
@@ -2184,6 +2187,7 @@ async function runSelectedAgent(
       ...(options.portFactory ? { portFactory: options.portFactory } : {}),
       ...(options.onSession ? { onSession: options.onSession } : {}),
       ...(options.onSessionEnd ? { onSessionEnd: options.onSessionEnd } : {}),
+      ...(options.onMemberControl ? { onMemberControl: options.onMemberControl } : {}),
     });
   } finally {
     options.onAbort?.(node.id, null, attemptId);

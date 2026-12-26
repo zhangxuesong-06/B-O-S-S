@@ -26,8 +26,10 @@ import { commandPort } from "../adapters/command.js";
 import { openCodeServerPort } from "../adapters/opencode-server.js";
 import { codexServerPort } from "../adapters/codex-server.js";
 import type {
+  DeliveryReceipt,
   LaunchConfig,
   RequestRef,
+  Route,
   RuntimePort,
   RuntimeSession,
 } from "../core/contracts.js";
@@ -62,6 +64,20 @@ export interface SoloPending {
   request: RequestRef;
   text: string;
   command: string | null;
+}
+
+/**
+ * 活着的结构化成员会话控制句柄。
+ *
+ * 只有运行进程持有真实 RuntimeSession/port 时才产出；跨进程观察者拿不到，
+ * 因此 member.* 控制命令不会凭空成功。输入默认关闭，开启后才允许发送普通消息。
+ */
+export interface LiveMemberControl {
+  route: Route;
+  sessionId: string;
+  inputEnabled: () => boolean;
+  sendMessage: (text: string) => Promise<DeliveryReceipt>;
+  setInputEnabled: (enabled: boolean) => Promise<void>;
 }
 
 /** 独立会话运行默认的尝试 / 会话标识（真实运行由调用方传入）。 */
@@ -126,10 +142,12 @@ export interface SoloRunOptions {
   /** 用户对该权限请求的决定；由 CLI 从决定文件读出。 */
   decide: (pending: SoloPending) => Promise<"approve" | "deny">;
   onPending?: (pending: SoloPending[]) => void | Promise<void>;
-  onView?: (view: ViewState) => void;
+  onView?: (view: ViewState) => void | Promise<void>;
   /** 原生同会话适配器启动/结束时通知宿主（P0 路线 A）。 */
   onSession?: (session: RuntimeSession) => void | Promise<void>;
   onSessionEnd?: (session: RuntimeSession) => void | Promise<void>;
+  /** 活跃成员会话句柄（供运行中的 member.send / input.enable / revoke）。 */
+  onMemberControl?: (control: LiveMemberControl) => void | Promise<void>;
   /** 事件流里等不到下一件事时的上限。 */
   timeoutMs?: number;
   portFactory?: (config: LaunchConfig) => RuntimePort;
@@ -497,6 +515,41 @@ export async function runSoloAgent(
   } catch (error) {
     entries(`原生会话窗格未启动：${error instanceof Error ? error.message : String(error)}`, "result", "host");
   }
+  let inputEnabled = false;
+  const syncInputPane = (): ViewState => {
+    view = {
+      ...view,
+      revision: view.revision + 1,
+      panes: view.panes.map((item) =>
+        item.id === pane.id ? { ...item, inputEnabled } : item,
+      ),
+    };
+    return view;
+  };
+  if (options.onMemberControl) {
+    try {
+      await options.onMemberControl({
+        route,
+        sessionId,
+        inputEnabled: () => inputEnabled,
+        sendMessage: async (text) => {
+          if (!inputEnabled) throw new Error("member input is disabled for this attempt");
+          return port.send(session, { kind: "message", sessionId, text });
+        },
+        setInputEnabled: async (enabled) => {
+          inputEnabled = Boolean(enabled);
+          syncInputPane();
+          await options.onView?.(view);
+        },
+      });
+    } catch (error) {
+      entries(
+        `成员控制句柄登记失败：${error instanceof Error ? error.message : String(error)}`,
+        "result",
+        "host",
+      );
+    }
+  }
   const pending: SoloPending[] = [];
   let finalText = "";
   let sendOutcome: "done" | { error: string } | null = null;
@@ -764,6 +817,15 @@ export async function runSoloAgent(
     const collected = await port.collect(session);
     collectedFinal = collected.finalText;
   } finally {
+    if (inputEnabled) {
+      inputEnabled = false;
+      syncInputPane();
+      try {
+        await options.onView?.(view);
+      } catch {
+        // 收尾视图写失败不改变运行结果。
+      }
+    }
     try {
       await port.stop(session);
     } catch {
