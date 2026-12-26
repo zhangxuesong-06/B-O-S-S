@@ -5,6 +5,9 @@
  * 使用新 revision；未受影响节点继续。只有当前 Lead 能提案。
  */
 
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+
 import type { RequestRef } from "../core/contracts.js";
 import { requestKey } from "../core/validate.js";
 import type { TaskGraph } from "../planning/graph.js";
@@ -257,7 +260,128 @@ export function isPermissionAuthorized(
   );
 }
 
+/** 可持久化的修订状态快照（跨进程恢复用）。 */
+export interface RevisionStateSnapshot {
+  version: 1;
+  runs: RunState[];
+  proposals: Record<string, RevisionChange>;
+}
+
+/** 深拷贝当前运行修订状态；不含任何进程内句柄。 */
+export function exportRevisionState(): RevisionStateSnapshot {
+  return {
+    version: 1,
+    runs: JSON.parse(JSON.stringify([...runs.values()])) as RunState[],
+    proposals: JSON.parse(
+      JSON.stringify(Object.fromEntries(proposalChanges.entries())),
+    ) as Record<string, RevisionChange>,
+  };
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * 从持久快照恢复修订状态（新进程/重启后重建当前尝试、待决许可与提案）。
+ *
+ * 校验失败抛出 ERR_REVISION_STATE_INVALID，且不改动当前内存状态。
+ */
+export function restoreRevisionState(raw: unknown): void {
+  if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.runs)) {
+    throw new RevisionError(
+      "ERR_REVISION_STATE_INVALID",
+      "revision state must be { version: 1, runs: [], proposals: {} }",
+    );
+  }
+  if (!isRecord(raw.proposals)) {
+    throw new RevisionError(
+      "ERR_REVISION_STATE_INVALID",
+      "revision state proposals must be an object",
+    );
+  }
+  const restoredRuns = new Map<string, RunState>();
+  for (const [index, item] of raw.runs.entries()) {
+    if (!isRecord(item) || typeof item.runId !== "string" || !item.runId) {
+      throw new RevisionError(
+        "ERR_REVISION_STATE_INVALID",
+        `revision state runs[${index}].runId must be non-empty`,
+      );
+    }
+    if (!isRecord(item.graph) || !Array.isArray(item.graph.nodes)) {
+      throw new RevisionError(
+        "ERR_REVISION_STATE_INVALID",
+        `revision state runs[${index}].graph is invalid`,
+      );
+    }
+    if (!Array.isArray(item.attempts) || !Array.isArray(item.pendingPermissions)) {
+      throw new RevisionError(
+        "ERR_REVISION_STATE_INVALID",
+        `revision state runs[${index}] must contain attempts and pendingPermissions arrays`,
+      );
+    }
+    if (!isRecord(item.lead) || typeof item.lead.configId !== "string") {
+      throw new RevisionError(
+        "ERR_REVISION_STATE_INVALID",
+        `revision state runs[${index}].lead is invalid`,
+      );
+    }
+    if (restoredRuns.has(item.runId)) {
+      throw new RevisionError(
+        "ERR_REVISION_STATE_INVALID",
+        `duplicate runId in revision state: ${item.runId}`,
+      );
+    }
+    restoredRuns.set(item.runId, JSON.parse(JSON.stringify(item)) as RunState);
+  }
+  const restoredProposals = new Map<string, RevisionChange>();
+  for (const [runId, change] of Object.entries(raw.proposals)) {
+    if (!isRecord(change) || !Array.isArray(change.nodeIds)) {
+      throw new RevisionError(
+        "ERR_REVISION_STATE_INVALID",
+        `revision state proposal for ${runId} is invalid`,
+      );
+    }
+    restoredProposals.set(
+      runId,
+      JSON.parse(JSON.stringify(change)) as RevisionChange,
+    );
+  }
+  runs.clear();
+  proposalChanges.clear();
+  for (const [runId, run] of restoredRuns) runs.set(runId, run);
+  for (const [runId, change] of restoredProposals) {
+    proposalChanges.set(runId, change);
+  }
+}
+
+/** 将当前修订状态以 JSON 写入文件；供跨进程重启恢复。 */
+export async function saveRevisionState(file: string): Promise<void> {
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, `${JSON.stringify(exportRevisionState(), null, 2)}
+`, "utf8");
+}
+
+/** 从文件装载修订状态；文件不存在返回 false 并保持现有状态不变。 */
+export async function loadRevisionState(file: string): Promise<boolean> {
+  let text: string;
+  try {
+    text = await readFile(file, "utf8");
+  } catch (error) {
+    if (
+      error !== null &&
+      typeof error === "object" &&
+      (error as { code?: unknown }).code === "ENOENT"
+    ) {
+      return false;
+    }
+    throw error;
+  }
+  restoreRevisionState(JSON.parse(text));
+  return true;
+}
+
 /** 仅测试使用：清空运行状态。 */
 export function resetRuns(): void {
   runs.clear();
+  proposalChanges.clear();
 }

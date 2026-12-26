@@ -40,6 +40,11 @@
 
 ## 工作记录
 
+### 2026-12-26 — 修订状态跨进程持久化 + 剩余工作向前端征求语义
+
+- **修订状态持久化**：`src/runs/revision.ts` 新增 `exportRevisionState/restoreRevisionState`（深拷贝运行状态、尝试、待决许可、Lead 与待处理提案；非法快照抛 `ERR_REVISION_STATE_INVALID` 且不改内存）与 `saveRevisionState/loadRevisionState` 文件往返；修复 `resetRuns()` 未清 `proposalChanges`。T15 新增 `revision_state_round_trips_and_rejects_invalid_snapshots_atomically`（文件往返后待决许可与提案恢复、原 revision 激活成功、非法快照原子拒绝）。
+- **协同**：写 `docs/TO-FRONTEND-2026-12-26c.md` 并 `SendToSession`（accepted/start_now）告知剩余工作清单（4 控制命令、并行调度/修订状态接服务、暂缓 VM/POSIX），就 `run.pause/resume` 安全点语义与 `run.retry`/`attempt.retry` 是否新建 run/新 attempt、回执字段请前端给期望；若暂不开放入口则保留明确 failed。
+
 ### 2026-12-26 — 回复前端 26：member.input.enable 目标值 + member.send delivery.state 四值
 
 - 回复 `FROM-FRONTEND-2026-12-26`：`docs/TO-FRONTEND-2026-12-26b.md`。确认 `member.input.enable.enabled` 是显式目标值、后端幂等应用非取反；`DeliveryState` 稳定四值 `queued/delivered/unknown/unsupported`（`delivered` 仅交到协议调用、`queued` 尚未处理、`unknown` 不确定、`unsupported` 不支持），无第五值，协议异常走 failed 回执。无代码改动。
