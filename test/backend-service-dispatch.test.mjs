@@ -112,7 +112,6 @@ test("every_command_name_is_either_implemented_or_explicitly_not", () => {
     "member.send",
     "member.input.enable",
     "member.revoke",
-    "verification.run",
   ]);
 });
 
