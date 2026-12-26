@@ -78,6 +78,15 @@ export interface PaneControlContext {
   canSendMember: boolean;
 }
 
+/** 当前运行；判整轮重试能不能给入口要用它。 */
+export interface RunControlContext {
+  runId: string;
+  /** 运行状态；只有已结束的才允许整轮重试。 */
+  status: string;
+  /** 整轮重试入口是否可给（后端 2026-12-26d：仅 failed/blocked/cancelled/completed）。 */
+  retryable: boolean;
+}
+
 /** 控制器对外暴露的动作；`watchTui` 照着执行。 */
 export type InputEffect =
   | { type: "quit" }
@@ -95,6 +104,8 @@ export type InputEffect =
   | { type: "paneRevoke"; paneId: string }
   | { type: "memberInputToggle"; paneId: string }
   | { type: "memberSend"; paneId: string; text: string }
+  /** 整轮重试：新建 runId 跑同一确认图，旧运行保留（后端 2026-12-26d）。 */
+  | { type: "runRetry"; runId: string }
   | { type: "selectApproval"; delta: number }
   | { type: "activateApproval"; approval: ApprovalView | null }
   /** 管理区的决定：按完整引用发出，命令由调用方构造。 */
@@ -269,6 +280,7 @@ export function handleKey(
     paneEntryCount: number;
     terminal?: TerminalContext | null;
     pane?: PaneControlContext | null;
+    run?: RunControlContext | null;
   },
 ): { effects: InputEffect[]; state: InputState } {
   const next: InputState = { ...state };
@@ -386,6 +398,22 @@ export function handleKey(
     if (hit.text === "j" || hit.text === "k") {
       const delta = hit.text === "j" ? 1 : -1;
       return { effects: scrollEffects(state, delta, context), state: next };
+    }
+    // 整轮重试（后端 2026-12-26d）：只有已结束的运行允许；活跃运行只给提示，
+    // 不发命令——后端会拒 `ERR_RUN_STILL_RUNNING`，不让用户点了才知道。
+    const run = context.run ?? null;
+    if (run && hit.text === "R") {
+      if (!run.retryable) {
+        effects.push({
+          type: "notice",
+          lines: [`运行 ${run.runId} 还在进行（${run.status}）：先等它结束，或取消后再重试`],
+        });
+        effects.push({ type: "redraw" });
+        return { effects, state: next };
+      }
+      effects.push({ type: "runRetry", runId: run.runId });
+      effects.push({ type: "redraw" });
+      return { effects, state: next };
     }
     // 管理区焦点下的决定键：y 批准、n 拒绝、a 回答。
     // 只在选中了一条待办时生效；窗格焦点下按这些键不是决定。

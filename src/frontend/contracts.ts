@@ -119,7 +119,7 @@ export type ClientCommand =
       awaitDecisions?: boolean;
       commandId?: string;
     }
-  | { type: "run.pause" | "run.resume" | "run.cancel"; runId: string; commandId?: string }
+  | { type: "run.pause" | "run.resume" | "run.cancel" | "run.retry"; runId: string; commandId?: string }
   | { type: "request.approve" | "request.deny"; runId: string; request: RequestRef; commandId?: string }
   | { type: "request.answer"; runId: string; request: RequestRef; text: string; commandId?: string }
   // attempt.stop 不需要窗格：运行 + 节点 + 尝试已唯一定位它。给了 paneId 仍会被
@@ -330,6 +330,7 @@ export function assertCommandRoutable(command: ClientCommand): void {
     case "run.pause":
     case "run.resume":
     case "run.cancel":
+    case "run.retry":
       requireText(type, "runId", command.runId);
       return;
     case "run.start":

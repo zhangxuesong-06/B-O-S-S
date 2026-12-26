@@ -8028,3 +8028,118 @@ test("dashboard_says_paused_without_hiding_answerable_requests", async () => {
     label: "已暂停",
   });
 });
+
+test("run_retry_is_offered_only_for_finished_runs", async () => {
+  // 后端 2026-12-26d：活跃运行重试会被 ERR_RUN_STILL_RUNNING 拒，入口先按状态挡掉。
+  const { handleKey, initialInputState } = await import("../dist/cli/dashboard-input.js");
+  const base = {
+    focus: "transcript",
+    activePaneId: "pane_impl",
+    approvals: [],
+    paneEntryCount: 0,
+  };
+  const finished = { runId: "run_1", status: "failed", retryable: true };
+  const active = { runId: "run_1", status: "running", retryable: false };
+
+  const allowed = handleKey(initialInputState(), "R", { ...base, run: finished });
+  const denied = handleKey(initialInputState(), "R", { ...base, run: active });
+  const noRun = handleKey(initialInputState(), "R", base);
+
+  assert.deepEqual(
+    {
+      allowed: allowed.effects,
+      deniedFirst: denied.effects[0]?.type ?? null,
+      deniedSendsRetry: denied.effects.some((effect) => effect.type === "runRetry"),
+      noRunEffects: noRun.effects,
+    },
+    {
+      allowed: [{ type: "runRetry", runId: "run_1" }, { type: "redraw" }],
+      deniedFirst: "notice",
+      deniedSendsRetry: false,
+      noRunEffects: [],
+    },
+  );
+});
+
+test("run_retry_feedback_names_the_new_run_and_says_the_window_stays", async () => {
+  // 新 runId 必须说清，且不能假装窗口已经跟过去（事件订阅按 runId 建立）。
+  const { describeRunRetry } = await import("../dist/ui/run-retry-feedback.js");
+  const receipt = (over = {}) => ({
+    commandId: "c1",
+    type: "run.retry",
+    acceptedAt: "2026-01-01T00:00:00.000Z",
+    completedAt: "2026-01-01T00:00:01.000Z",
+    status: "completed",
+    detail: null,
+    code: null,
+    result: null,
+    ...over,
+  });
+
+  assert.deepEqual(
+    {
+      noCommand: describeRunRetry("run_1", null, "当前来源不支持"),
+      stillRunning: describeRunRetry(
+        "run_1",
+        receipt({ status: "failed", code: "ERR_RUN_STILL_RUNNING", detail: "run is active" }),
+      ),
+      unavailable: describeRunRetry(
+        "run_1",
+        receipt({ status: "rejected", code: "ERR_RUN_CONTROL_UNAVAILABLE" }),
+      ),
+      unknown: describeRunRetry("run_1", receipt({ status: "unknown", detail: "transport closed" })),
+      created: describeRunRetry(
+        "run_1",
+        receipt({ result: { runId: "run_2", sourceRunId: "run_1", graphId: "tg_1", revision: 3 } }),
+      ),
+      missingRunId: describeRunRetry("run_1", receipt({ result: { sourceRunId: "run_1" } })),
+    },
+    {
+      noCommand: ["重试运行 run_1 没有发出命令：当前来源不支持"],
+      stillRunning: ["重试运行 run_1 被拒：运行还在进行。先等它结束，或取消后再重试。"],
+      unavailable: ["重试运行 run_1 不可用：运行由另一个进程持有，本窗口没有控制通道。"],
+      unknown: [
+        "重试运行 run_1 的结果未知：后端是否已新建运行无法确认（transport closed）。",
+        "不要直接重试：先用同一 commandId 重放核验回执。",
+      ],
+      created: [
+        "重试运行 run_1 已受理：新建运行 run_2（同一图 tg_1 版本 3）",
+        "旧运行与它的交付原样保留；本窗口仍显示旧运行——用 `run watch <新 runId>` 打开新运行。",
+      ],
+      missingRunId: [
+        "重试运行 run_1 已受理，但回执没有给出新运行标识。",
+        "旧运行与它的交付原样保留；本窗口仍显示旧运行——用 `run watch <新 runId>` 打开新运行。",
+      ],
+    },
+  );
+});
+
+test("the_tui_retries_a_finished_run_and_refuses_an_active_one", async () => {
+  // 端到端：已结束的运行按 R 发 run.retry；活跃运行按 R 不发命令。
+  const finished = snapshotFixture({
+    lastSeq: 0,
+    run: { ...runHeader(), status: "failed", ownerReachable: true },
+  });
+  const active = snapshotFixture({
+    lastSeq: 0,
+    run: { ...runHeader(), status: "running", ownerReachable: true },
+  });
+
+  const retried = await runTuiKeys(finished, [
+    { key: "R", until: (ctx) => ctx.transport.calls.execute.some((e) => e.type === "run.retry") },
+  ]);
+  const refused = await runTuiKeys(active, [
+    { key: "R", until: (ctx) => ctx.painted().includes("还在进行") },
+    { key: "q", settle: 150 },
+  ]);
+
+  const payload = retried.all.find((entry) => entry.type === "run.retry")?.payload ?? null;
+  assert.deepEqual(
+    {
+      retriedTypes: retried.types,
+      runId: payload?.runId ?? null,
+      refusedTypes: refused.types,
+    },
+    { retriedTypes: ["run.retry"], runId: "run_1", refusedTypes: [] },
+  );
+});

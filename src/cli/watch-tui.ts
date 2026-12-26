@@ -21,6 +21,7 @@ import { describeDecision } from "../ui/decision-feedback.js";
 import { describeMemberAction } from "../ui/member-feedback.js";
 import { canRequestStop, describeStop } from "../ui/stop-feedback.js";
 import { describeResize, describeTerminal, isCleanInput } from "../ui/terminal-feedback.js";
+import { describeRunRetry } from "../ui/run-retry-feedback.js";
 import {
   fitColumns,
   lineWidth as lineWidthOf,
@@ -63,6 +64,12 @@ export interface ViewSource {
    * 不会产生这种效果。
    */
   terminal?(paneId: string, action: TerminalAction): Promise<ClientReceipt[]>;
+  /**
+   * 整轮重试（`run.retry`）：新建 runId 跑同一确认图，旧运行保留。
+   *
+   * 只对已结束的运行调用；观察器**不**自动切到新运行（事件订阅按 runId 建立）。
+   */
+  retryRun?(runId: string): Promise<ClientReceipt[]>;
 }
 
 /** 文件来源：读不到（运行尚未写出第一帧）时返回 null。 */
@@ -109,6 +116,9 @@ export function clientViewSource(client: FrontendClient, runId: string): ViewSou
     },
     terminal(paneId: string, action: TerminalAction): Promise<ClientReceipt[]> {
       return client.terminal(paneId, action);
+    },
+    async retryRun(runId: string): Promise<ClientReceipt[]> {
+      return [await client.send({ type: "run.retry", runId })];
     },
     close(): void {
       // 客户端的生命周期由创建它的一方负责；这里不关闭它。
@@ -228,6 +238,16 @@ export function snapshotViewSource(client: FrontendClient, runId: string): ViewS
       // 终端动作同样不改本地浏览状态；重载后由 apply 恢复。
       if (last) capture(last);
       const receipts = await client.terminal(paneId, action);
+      if (last) {
+        capture(client.view);
+        last = apply(client.view);
+      }
+      return receipts;
+    },
+    async retryRun(runId: string): Promise<ClientReceipt[]> {
+      // 整轮重试不改本地浏览状态；观察器仍看旧运行。
+      if (last) capture(last);
+      const receipts = [await client.send({ type: "run.retry", runId })];
       if (last) {
         capture(client.view);
         last = apply(client.view);
@@ -375,6 +395,16 @@ export async function watchTui(
   const clampSize = (value: number): number =>
     Math.min(1000, Math.max(1, Math.floor(value)));
   /**
+   * 运行级控制：整轮重试只对已结束的运行开放（后端 2026-12-26d：活跃运行会被
+   * `ERR_RUN_STILL_RUNNING` 拒），所以入口先按状态挡掉。
+   */
+  const runControlContext = () => {
+    const run = lastRun;
+    if (!run) return null;
+    const retryable = ["failed", "blocked", "cancelled", "completed"].includes(run.status);
+    return { runId: run.runId, status: run.status, retryable };
+  };
+  /**
    * 成员控制上下文：只有当前窗格是结构化成员时才有。
    *
    * 判据与 `managementCommands` 对齐——不满足就不给入口，避免"点了却没发命令"。
@@ -435,6 +465,7 @@ export async function watchTui(
       paneEntryCount: lastEntryCount,
       terminal: terminalContext(),
       pane: paneControlContext(),
+      run: runControlContext(),
     };
     const result = handleKey(inputState, text, context);
     inputState = result.state;
@@ -447,6 +478,25 @@ export async function watchTui(
           feedback = effect.lines;
           redraw = true;
           break;
+        case "runRetry": {
+          const runId = effect.runId;
+          void (async () => {
+            try {
+              const receipts = (await view.retryRun?.(runId)) ?? [];
+              feedback = describeRunRetry(
+                runId,
+                receipts[0] ?? null,
+                receipts.length === 0 ? "当前视图来源不支持整轮重试" : undefined,
+              );
+            } catch (error) {
+              feedback = [
+                `重试运行 ${runId} 没有发出去：${error instanceof Error ? error.message : String(error)}`,
+              ];
+            }
+            redraw = true;
+          })();
+          break;
+        }
         case "paneStop": {
           const paneId = effect.paneId;
           void (async () => {
@@ -717,10 +767,12 @@ export async function watchTui(
         }
       }
       const paneControl = paneControlContext();
+      const runControl = runControlContext();
       const browseHint =
         "Tab 切焦点  方向键翻阅  / 搜索  y 批准  n 拒绝  a 回答  q 退出" +
         (terminal?.operable ? "  t 接管  T 释放  i 原生输入" : "") +
-        (paneControl ? "  s 停止  x 撤销  m 成员输入  M 发消息" : "");
+        (paneControl ? "  s 停止  x 撤销  m 成员输入  M 发消息" : "") +
+        (runControl?.retryable ? "  R 整轮重试" : "");
       const hint =
         inputState.mode === "search"
           ? `搜索：${marked}（Enter 确认，Esc 取消）`
