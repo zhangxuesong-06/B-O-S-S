@@ -5,8 +5,11 @@
  * 观察器、跨进程或已结束的尝试没有句柄，回执是 `failed`（`no live member
  * session for node ...`）——不能当成功显示。
  *
- * `member.send` 的 `delivery.state` 由适配器如实给出：`delivered` 只表示交到协议
- * 调用，**不代表成员执行完成或已读**；这里照实说，不升级成"已送达"。
+ * `member.send` 的 `delivery.state` 由适配器如实给出（后端 2026-12-26b 确认只有四个
+ * 稳定值）：`delivered` 只表示交到协议调用，**不代表成员执行完成或已读**；
+ * `queued` 是已进入队列、尚未执行；`unknown` 是结果不确定、**不应盲目重发**；
+ * `unsupported` 是当前适配器不支持、未送达。这里照实说，不升级成"已送达"。
+ * `member.input.enable` 的 `enabled` 是显式目标值，后端幂等设为该值、不自行翻转。
  */
 
 import type { ClientReceipt } from "../frontend/contracts.js";
@@ -21,9 +24,9 @@ const WORD: Record<MemberActionKind, string> = {
 
 const DELIVERY_WORD: Record<string, string> = {
   delivered: "已交到协议调用",
-  queued: "已排队",
-  unknown: "结果未知",
-  unsupported: "适配器不支持",
+  queued: "已排队，尚未执行",
+  unknown: "投递结果不确定，不要盲目重发",
+  unsupported: "当前适配器不支持，未送达",
 };
 
 const asRecord = (value: unknown): Record<string, unknown> | null =>
@@ -95,8 +98,13 @@ export function describeMemberAction(
 
   const delivery = asRecord(result?.delivery);
   const state = typeof delivery?.state === "string" ? delivery.state : null;
-  return [
-    `${head}已受理：${state ? (DELIVERY_WORD[state] ?? state) : "投递状态未报告"}。`,
-    "交到协议调用不代表成员已经执行或已读；结果以后续运行状态为准。",
+  const reason = typeof delivery?.detail === "string" && delivery.detail ? `（${delivery.detail}）` : "";
+  const lines = [
+    `${head}已受理：${state ? (DELIVERY_WORD[state] ?? state) : "投递状态未报告"}${reason}。`,
   ];
+  // 只有"交到协议调用"这句需要提醒：queued / unknown / unsupported 各自的措辞已经说清。
+  if (state === "delivered" || state === null) {
+    lines.push("交到协议调用不代表成员已经执行或已读；结果以后续运行状态为准。");
+  }
+  return lines;
 }

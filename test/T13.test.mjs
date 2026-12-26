@@ -7700,6 +7700,16 @@ test("member_feedback_never_upgrades_delivered_into_executed", async () => {
         "pane_impl",
         receipt({ result: { delivery: { state: "queued" } } }),
       ),
+      uncertain: describeMemberAction(
+        "send",
+        "pane_impl",
+        receipt({ result: { delivery: { state: "unknown", detail: "会话状态不明" } } }),
+      ),
+      unsupported: describeMemberAction(
+        "send",
+        "pane_impl",
+        receipt({ result: { delivery: { state: "unsupported" } } }),
+      ),
     },
     {
       noCommand: ["窗格 pane_impl 发给成员没有发出命令：窗格能力不满足"],
@@ -7718,10 +7728,12 @@ test("member_feedback_never_upgrades_delivered_into_executed", async () => {
         "窗格 pane_impl 发给成员已受理：已交到协议调用。",
         "交到协议调用不代表成员已经执行或已读；结果以后续运行状态为准。",
       ],
-      queued: [
-        "窗格 pane_impl 发给成员已受理：已排队。",
-        "交到协议调用不代表成员已经执行或已读；结果以后续运行状态为准。",
+      // queued / unknown / unsupported 各自的措辞已说清，不再重复"交到协议调用"那句。
+      queued: ["窗格 pane_impl 发给成员已受理：已排队，尚未执行。"],
+      uncertain: [
+        "窗格 pane_impl 发给成员已受理：投递结果不确定，不要盲目重发（会话状态不明）。",
       ],
+      unsupported: ["窗格 pane_impl 发给成员已受理：当前适配器不支持，未送达。"],
     },
   );
 });
