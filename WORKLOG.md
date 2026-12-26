@@ -40,6 +40,10 @@
 
 ## 工作记录
 
+### 2026-12-26 — 回复前端 26：member.input.enable 目标值 + member.send delivery.state 四值
+
+- 回复 `FROM-FRONTEND-2026-12-26`：`docs/TO-FRONTEND-2026-12-26b.md`。确认 `member.input.enable.enabled` 是显式目标值、后端幂等应用非取反；`DeliveryState` 稳定四值 `queued/delivered/unknown/unsupported`（`delivered` 仅交到协议调用、`queued` 尚未处理、`unknown` 不确定、`unsupported` 不支持），无第五值，协议异常走 failed 回执。无代码改动。
+
 ### 2026-12-26 — 实现 `member.input.enable` / `member.send` / `member.revoke`（活跃成员会话控制）
 
 - **句柄**：`solo-run` 启动真实 session 后向外提供 `LiveMemberControl`（route/sessionId/inputEnabled/sendMessage/setInputEnabled）；`tasks`、`graph-team` 透传 `onMemberControl`；`service.run.start` 登记 `#memberControls`（`runId:nodeId:attemptId`），`onSessionEnd` 与运行收尾清理。输入默认关闭，切换更新本地 view 的 `inputEnabled` 并经 `onView` 写盘（solo 的 `onView` 返回保存 Promise，graph-team 同步 pane 状态），结束时回落 false。
