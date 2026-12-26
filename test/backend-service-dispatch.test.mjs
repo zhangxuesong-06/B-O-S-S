@@ -107,7 +107,6 @@ test("every_command_name_is_either_implemented_or_explicitly_not", () => {
   assert.deepEqual(unimplemented, [
     "run.pause",
     "run.resume",
-    "run.retry",
     "attempt.retry",
   ]);
 });
