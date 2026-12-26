@@ -778,6 +778,307 @@ export class BackendService {
     return result;
   }
 
+  /**
+   * 后台启动一次运行并等启动信号：run.start 与 run.retry 共用同一路径。
+   */
+  async #startRun(
+    state: ProjectState,
+    graphId: string,
+    baseFrom: string | undefined,
+  ): Promise<DispatchResult> {
+    const projectId = state.projectId;
+    const events = this.#events;
+    // 先做与 runTask 相同的同步预检：图不存在或未确认时它会在第一个
+    // await 之前抛错，若只等 `onStarted` 就永远等不到，只能靠超时。
+    // 这里提前失败，用户立刻拿到精确原因，而不是等 5 秒后一句笼统的话。
+    const graph = state.graphs[graphId];
+    if (!graph) throw new Error(`unknown graph: ${graphId}`);
+    if (graph.state !== "confirmed") {
+      throw new Error("task graph must be confirmed before run");
+    }
+    // 启动预检失败要立刻返回具体原因（缺 Lead、缺执行器、不支持的节点），
+    // 不登记运行、不启动端口，也不进入后台等待超时。
+    const preflightIssues = preflightRun(state, graph);
+    if (preflightIssues.length > 0) {
+      throw new Error(
+        `run preflight failed: ${preflightIssues
+          .map((issue) => issue.message)
+          .join("; ")}`,
+      );
+    }
+    // `runTask` 是阻塞调用：它要等整个运行结束才返回。客户端需要的是
+    // "运行已启动、这是 runId"，所以这里把它放到后台，等 `onStarted`
+    // 交出 runId 就先回执，运行继续在后台跑。
+    //
+    // 启动信号要区分两种结果：`onStarted` 前就失败（例如预检外的参数
+    // 错误、baseFrom 不存在）必须立刻返回那个具体原因，不能干等 5 秒；
+    // `onStarted` 后的异常则要先把这次运行的终态落盘、清掉待决与中止
+    // 控制器，再用这次运行自己的 runId 发 `run.finished`。
+    type StartSignal =
+      | { kind: "started"; runId: string }
+      | { kind: "failed"; error: Error };
+    let settleStart: (signal: StartSignal) => void = () => undefined;
+    const startSignal = new Promise<StartSignal>((resolve) => {
+      settleStart = resolve;
+    });
+    let startSettled = false;
+    const signalStart = (signal: StartSignal): void => {
+      if (startSettled) return;
+      startSettled = true;
+      settleStart(signal);
+    };
+    // 回调里拿不到运行编号（`runTask` 内部生成），但 `onAbort` / `onNode`
+    // 需要它做索引与事件归属。`onStarted` 一定先于任何节点启动，所以这里
+    // 赋的值在节点跑起来时已经有效。
+    const runIdRef: { value: string | null } = { value: null };
+    const paneConfigs = events ? await this.#paneConfigs(state) : [];
+    const background = runTask(state, graphId, {
+      ...(baseFrom !== undefined ? { baseFrom } : {}),
+      ...(this.#runPortFactory ? { portFactory: this.#runPortFactory } : {}),
+      ...(this.#permissionProbe ? { permissionProbe: this.#permissionProbe } : {}),
+      ...(this.#scopeProbe ? { scopeProbe: this.#scopeProbe } : {}),
+      onSession: async (session) => {
+        // P0 路线 A：同一真实会话的原生 TUI 由受管终端宿主启动；只把
+        // 启动参数放在内存 spec，不出现在快照或 terminals.json 中。
+        const attach = session.nativeAttach;
+        if (!attach || !this.#terminalHost) return;
+        const terminalSessionId = `${session.sessionId}_native`;
+        try {
+          await this.#terminalHost.create({
+            sessionId: terminalSessionId,
+            route: { ...session.route, sessionId: terminalSessionId },
+            paneId: `pane_${session.route.nodeId}_native`,
+            configId: session.configId,
+            product: attach.product ?? "Agent",
+            role: "terminal",
+            executable: attach.executable,
+            argv: [...attach.argv],
+            cwd: attach.cwd,
+            ...(attach.env ? { env: { ...attach.env } } : {}),
+            columns: 120,
+            rows: 32,
+          });
+          this.#nativeTerminals.set(session.sessionId, terminalSessionId);
+        } catch {
+          // 原生 TUI 窗格启动失败不影响结构化会话本身。
+        }
+      },
+      onMemberControl: (control) => {
+        this.#memberControls.set(
+          this.#memberKey(control.route.runId, control.route.nodeId, control.route.attemptId),
+          control,
+        );
+      },
+      onSessionEnd: async (session) => {
+        this.#memberControls.delete(
+          this.#memberKey(session.route.runId, session.route.nodeId, session.route.attemptId),
+        );
+        const terminalSessionId = this.#nativeTerminals.get(session.sessionId);
+        if (!terminalSessionId) return;
+        this.#nativeTerminals.delete(session.sessionId);
+        try {
+          if (this.#terminalHost?.panes().some((pane) => pane.sessionId === terminalSessionId)) {
+            await this.#terminalHost.stop(terminalSessionId);
+          }
+        } catch {
+          // 已退出/已清理。
+        }
+      },
+      onStarted: (run) => {
+        events?.appendOne(
+          runEvent("run.started", projectId, {
+            runId: run.runId,
+            graphId: run.graphId,
+            revision: run.revision,
+            status: run.status,
+          }),
+        );
+        this.#eventRuns.add(run.runId);
+        this.#ownedRuns.add(run.runId);
+        runIdRef.value = run.runId;
+        signalStart({ kind: "started", runId: run.runId });
+      },
+      onView: (view) => {
+        const runId = runIdRef.value;
+        if (!runId) return;
+        this.#emitPaneDiff(projectId, runId, state, view, paneConfigs);
+      },
+      onNode: (nodeId, status) => {
+        events?.appendOne(
+          runEvent("node.status", projectId, {
+            runId: runIdRef.value ?? this.#runIdOf(state, graphId),
+            nodeId,
+            status,
+          }),
+        );
+      },
+      onPending: (pending) => {
+        const runId = runIdRef.value;
+        if (runId) this.#emitPendingDiff(projectId, runId, state, pending);
+      },
+      // 登记/注销中止控制器，`attempt.stop` 据此找到要停的节点。
+      // 键带上运行编号：两个运行可能有同名节点。
+      onAbort: (nodeId, controller, attemptId) => {
+        // 键必须带尝试号：只按 runId:nodeId 时，同一节点重试后旧尝试
+        // 的注销会删掉新尝试的控制器，迟到的停止也会停错对象。
+        const runId = runIdRef.value ?? "";
+        if (controller) {
+          this.#aborts.set(`${runId}:${nodeId}:${attemptId ?? ""}`, controller);
+        } else if (attemptId !== undefined) {
+          this.#aborts.delete(`${runId}:${nodeId}:${attemptId}`);
+        } else {
+          for (const key of [...this.#aborts.keys()]) {
+            if (key.startsWith(`${runId}:${nodeId}:`)) this.#aborts.delete(key);
+          }
+        }
+      },
+    })
+      .then(async (finished) => {
+        this.#ownedRuns.delete(finished.runId);
+        this.#clearRunMemberControls(finished.runId);
+        // 终态事件之前先把最终视图与待决差量补齐：运行已经落盘，这里
+        // 从磁盘读最后一次视图，确保独立观察者收到的最后一帧与快照一致。
+        let finalState = state;
+        try {
+          finalState = await this.#deps.loadState(this.#root, this.#dataDir);
+        } catch {
+          // 读不到就退回内存状态；事件仍然按已知状态发布。
+        }
+        const finalRun = finalState.runs[finished.runId];
+        if (finalRun) {
+          try {
+            const view = await readRunView(finalRun);
+            if (view) {
+              this.#emitPaneDiff(projectId, finished.runId, finalState, view, paneConfigs);
+            }
+          } catch {
+            // 最终视图读不出来不影响终态事件。
+          }
+          this.#emitPendingDiff(projectId, finished.runId, finalState, []);
+        }
+        // 运行结束：发 run.finished，让客户端知道不用再等。
+        events?.appendOne(
+          runEvent("run.finished", projectId, {
+            runId: finished.runId,
+            status: finished.status,
+            reason: finished.reason ?? null,
+          }),
+        );
+        return finished;
+      })
+      .catch(async (error: unknown) => {
+        // 后台失败不能变成未处理的 rejection——那会杀掉进程。
+        const message =
+          error instanceof Error ? error.message : String(error);
+        const capturedRunId = runIdRef.value;
+        if (capturedRunId) {
+          this.#ownedRuns.delete(capturedRunId);
+          this.#clearRunMemberControls(capturedRunId);
+          // 已登记的运行要把终态落盘：只标内存里的 state 不够——服务
+          // 命令每次从 project.json 重读；同时失效待决、注销控制器，并
+          // 用**这次**运行的 runId 发终态（不能用"同图最近一次运行"，
+          // 否则旧运行会被误报失败）。
+          try {
+            const latest = await this.#deps.loadState(
+              this.#root,
+              this.#dataDir,
+            );
+            const target = latest.runs[capturedRunId];
+            if (target) {
+              if (
+                target.status === "running" ||
+                target.status === "awaiting_user"
+              ) {
+                target.status = "failed";
+                target.reason = message;
+              }
+              target.pendingRequests = [];
+              const targetGraph = latest.graphs[target.graphId];
+              if (targetGraph) {
+                const results = new Map(
+                  (target.nodeResults ?? []).map((item) => [
+                    item.nodeId,
+                    { ...item },
+                  ]),
+                );
+                for (const node of targetGraph.nodes) {
+                  const current = results.get(node.id);
+                  if (
+                    !current ||
+                    current.status === "running" ||
+                    current.status === "waiting" ||
+                    current.status === "pending"
+                  ) {
+                    results.set(node.id, {
+                      nodeId: node.id,
+                      status: "failed",
+                      reason: message,
+                    });
+                  }
+                }
+                target.nodeResults = [...results.values()];
+              }
+              await this.#deps.saveState(latest);
+            }
+          } catch {
+            // 落盘失败不改变本次终态事件；内存状态仍会反映失败。
+            const fallback = state.runs[capturedRunId];
+            if (fallback) {
+              fallback.status = "failed";
+              fallback.reason = message;
+              fallback.pendingRequests = [];
+            }
+          }
+          for (const key of [...this.#aborts.keys()]) {
+            if (key.startsWith(`${capturedRunId}:`)) this.#aborts.delete(key);
+          }
+          try {
+            const failedState = await this.#deps.loadState(this.#root, this.#dataDir);
+            this.#emitPendingDiff(projectId, capturedRunId, failedState, []);
+          } catch {
+            this.#emitPendingDiff(projectId, capturedRunId, state, []);
+          }
+          events?.appendOne(
+            runEvent("run.finished", projectId, {
+              runId: capturedRunId,
+              status: "failed",
+              reason: message,
+            }),
+          );
+        }
+        signalStart({ kind: "failed", error: new Error(message) });
+      });
+    // 不 await：让它在后台跑。但记下来，服务关闭时可以等它。
+    this.#background.add(background);
+    void background.finally(() => this.#background.delete(background));
+
+    // 等启动信号；超时只作为最后的兜底（正常失败会立即给出原因）。
+    let startTimer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      startSignal,
+      new Promise<null>((resolve) => {
+        startTimer = setTimeout(() => resolve(null), 5_000);
+      }),
+    ]);
+    if (startTimer !== undefined) clearTimeout(startTimer);
+    if (outcome === null) {
+      throw new Error(
+        "run did not start: the graph may not be confirmed, or no agent is selected",
+      );
+    }
+    if (outcome.kind === "failed") throw outcome.error;
+    return {
+      result: {
+        runId: outcome.runId,
+        graphId,
+        status: "running",
+        /** 运行在后台继续；客户端从 runId 之后订阅事件。 */
+        background: true,
+      },
+      detail: "run started",
+    };
+  }
+
   async #invoke(
     command: CheckedCommand,
     state: ProjectState,
@@ -1033,297 +1334,43 @@ export class BackendService {
         };
       }
       case "run.start": {
-        const projectId = state.projectId;
-        const graphId = text("graphId");
-        const events = this.#events;
-        // 先做与 runTask 相同的同步预检：图不存在或未确认时它会在第一个
-        // await 之前抛错，若只等 `onStarted` 就永远等不到，只能靠超时。
-        // 这里提前失败，用户立刻拿到精确原因，而不是等 5 秒后一句笼统的话。
-        const graph = state.graphs[graphId];
-        if (!graph) throw new Error(`unknown graph: ${graphId}`);
-        if (graph.state !== "confirmed") {
-          throw new Error("task graph must be confirmed before run");
-        }
-        // 启动预检失败要立刻返回具体原因（缺 Lead、缺执行器、不支持的节点），
-        // 不登记运行、不启动端口，也不进入后台等待超时。
-        const preflightIssues = preflightRun(state, graph);
-        if (preflightIssues.length > 0) {
-          throw new Error(
-            `run preflight failed: ${preflightIssues
-              .map((issue) => issue.message)
-              .join("; ")}`,
+        const baseFrom =
+          typeof payload.baseFrom === "string" ? payload.baseFrom : undefined;
+        return this.#startRun(state, text("graphId"), baseFrom);
+      }
+      case "run.retry": {
+        const sourceRunId = text("runId");
+        const oldRun = state.runs[sourceRunId];
+        if (!oldRun) throw new Error(`unknown run: ${sourceRunId}`);
+        const oldStatus = oldRun.status as string;
+        if (
+          oldStatus === "running" ||
+          oldStatus === "awaiting_user" ||
+          oldStatus === "paused"
+        ) {
+          throw Object.assign(
+            new Error(
+              `run.retry refused: run ${sourceRunId} is still ${oldStatus}; only a finished run can be retried`,
+            ),
+            { serviceCode: "ERR_RUN_STILL_RUNNING" },
           );
         }
-        // `runTask` 是阻塞调用：它要等整个运行结束才返回。客户端需要的是
-        // "运行已启动、这是 runId"，所以这里把它放到后台，等 `onStarted`
-        // 交出 runId 就先回执，运行继续在后台跑。
-        //
-        // 启动信号要区分两种结果：`onStarted` 前就失败（例如预检外的参数
-        // 错误、baseFrom 不存在）必须立刻返回那个具体原因，不能干等 5 秒；
-        // `onStarted` 后的异常则要先把这次运行的终态落盘、清掉待决与中止
-        // 控制器，再用这次运行自己的 runId 发 `run.finished`。
-        type StartSignal =
-          | { kind: "started"; runId: string }
-          | { kind: "failed"; error: Error };
-        let settleStart: (signal: StartSignal) => void = () => undefined;
-        const startSignal = new Promise<StartSignal>((resolve) => {
-          settleStart = resolve;
-        });
-        let startSettled = false;
-        const signalStart = (signal: StartSignal): void => {
-          if (startSettled) return;
-          startSettled = true;
-          settleStart(signal);
-        };
-        // 回调里拿不到运行编号（`runTask` 内部生成），但 `onAbort` / `onNode`
-        // 需要它做索引与事件归属。`onStarted` 一定先于任何节点启动，所以这里
-        // 赋的值在节点跑起来时已经有效。
-        const runIdRef: { value: string | null } = { value: null };
-        const paneConfigs = events ? await this.#paneConfigs(state) : [];
-        const background = runTask(state, graphId, {
-          ...(typeof payload.baseFrom === "string" ? { baseFrom: payload.baseFrom } : {}),
-          ...(this.#runPortFactory ? { portFactory: this.#runPortFactory } : {}),
-          ...(this.#permissionProbe ? { permissionProbe: this.#permissionProbe } : {}),
-          ...(this.#scopeProbe ? { scopeProbe: this.#scopeProbe } : {}),
-          onSession: async (session) => {
-            // P0 路线 A：同一真实会话的原生 TUI 由受管终端宿主启动；只把
-            // 启动参数放在内存 spec，不出现在快照或 terminals.json 中。
-            const attach = session.nativeAttach;
-            if (!attach || !this.#terminalHost) return;
-            const terminalSessionId = `${session.sessionId}_native`;
-            try {
-              await this.#terminalHost.create({
-                sessionId: terminalSessionId,
-                route: { ...session.route, sessionId: terminalSessionId },
-                paneId: `pane_${session.route.nodeId}_native`,
-                configId: session.configId,
-                product: attach.product ?? "Agent",
-                role: "terminal",
-                executable: attach.executable,
-                argv: [...attach.argv],
-                cwd: attach.cwd,
-                ...(attach.env ? { env: { ...attach.env } } : {}),
-                columns: 120,
-                rows: 32,
-              });
-              this.#nativeTerminals.set(session.sessionId, terminalSessionId);
-            } catch {
-              // 原生 TUI 窗格启动失败不影响结构化会话本身。
-            }
-          },
-          onMemberControl: (control) => {
-            this.#memberControls.set(
-              this.#memberKey(control.route.runId, control.route.nodeId, control.route.attemptId),
-              control,
-            );
-          },
-          onSessionEnd: async (session) => {
-            this.#memberControls.delete(
-              this.#memberKey(session.route.runId, session.route.nodeId, session.route.attemptId),
-            );
-            const terminalSessionId = this.#nativeTerminals.get(session.sessionId);
-            if (!terminalSessionId) return;
-            this.#nativeTerminals.delete(session.sessionId);
-            try {
-              if (this.#terminalHost?.panes().some((pane) => pane.sessionId === terminalSessionId)) {
-                await this.#terminalHost.stop(terminalSessionId);
-              }
-            } catch {
-              // 已退出/已清理。
-            }
-          },
-          onStarted: (run) => {
-            events?.appendOne(
-              runEvent("run.started", projectId, {
-                runId: run.runId,
-                graphId: run.graphId,
-                revision: run.revision,
-                status: run.status,
-              }),
-            );
-            this.#eventRuns.add(run.runId);
-            this.#ownedRuns.add(run.runId);
-            runIdRef.value = run.runId;
-            signalStart({ kind: "started", runId: run.runId });
-          },
-          onView: (view) => {
-            const runId = runIdRef.value;
-            if (!runId) return;
-            this.#emitPaneDiff(projectId, runId, state, view, paneConfigs);
-          },
-          onNode: (nodeId, status) => {
-            events?.appendOne(
-              runEvent("node.status", projectId, {
-                runId: runIdRef.value ?? this.#runIdOf(state, graphId),
-                nodeId,
-                status,
-              }),
-            );
-          },
-          onPending: (pending) => {
-            const runId = runIdRef.value;
-            if (runId) this.#emitPendingDiff(projectId, runId, state, pending);
-          },
-          // 登记/注销中止控制器，`attempt.stop` 据此找到要停的节点。
-          // 键带上运行编号：两个运行可能有同名节点。
-          onAbort: (nodeId, controller, attemptId) => {
-            // 键必须带尝试号：只按 runId:nodeId 时，同一节点重试后旧尝试
-            // 的注销会删掉新尝试的控制器，迟到的停止也会停错对象。
-            const runId = runIdRef.value ?? "";
-            if (controller) {
-              this.#aborts.set(`${runId}:${nodeId}:${attemptId ?? ""}`, controller);
-            } else if (attemptId !== undefined) {
-              this.#aborts.delete(`${runId}:${nodeId}:${attemptId}`);
-            } else {
-              for (const key of [...this.#aborts.keys()]) {
-                if (key.startsWith(`${runId}:${nodeId}:`)) this.#aborts.delete(key);
-              }
-            }
-          },
-        })
-          .then(async (finished) => {
-            this.#ownedRuns.delete(finished.runId);
-            this.#clearRunMemberControls(finished.runId);
-            // 终态事件之前先把最终视图与待决差量补齐：运行已经落盘，这里
-            // 从磁盘读最后一次视图，确保独立观察者收到的最后一帧与快照一致。
-            let finalState = state;
-            try {
-              finalState = await this.#deps.loadState(this.#root, this.#dataDir);
-            } catch {
-              // 读不到就退回内存状态；事件仍然按已知状态发布。
-            }
-            const finalRun = finalState.runs[finished.runId];
-            if (finalRun) {
-              try {
-                const view = await readRunView(finalRun);
-                if (view) {
-                  this.#emitPaneDiff(projectId, finished.runId, finalState, view, paneConfigs);
-                }
-              } catch {
-                // 最终视图读不出来不影响终态事件。
-              }
-              this.#emitPendingDiff(projectId, finished.runId, finalState, []);
-            }
-            // 运行结束：发 run.finished，让客户端知道不用再等。
-            events?.appendOne(
-              runEvent("run.finished", projectId, {
-                runId: finished.runId,
-                status: finished.status,
-                reason: finished.reason ?? null,
-              }),
-            );
-            return finished;
-          })
-          .catch(async (error: unknown) => {
-            // 后台失败不能变成未处理的 rejection——那会杀掉进程。
-            const message =
-              error instanceof Error ? error.message : String(error);
-            const capturedRunId = runIdRef.value;
-            if (capturedRunId) {
-              this.#ownedRuns.delete(capturedRunId);
-              this.#clearRunMemberControls(capturedRunId);
-              // 已登记的运行要把终态落盘：只标内存里的 state 不够——服务
-              // 命令每次从 project.json 重读；同时失效待决、注销控制器，并
-              // 用**这次**运行的 runId 发终态（不能用"同图最近一次运行"，
-              // 否则旧运行会被误报失败）。
-              try {
-                const latest = await this.#deps.loadState(
-                  this.#root,
-                  this.#dataDir,
-                );
-                const target = latest.runs[capturedRunId];
-                if (target) {
-                  if (
-                    target.status === "running" ||
-                    target.status === "awaiting_user"
-                  ) {
-                    target.status = "failed";
-                    target.reason = message;
-                  }
-                  target.pendingRequests = [];
-                  const targetGraph = latest.graphs[target.graphId];
-                  if (targetGraph) {
-                    const results = new Map(
-                      (target.nodeResults ?? []).map((item) => [
-                        item.nodeId,
-                        { ...item },
-                      ]),
-                    );
-                    for (const node of targetGraph.nodes) {
-                      const current = results.get(node.id);
-                      if (
-                        !current ||
-                        current.status === "running" ||
-                        current.status === "waiting" ||
-                        current.status === "pending"
-                      ) {
-                        results.set(node.id, {
-                          nodeId: node.id,
-                          status: "failed",
-                          reason: message,
-                        });
-                      }
-                    }
-                    target.nodeResults = [...results.values()];
-                  }
-                  await this.#deps.saveState(latest);
-                }
-              } catch {
-                // 落盘失败不改变本次终态事件；内存状态仍会反映失败。
-                const fallback = state.runs[capturedRunId];
-                if (fallback) {
-                  fallback.status = "failed";
-                  fallback.reason = message;
-                  fallback.pendingRequests = [];
-                }
-              }
-              for (const key of [...this.#aborts.keys()]) {
-                if (key.startsWith(`${capturedRunId}:`)) this.#aborts.delete(key);
-              }
-              try {
-                const failedState = await this.#deps.loadState(this.#root, this.#dataDir);
-                this.#emitPendingDiff(projectId, capturedRunId, failedState, []);
-              } catch {
-                this.#emitPendingDiff(projectId, capturedRunId, state, []);
-              }
-              events?.appendOne(
-                runEvent("run.finished", projectId, {
-                  runId: capturedRunId,
-                  status: "failed",
-                  reason: message,
-                }),
-              );
-            }
-            signalStart({ kind: "failed", error: new Error(message) });
-          });
-        // 不 await：让它在后台跑。但记下来，服务关闭时可以等它。
-        this.#background.add(background);
-        void background.finally(() => this.#background.delete(background));
-
-        // 等启动信号；超时只作为最后的兜底（正常失败会立即给出原因）。
-        let startTimer: ReturnType<typeof setTimeout> | undefined;
-        const outcome = await Promise.race([
-          startSignal,
-          new Promise<null>((resolve) => {
-            startTimer = setTimeout(() => resolve(null), 5_000);
-          }),
-        ]);
-        if (startTimer !== undefined) clearTimeout(startTimer);
-        if (outcome === null) {
-          throw new Error(
-            "run did not start: the graph may not be confirmed, or no agent is selected",
-          );
-        }
-        if (outcome.kind === "failed") throw outcome.error;
+        const graph = state.graphs[oldRun.graphId];
+        if (!graph) throw new Error(`unknown graph: ${oldRun.graphId}`);
+        // 新运行从当前工作区重新开始：不继承 baseFrom/旧前置或旧待写回预览。
+        const started = await this.#startRun(state, oldRun.graphId, undefined);
+        const newRunId =
+          started.result && typeof started.result.runId === "string"
+            ? started.result.runId
+            : "";
         return {
           result: {
-            runId: outcome.runId,
-            graphId,
-            status: "running",
-            /** 运行在后台继续；客户端从 runId 之后订阅事件。 */
-            background: true,
+            runId: newRunId,
+            sourceRunId,
+            graphId: oldRun.graphId,
+            revision: graph.revision,
           },
-          detail: "run started",
+          detail: `retrying run ${sourceRunId} as ${newRunId}`,
         };
       }
       case "run.cancel": {
@@ -1372,8 +1419,7 @@ export class BackendService {
         };
       }
       case "run.pause":
-      case "run.resume":
-      case "run.retry": {
+      case "run.resume": {
         // 暂停/恢复需要运行循环显式停在安全点；当前编排模块没有这组
         // 控制接口，尚未抽出可调用入口。如实返回未实现，而不是把状态
         // 改成"已暂停/已重试"却没有任何东西真的停下或重跑。
@@ -1902,6 +1948,7 @@ export const IMPLEMENTED_COMMANDS: ReadonlySet<BackendCommandName> = new Set([
   "task.confirm",
   "run.start",
   "run.cancel",
+  "run.retry",
   "request.answer",
   "request.approve",
   "request.deny",

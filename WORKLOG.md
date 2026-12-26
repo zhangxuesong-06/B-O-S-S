@@ -40,6 +40,12 @@
 
 ## 工作记录
 
+### 2026-12-26 — 实现 `run.retry`（新建 runId 重跑同一确认图，旧运行保留）
+
+- **重构**：`service.ts` 抽出 `#startRun(state, graphId, baseFrom?)`（run.start 与 run.retry 共用启动、事件、后台收尾逻辑），run.start 行为不变。
+- **run.retry {runId}**：对 `running/awaiting_user/paused` 仍活跃运行拒绝并返回稳定码 `ERR_RUN_STILL_RUNNING`；`failed/blocked/cancelled/completed` 允许。新建 runId 跑同一 graphId/revision，不继承 baseFrom/旧前置/旧待写回预览；旧运行状态/产物保留。回执 `result: {runId, sourceRunId, graphId, revision}`，detail 说明重试映射。
+- **测试**：新增 `test/run-retry.test.mjs`（2 项：完成后重试生成新 runId、旧运行不变、新运行完成；活跃运行重试被拒 `ERR_RUN_STILL_RUNNING` 且可取消）；`backend-service-dispatch` 未实现清单剩 `run.pause/run.resume/attempt.retry`；run.start/run-control/service 回归 94 项全过。
+
 ### 2026-12-26 — 修订状态跨进程持久化 + 剩余工作向前端征求语义
 
 - **修订状态持久化**：`src/runs/revision.ts` 新增 `exportRevisionState/restoreRevisionState`（深拷贝运行状态、尝试、待决许可、Lead 与待处理提案；非法快照抛 `ERR_REVISION_STATE_INVALID` 且不改内存）与 `saveRevisionState/loadRevisionState` 文件往返；修复 `resetRuns()` 未清 `proposalChanges`。T15 新增 `revision_state_round_trips_and_rejects_invalid_snapshots_atomically`（文件往返后待决许可与提案恢复、原 revision 激活成功、非法快照原子拒绝）。
