@@ -46,6 +46,15 @@
 
 ## 工作记录
 
+### 2026-12-26 — 接入产物预览、验收重跑与成员控制
+
+- **拣选后端三条**（按父顺序，按规则 ② 不带 `WORKLOG.md`）：`f7c6471`→`1e256e2`（产物登记 + `artifact.preview`）、`ef0958f`→`0a55c35`（`verification.run`）、`ce2967c`→`ff52bc7`（活成员输入控制）。拣到的代码与测试与后端 `ce2967c` 归一化行尾后逐字一致（11 个路径）。
+- **`artifact.preview`**：客户端命令联合补两条新命令并加路由校验；交付菜单新增「5 查看某个文件的差异」，按快照 `artifacts[]` 选一个发只读预览，看完回到同一菜单、不改变交付状态，认不出的编号不猜。新 `readArtifactPreview` / `formatArtifactPreview`：命令没完成不显示差异内容；二进制只给字节摘要；`truncated` 如实标注。
+- **`verification.run`**：向导运行结束后问「重跑验收？[y/N]」，默认不重跑。**`source: "recorded"` 不显示成已重跑**——先说"这次运行没有记录可重跑的测试文件：以下是原记录，没有重跑"，再给退出码与次数；`rerun` 时显示 `previous` 的来源/退出码/次数。
+- **成员控制**（焦点在窗格且当前窗格是结构化成员时）：`s` 停止这次尝试、`x` 撤销、`m` 开关成员输入（发出去的是取反后的值）、`M` 进入成员消息输入（提交发 `member.send`）。入口不满足只给提示、不发命令。新 `src/ui/member-feedback.ts`：`ERR_MEMBER_INPUT_DISABLED` 说"先开启再发"；`no live member session` 说本进程没有活会话并提示去发起运行的窗口；`delivery.state: delivered` 只说"已交到协议调用"，不升级成已送达。
+- **验证**：T13 119/119（新增 5 条）；全量 **560 项 545 通过 / 0 失败 / 15 跳过**。反证：去掉停止与发消息的入口判据、把 `recorded` 当重跑、把二进制当文本 → 两条测试全红（117/119），还原后三文件 sha256 与注入前逐字节一致。
+- **交接**：`docs/FROM-FRONTEND-2026-12-26.md` 已写进后端工作树，含两点待确认（`member.input.enable` 是否期望显式目标值而非取反；`member.send` 的 `delivery.state` 是否有其它稳定取值）。
+
 ### 2026-12-25 — P3：终端操作按属主可达收紧 + 尺寸跟随窗格
 
 - **可操作判据**（`ede05b6`）：接管 / 释放 / 原生输入 / 改尺寸只在 `run.ownerReachable === true` 且窗格是终端、`attach !== "detached"`、`screen !== null`、能力含 `takeover`（改尺寸另看 `observe`）时开放；否则只读并说明原因。`manualTakeover` 不禁用——那正是需要人工接管的场景。后端 2026-12-25d：终端句柄只在属主进程里，独立观察器发了也只会失败。
