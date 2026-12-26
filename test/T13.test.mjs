@@ -7985,3 +7985,46 @@ test("the_wizard_can_rerun_verification_after_the_run", async () => {
     { reran: true, showsRerun: true, showsPrevious: true },
   );
 });
+
+test("dashboard_says_paused_without_hiding_answerable_requests", async () => {
+  // 暂停（契约里节点与运行都有 `paused`）要说"已暂停"，但**不能**盖掉待决请求：
+  // 暂停期间许可与澄清仍然可答，说成"已暂停"会让用户以为不用管了。
+  // 窗格还在 running 时也不说暂停——进行中的回合不被打断。
+  const { stageOf, stageLabel } = await import("../dist/ui/dashboard.js");
+  const node = (over = {}) => ({
+    nodeId: "implement",
+    title: "实现",
+    role: "implementation",
+    status: "running",
+    dependsOn: [],
+    attemptIds: [],
+    artifactIds: [],
+    paneIds: [],
+    readScopes: [],
+    ...over,
+  });
+  const paneWith = (over = {}) => ({ ...pane("pane_impl", "implementation"), ...over });
+  const paused = node({ status: "paused" });
+
+  const actual = {
+    waitingOnPausedNode: stageOf(paneWith({ status: "waiting" }), paused),
+    runningTurnOnPausedNode: stageOf(paneWith({ status: "running" }), paused),
+    permissionOnPausedNode: stageOf(paneWith({ status: "awaiting_permission" }), paused),
+    answerOnPausedNode: stageOf(
+      paneWith({
+        status: "awaiting_user",
+        pendingApprovals: [{ ref: requestRef({ kind: "ask" }), title: "要不要保留换行" }],
+      }),
+      paused,
+    ),
+    label: stageLabel("paused"),
+  };
+
+  assert.deepEqual(actual, {
+    waitingOnPausedNode: "paused",
+    runningTurnOnPausedNode: "running",
+    permissionOnPausedNode: "awaiting-permission",
+    answerOnPausedNode: "awaiting-answer",
+    label: "已暂停",
+  });
+});

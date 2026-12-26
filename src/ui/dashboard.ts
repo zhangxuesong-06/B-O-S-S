@@ -22,6 +22,7 @@ export type StageKind =
   | "awaiting-permission"
   | "awaiting-answer"
   | "awaiting-verification"
+  | "paused"
   | "failed"
   | "blocked"
   | "finished";
@@ -32,6 +33,10 @@ export type StageKind =
  * 节点状态与窗格状态合起来看，**顺序要紧**：窗格说 `waiting` 时要看节点——
  * 节点还没轮到它跑就是"等依赖"，节点在跑而窗格停住才是"待验收"。反过来判
  * 会把等依赖说成待验收，用户会去等一个还没开始的节点验收。
+ *
+ * 暂停（契约里节点与运行都有 `paused`）排在待决请求之后：暂停期间许可与澄清
+ * **仍然可答**，不能因为节点暂停就把"等许可"说成"已暂停"，那会让用户以为
+ * 不用管了。窗格还在 `running` 时也不说暂停——进行中的回合不被打断。
  */
 export function stageOf(pane: UiPane, node: NodeSnapshot | undefined): StageKind {
   if (pane.status === "failed") return "failed";
@@ -44,6 +49,7 @@ export function stageOf(pane: UiPane, node: NodeSnapshot | undefined): StageKind
       ? "awaiting-answer"
       : "awaiting-permission";
   }
+  if (node && node.status === "paused" && pane.status !== "running") return "paused";
   // 节点还没轮到它跑：无论是在等上游还是等轮次，用户此刻都没法动手。
   if (node && node.status === "pending") return "waiting-dependency";
   if (pane.status === "waiting") return "awaiting-verification";
@@ -56,6 +62,7 @@ const STAGE_LABEL: Record<StageKind, string> = {
   "awaiting-permission": "等许可",
   "awaiting-answer": "等答复",
   "awaiting-verification": "待验收",
+  paused: "已暂停",
   failed: "失败",
   blocked: "阻塞",
   finished: "结束",
